@@ -41,6 +41,7 @@ import {
   startFacebookGroupInspection,
   startFacebookPostStatusCheck,
 } from "../services/facebookGroupsAgent.js";
+import { mergeMuseGroupImport, museFlagLabel, parseMuseGroupsCsv } from "../services/museGroupImport.js";
 import { londonDateKey } from "../lib/marketingDailyOperations.js";
 import { groupActivitySourceId } from "../lib/rent2buyGroupRenewals.js";
 import { recordDailyMarketingActivity } from "../services/marketingDailyOperations.js";
@@ -251,6 +252,7 @@ export default function FacebookGroupsAgentPage({
   }
   const [message, setMessage] = useState("");
   const [lastRun, setLastRun] = useState(null);
+  const [museImport, setMuseImport] = useState(null);
   const [helperStatus, setHelperStatus] = useState({
     checking: true,
     connected: false,
@@ -512,6 +514,11 @@ export default function FacebookGroupsAgentPage({
     }
     return result;
   }, [activeGroups, newGroups, readyGroups, unsuitableGroups, membershipPendingGroups, awaitingGroups, provenGroups, dueGroups, archivedGroups]);
+
+  const musePreview = useMemo(
+    () => (museImport?.files?.length ? mergeMuseGroupImport(groups, museImport.files).report : null),
+    [groups, museImport],
+  );
 
   useEffect(() => {
     setUsedVehicleKeys(loadUsedVanKeys(productKey));
@@ -782,6 +789,57 @@ export default function FacebookGroupsAgentPage({
     }
   }
 
+  async function readMuseFiles(event) {
+    const chosen = [...(event.target.files || [])];
+    event.target.value = "";
+    if (!chosen.length) return;
+    const files = [];
+    const errors = [];
+    for (const file of chosen) {
+      try {
+        files.push({ name: file.name, membership: "auto", ...parseMuseGroupsCsv(await file.text()) });
+      } catch (error) {
+        errors.push(`${file.name}: ${error.message || "could not be read"}`);
+      }
+    }
+    setMuseImport((current) => ({
+      open: true,
+      files: [...(current?.files || []).filter((existing) => !files.some((file) => file.name === existing.name)), ...files],
+      errors,
+      saved: null,
+    }));
+  }
+
+  function setMuseFileMembership(name, membership) {
+    setMuseImport((current) => current && ({
+      ...current,
+      saved: null,
+      files: current.files.map((file) => (file.name === name ? { ...file, membership } : file)),
+    }));
+  }
+
+  async function applyMuseImport() {
+    if (!museImport?.files?.length || busy) return;
+    setBusy("muse-import");
+    try {
+      const { groups: next, report } = mergeMuseGroupImport(groupsRef.current, museImport.files);
+      groupsRef.current = next;
+      setGroups(next);
+      const remote = saveFacebookGroups(next);
+      let savedTo = "this browser only (the CRM database was not reachable; reload the page to sync)";
+      if (remote) {
+        await remote;
+        savedTo = "the CRM database";
+      }
+      setMuseImport((current) => ({ ...current, saved: { report, savedTo } }));
+      setMessage(`Meta Muse import saved to ${savedTo}: ${report.matched.length} existing groups updated, ${report.added.length} new groups added, ${report.held.length} held for review, ${report.conflicts.length} membership differences noted.`);
+    } catch (error) {
+      setMessage(`Meta Muse import could not be saved to the CRM database: ${error.message || error}. Nothing in Facebook was changed.`);
+    } finally {
+      setBusy("");
+    }
+  }
+
   async function openNextSuitableGroup() {
     if (busy) return;
     if (!selectedVehicle) {
@@ -987,6 +1045,22 @@ export default function FacebookGroupsAgentPage({
             </div>
           ) : null}
 
+          {group.muse ? (
+            <div className="notice" title={group.muse.verificationNotes || undefined}>
+              <strong>Meta Muse:</strong>{" "}
+              {group.muse.fit === "unsuitable" ? "rules look unsuitable for business adverts" : group.muse.fit === "caution" ? "check rules before posting" : "no advertising restrictions stated"}
+              {group.muse.flags?.length ? ` (${group.muse.flags.map(museFlagLabel).join(", ")})` : ""}
+              {" · "}{group.muse.membership === "not_member" ? "not joined" : "joined"} when researched
+              {group.muse.area ? ` · ${group.muse.area}` : ""}
+              {group.muse.postingRestrictions && !/^none stated$/i.test(group.muse.postingRestrictions) ? (
+                <><br /><strong>Posting limits:</strong> {group.muse.postingRestrictions}</>
+              ) : null}
+              {group.muse.advertisingRules ? (
+                <><br /><strong>Rules:</strong> {group.muse.advertisingRules.slice(0, 320)}</>
+              ) : null}
+            </div>
+          ) : null}
+
           {group.ruleEvidence ? (
             <div className="notice">
               <strong>Rule evidence:</strong> {group.ruleEvidence.slice(0, 420)}
@@ -1055,6 +1129,9 @@ export default function FacebookGroupsAgentPage({
             <button className="button button--ghost" type="button" onClick={discoverGroups} disabled={Boolean(busy)}>
               {busy === "discovery" ? "Discovering." : "Discover New Groups"}
             </button>
+            <button className="button button--ghost" type="button" onClick={() => setMuseImport((current) => (current?.open ? null : { open: true, files: [], errors: [], saved: null }))} disabled={Boolean(busy)}>
+              Import Muse Data
+            </button>
             <button className="button button--ghost" type="button" onClick={() => void startCheckRun("groups")} disabled={Boolean(busy) || !groupQueue.length}>
               {busy === "inspection" ? "Checking Groups." : `Check All Groups (${groupQueue.length})`}
             </button>
@@ -1093,6 +1170,68 @@ export default function FacebookGroupsAgentPage({
         </div>
 
         {message ? <div className="notice">{message}</div> : null}
+        {museImport?.open ? (
+          <div className="panel panel--nested" style={{ boxShadow: "none", marginBottom: 12 }}>
+            <h3 style={{ marginTop: 0 }}>Import Meta Muse group data</h3>
+            <p>
+              Choose one or more Muse CSV exports. Groups are matched on their Facebook group ID and URL, including archived groups.
+              Existing statuses, posting history, approval records and archive decisions are never changed; Muse's membership size,
+              area, rules and restrictions are added to each group. Groups you have not joined are never marked ready to post.
+            </p>
+            <label className="field" style={{ maxWidth: 420 }}>
+              <span className="field__label">Muse CSV files</span>
+              <input className="field__input" type="file" multiple accept=".csv,text/csv" onChange={(event) => void readMuseFiles(event)} />
+            </label>
+            {(museImport.errors || []).map((error) => <div className="notice notice--error" key={error}>{error}</div>)}
+            {(museImport.files || []).map((file) => (
+              <div className="posting-card__meta" key={file.name} style={{ alignItems: "center" }}>
+                <span><strong>{file.name}</strong> · {file.rows.length} groups{file.invalid.length ? ` · ${file.invalid.length} rows skipped (no group ID or URL)` : ""}</span>
+                <span>
+                  Membership{" "}
+                  <select value={file.membership} onChange={(event) => setMuseFileMembership(file.name, event.target.value)}>
+                    <option value="auto">From Muse's notes</option>
+                    <option value="member">Groups I have joined</option>
+                    <option value="not_member">Groups I have not joined</option>
+                  </select>
+                </span>
+              </div>
+            ))}
+            {musePreview && !museImport.saved ? (
+              <div className="notice">
+                <strong>Preview:</strong> {musePreview.rows} rows · {musePreview.matched.length} match existing groups
+                ({musePreview.archivedKept.length} archived, kept archived) · {musePreview.added.length} new
+                ({musePreview.added.filter((item) => item.membership === "not_member").length} not joined) · {musePreview.held.length} held for review
+                · {musePreview.conflicts.length} membership differences
+                {musePreview.otherProduct.length ? ` · ${musePreview.otherProduct.length} are Van Finance groups (kept as Van Finance, not shown on this page)` : ""}
+                {musePreview.held.length ? (
+                  <>
+                    <br /><strong>Held (same name as a stored group whose Facebook ID is not known yet; not imported):</strong>{" "}
+                    {musePreview.held.map((item) => `${item.name} → ${item.possibleMatches.map((match) => match.url).join(", ")}`).join("; ")}
+                  </>
+                ) : null}
+                {musePreview.conflicts.length ? (
+                  <>
+                    <br /><strong>Membership differences (recorded, nothing changed):</strong>{" "}
+                    {musePreview.conflicts.map((item) => `${item.name} (Muse: ${item.membership === "member" ? "joined" : "not joined"}; CRM: ${item.crm})`).join("; ")}
+                  </>
+                ) : null}
+              </div>
+            ) : null}
+            {museImport.saved ? (
+              <div className="notice">
+                Saved to {museImport.saved.savedTo}: {museImport.saved.report.matched.length} updated, {museImport.saved.report.added.length} added,
+                {" "}{museImport.saved.report.held.length} held. Run Check All Groups to live-check the new groups.
+              </div>
+            ) : null}
+            <div className="card-actions">
+              <button className="button button--primary" type="button" onClick={() => void applyMuseImport()}
+                disabled={Boolean(busy) || !museImport.files?.length || Boolean(museImport.saved)}>
+                {busy === "muse-import" ? "Importing." : "Apply import"}
+              </button>
+              <button className="button button--ghost" type="button" onClick={() => setMuseImport(null)}>Close</button>
+            </div>
+          </div>
+        ) : null}
         {checkRun ? (() => {
           const total = checkRun.keys.length;
           const finished = (checkRun.done || []).length;

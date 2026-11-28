@@ -218,6 +218,9 @@ function productAllowed(group, productKey) {
     group?.postStatus === "accepted"
   );
   if (proven) return true;
+  // Groups the owner researched and imported from Meta Muse stay visible even when
+  // they are UK-wide; the discovery filter is only for groups found automatically.
+  if (group?.muse && !group?.archived) return true;
 
   const relevant = isVehicleClassifiedGroup(group);
   if (productKey === "rent2buy") {
@@ -392,7 +395,8 @@ export function saveFacebookGroups(groups, options = {}) {
   if (typeof window === "undefined") return;
   const snapshot = Array.isArray(groups) ? groups : [];
   window.localStorage.setItem(GROUP_STORAGE_KEY, JSON.stringify(snapshot));
-  if (options.remote !== false && remoteSyncReady) queueRemoteFacebookGroupsSave(snapshot);
+  if (options.remote !== false && remoteSyncReady) return queueRemoteFacebookGroupsSave(snapshot);
+  return null;
 }
 
 export function mergeFacebookGroups(existing, incoming) {
