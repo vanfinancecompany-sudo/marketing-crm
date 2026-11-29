@@ -7,9 +7,9 @@ This Chrome extension is the local browser bridge between the Marketing CRM and 
 1. In Marketing CRM → Van Finance Marketplace or Rent2Buy Marketplace, choose an eligible van and press **Advertise on Marketplace**.
 2. The CRM validates DealerKit vehicle data, the product-specific Marketplace price and the ordered product CMS image gallery.
 3. The extension stores that one pending job and Facebook Marketplace opens.
-4. The extension fills the vehicle form and uploads the ordered CMS images.
-5. The user reviews the advert and clicks Facebook's **Publish** button manually.
-6. A listing is only reported back as published when the helper saw that manual Publish click and the same Facebook tab then navigated to a real `/marketplace/item/...` URL.
+4. **Step 1 (Vehicle for sale):** the extension fills the vehicle form and uploads the ordered CMS images. The user checks it and clicks Facebook's **Next** button.
+5. **Step 2 (List in more places):** the extension ticks up to Facebook's stated limit ("You can list in up to 20 groups"; Facebook refuses a 21st) from the groups Facebook offers, using the CRM's ranked group plan: only groups whose name matches one CRM group exactly, with a consistent member count, that suit the van's product, area and the group's rules, and were not used too recently. Unrelated, unknown and ambiguous groups are never ticked. If the plan or the step is missing, nothing is ticked. The user reviews or changes the ticks and clicks Facebook's **Publish** button manually.
+6. The groups ticked at the moment of Publish are sent back with the receipt, so the CRM can rotate groups between vans. A listing is only reported back as published when the helper saw that manual Publish click and the same Facebook tab then navigated to a real `/marketplace/item/...` URL.
 7. The CRM records the confirmed advert and removes that van from the Marketplace to-do list.
 
 The Marketplace listing workflow leaves Publish to the user. The extension never handles Facebook credentials or bypasses account security checks.

@@ -5,6 +5,8 @@
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const report = [];
   let currentJob = null;
+  let step2 = null; // Step 2 ("List in more places") group selection result
+  let step2Watcher = null;
 
   function fold(value) {
     return String(value || "")
@@ -379,11 +381,125 @@
       ${failed.length
         ? `<div style="margin-top:8px;color:#ffd5d5"><b>Needs attention:</b><br>${failed.map((item) => `• ${item.field}: ${item.detail}`).join("<br>")}</div>`
         : `<div style="margin-top:8px;color:#bfffc8"><b>Everything attempted and verified successfully.</b></div>`}
-      <div style="margin-top:10px;color:#ddd"><b>Nothing has been published.</b> Check the listing, then click Facebook's Publish button yourself.</div>
+      ${step2Summary()}
+      <div style="margin-top:10px;color:#ddd"><b>Nothing has been published.</b> ${step2?.status === "done" || step2?.status === "none"
+        ? "Review the ticked groups (untick any you do not want), then click Facebook's Publish button yourself."
+        : "Step 1: check the listing, then click Next. Step 2: the helper ticks suitable groups; review them, then click Publish yourself."}</div>
       <button id="vfc-marketplace-helper-close" style="margin-top:10px;border:0;border-radius:8px;padding:8px 12px;font-weight:700;cursor:pointer">Close</button>
     `;
     document.body.appendChild(panel);
     panel.querySelector("#vfc-marketplace-helper-close")?.addEventListener("click", () => panel.remove());
+  }
+
+  function escapeHtml(value) {
+    return String(value || "").replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]));
+  }
+
+  function step2Summary() {
+    if (!step2) return "";
+    if (step2.status === "no-plan") {
+      return '<div style="margin-top:8px;color:#ffe9a8"><b>Step 2 groups:</b> no CRM group list came with this advert, so no groups were ticked.</div>';
+    }
+    const skipped = Object.entries(step2.skipped || {}).map(([reason, count]) => `${count} ${escapeHtml(reason)}`).join(" · ");
+    const ticked = (step2.ticked || []).map((item) => `• ${escapeHtml(item.name)}`).join("<br>");
+    const failed = (step2.failed || []).length ? `<div style="color:#ffd5d5">Could not tick: ${step2.failed.map(escapeHtml).join(", ")}</div>` : "";
+    return `<div style="margin-top:8px"><b>Step 2 groups:</b> ticked ${(step2.ticked || []).length} of Facebook's limit of ${step2.limit}${step2.alreadyTicked ? ` (${step2.alreadyTicked} already ticked)` : ""}.</div>
+      ${ticked ? `<div style="margin-top:4px;color:#bfffc8">${ticked}</div>` : ""}
+      ${failed}
+      ${skipped ? `<div style="margin-top:4px;color:#ccc;font-size:12px">Left unticked: ${skipped}</div>` : ""}`;
+  }
+
+  function scrollableAncestors(element) {
+    const result = [];
+    for (let node = element?.parentElement; node && node !== document.body; node = node.parentElement) {
+      if (node.scrollHeight > node.clientHeight + 20 && !["visible", ""].includes(getComputedStyle(node).overflowY)) result.push(node);
+    }
+    return result;
+  }
+
+  // Facebook may render a long group list progressively: scroll it to the end first.
+  async function loadWholeGroupList() {
+    const first = document.querySelector('[role="checkbox"]');
+    const containers = scrollableAncestors(first);
+    let previous = -1;
+    for (let attempt = 0; attempt < 12; attempt += 1) {
+      const count = document.querySelectorAll('[role="checkbox"]').length;
+      if (count === previous) break;
+      previous = count;
+      containers.forEach((node) => { node.scrollTop = node.scrollHeight; });
+      await sleep(450);
+    }
+    containers.forEach((node) => { node.scrollTop = 0; });
+  }
+
+  async function selectStep2Groups(job) {
+    const groups = window.VFCMarketplaceGroups;
+    if (!groups) return;
+    if (!job.groupPlan?.candidates?.length) {
+      step2 = { status: "no-plan" };
+      showReport(job);
+      return;
+    }
+    await loadWholeGroupList();
+    const limit = groups.limitFromText(document.body?.innerText || "", job.groupPlan.limit || groups.DEFAULT_LIMIT);
+    const offered = groups.readOfferedGroups(document);
+    const choice = groups.chooseGroups(offered, job.groupPlan, limit);
+    const ticked = [];
+    const failed = [];
+    for (const { index, candidate } of choice.toTick) {
+      const row = groups.readOfferedGroups(document)[index];
+      if (!row || row.disabled || groups.normaliseGroupName(row.name) !== groups.normaliseGroupName(offered[index].name)) {
+        failed.push(offered[index].name);
+        continue;
+      }
+      fireRealisticClick(row.checkbox);
+      await sleep(350);
+      if (row.checkbox.getAttribute("aria-checked") === "true") {
+        ticked.push({ name: row.name, key: candidate.key, members: row.members });
+      } else {
+        failed.push(row.name);
+        // Facebook refused a tick: treat it as its limit and stop.
+        if (ticked.length + choice.alreadyTicked >= 1) break;
+      }
+    }
+    try { window.scrollTo(0, 0); } catch {}
+    step2 = { status: ticked.length ? "done" : "none", limit: choice.limit, ticked, failed, skipped: choice.skipped, alreadyTicked: choice.alreadyTicked, offered: offered.length };
+    showReport(job);
+    chrome.runtime.sendMessage({
+      type: "MARKETPLACE_GROUPS_SELECTED",
+      jobId: job.id,
+      selection: { limit: choice.limit, offered: offered.length, ticked: ticked.map(({ name, key }) => ({ name, key })), skipped: choice.skipped },
+    }).catch(() => {});
+  }
+
+  function watchForStep2(job) {
+    if (step2Watcher) return;
+    const started = Date.now();
+    let running = false;
+    step2Watcher = setInterval(async () => {
+      if (Date.now() - started > 45 * 60 * 1000 || step2) {
+        clearInterval(step2Watcher);
+        return;
+      }
+      if (running || !window.VFCMarketplaceGroups?.isListInMorePlaces(document)) return;
+      running = true;
+      await sleep(900); // let Facebook finish rendering the group list
+      try { await selectStep2Groups(job); } catch (error) {
+        step2 = { status: "none", limit: 0, ticked: [], failed: [String(error?.message || error)], skipped: {} };
+        showReport(job);
+      }
+      running = false;
+    }, 800);
+  }
+
+  // Groups ticked at the moment Publish is clicked (the user may have changed them).
+  function tickedGroupsNow() {
+    const groups = window.VFCMarketplaceGroups;
+    if (!groups || !groups.isListInMorePlaces(document)) return [];
+    const plan = new Map((currentJob?.groupPlan?.candidates || []).map((candidate) => [groups.normaliseGroupName(candidate.matchName || candidate.name), candidate]));
+    return groups.readOfferedGroups(document)
+      .filter((row) => row.checked)
+      .map((row) => ({ name: row.name, key: plan.get(groups.normaliseGroupName(row.name))?.key || "" }));
   }
 
   function publishClickListener(event) {
@@ -397,6 +513,7 @@
     chrome.runtime.sendMessage({
       type: "MARKETPLACE_PUBLISH_CLICKED",
       jobId: currentJob.id,
+      groupsTicked: tickedGroupsNow(),
     }).catch(() => {});
   }
 
@@ -449,6 +566,7 @@
     await setTextVerified("Description", job.description, { attempts: 5, settle: 900 });
 
     showReport(job);
+    watchForStep2(job);
     await chrome.runtime.sendMessage({
       type: "MARKETPLACE_FILL_COMPLETED",
       jobId: job.id,

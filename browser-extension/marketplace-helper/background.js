@@ -757,6 +757,7 @@ async function createPublishReceipt(pending, listingUrl) {
     listingUrl,
     publishedAt: new Date().toISOString(),
     imageCount: Number(pending.job.imageCount || pending.job.images?.length || 0),
+    groups: Array.isArray(pending.groupsTicked) ? pending.groupsTicked : (pending.groupSelection?.ticked || []),
   };
 
   await chrome.storage.local.set({ [LAST_RECEIPT_KEY]: receipt });
@@ -876,6 +877,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
       pending.facebookTabId = sender?.tab?.id || pending.facebookTabId;
       pending.publishClickedAt = Date.now();
+      if (Array.isArray(message.groupsTicked)) pending.groupsTicked = message.groupsTicked.slice(0, 40);
+      await savePendingJob(pending);
+      sendResponse({ ok: true });
+      return;
+    }
+
+    if (message?.type === "MARKETPLACE_GROUPS_SELECTED") {
+      const pending = await getPendingJob();
+      if (!pending || pending.job?.id !== message.jobId) {
+        sendResponse({ ok: false });
+        return;
+      }
+      pending.groupSelection = message.selection || null;
       await savePendingJob(pending);
       sendResponse({ ok: true });
       return;
