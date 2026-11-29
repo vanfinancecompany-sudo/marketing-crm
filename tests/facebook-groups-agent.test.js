@@ -249,7 +249,7 @@ test("CRM exposes separate New, Pending Membership, Awaiting and Proven pipeline
 });
 
 test("Chrome helper can discover and inspect groups without auto-posting", () => {
-  assert.equal(manifest.version, "1.2.46");
+  assert.equal(manifest.version, "1.2.47");
   assert.equal(manifest.name, "VFC Facebook Helper");
   assert.ok(manifest.permissions.includes("alarms"));
   assert.ok(
@@ -1011,7 +1011,7 @@ test("acceptance checker recognises a visible advert on the exact registration s
 
 test("acceptance checker waits for Facebook search results to render", () => {
   assert.match(groupsHelperSource, /waitStarted = Date\.now\(\)/);
-  assert.match(groupsHelperSource, /Date\.now\(\) - waitStarted < 9000/);
+  assert.match(groupsHelperSource, /Date\.now\(\) - waitStarted < 12000/);
   assert.doesNotMatch(groupsHelperSource, /resultAnchors\.length \|\| evidenceLines\.length/);
   assert.match(groupsHelperSource, /evidenceLines = wantedReg \? registrationEvidenceLines/);
   assert.match(pageSource, /Math\.min\(25, awaitingGroups\.length \|\| 25\)/);

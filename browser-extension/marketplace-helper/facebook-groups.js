@@ -598,6 +598,74 @@
     });
   }
 
+  // Facebook group search hides some results until its post filters are switched on.
+  // Verified 29 Nov 2026 in the signed-in browser, two layouts:
+  //   - one switch, "View posts": without it the search can say "We didn't find anything"
+  //     even though the advert exists;
+  //   - two switches, "Posts You've Seen" and "Most recent": the advert still shows with both on.
+  // The switches are <input role="switch" aria-label="..."> and each adds a filter to the URL in place.
+  const POST_SEARCH_FILTER = /^(?:view posts|posts you'?ve seen|most recent)$/i;
+
+  function postSearchFilterSwitches() {
+    return [...document.querySelectorAll('[role="switch"]')]
+      .filter((element) => POST_SEARCH_FILTER.test(clean(element.getAttribute("aria-label"))));
+  }
+
+  function switchIsOn(element) {
+    return element?.getAttribute("aria-checked") === "true" || element?.checked === true;
+  }
+
+  function postSearchRunKey() {
+    let query = "";
+    try { query = normalizeRegistration(new URL(location.href).searchParams.get("q")); } catch {}
+    return `vfc-post-search-filter-runs:${location.pathname.replace(/\/$/, "")}:${query}`;
+  }
+
+  async function applyPostSearchFilters() {
+    if (!/^\/groups\/[^/]+\/search\/?$/i.test(location.pathname)) return { layout: "not-search", applied: [], failed: [] };
+    let switches = [];
+    const started = Date.now();
+    while (Date.now() - started < 10000) {
+      switches = postSearchFilterSwitches();
+      if (switches.length || contentUnavailable(document.body?.innerText || "")) break;
+      await sleep(400);
+    }
+    const labels = [...new Set(switches.map((element) => clean(element.getAttribute("aria-label"))))];
+    const layout = labels.some((label) => /view posts/i.test(label)) ? "view-posts"
+      : labels.length ? "seen-and-recent" : "none";
+    const applied = [];
+    const failed = [];
+    // Some groups reload the whole page when a switch is clicked; the check then starts again
+    // on the reloaded page with that switch already on. Count runs per search so a page that
+    // keeps reloading can never loop: after 4 runs, check with whatever filters are on.
+    let runs = 0;
+    const runKey = postSearchRunKey();
+    try {
+      runs = Number(sessionStorage.getItem(runKey) || 0) + 1;
+      sessionStorage.setItem(runKey, String(runs));
+    } catch {}
+    if (runs > 4) {
+      return { layout, applied: labels.filter((label) => switchIsOn(postSearchFilterSwitches().find((element) => clean(element.getAttribute("aria-label")) === label))), failed: [], stoppedAfterReloads: true };
+    }
+    for (const label of labels) {
+      // Facebook re-renders after each switch, so look the switch up again every time.
+      const find = () => postSearchFilterSwitches().find((element) => clean(element.getAttribute("aria-label")) === label);
+      const current = find();
+      if (!current) { failed.push(label); continue; }
+      if (switchIsOn(current)) { applied.push(label); continue; }
+      current.click();
+      let on = false;
+      const clicked = Date.now();
+      while (Date.now() - clicked < 6000) {
+        if (switchIsOn(find())) { on = true; break; }
+        await sleep(300);
+      }
+      (on ? applied : failed).push(label);
+      if (on) await sleep(1500); // let the filtered results replace the old ones
+    }
+    return { layout, applied, failed };
+  }
+
   async function checkPostedStatus(state) {
     const target = state?.job?.groups?.[state.groupIndex] || {};
     const wantedReg = normalizeRegistration(target.registration);
@@ -623,10 +691,13 @@
 
     // Facebook group search results often render several seconds after navigation.
     // Wait for real registration evidence instead of taking a one-off snapshot too early.
+    // Switch on Facebook's post filters first; a search without them can miss a live advert.
+    // A search that still shows nothing stays "not found yet" and is never treated as declined.
+    const searchFilters = await applyPostSearchFilters().catch(() => ({ layout: "error", applied: [], failed: [] }));
     let resultAnchors = [];
     let evidenceLines = [];
     const waitStarted = Date.now();
-    while (Date.now() - waitStarted < 9000) {
+    while (Date.now() - waitStarted < 12000) {
       resultAnchors = [...document.querySelectorAll(
         'a[href*="/posts/"], a[href*="/permalink/"], a[href*="multi_permalinks="], a[href*="story_fbid="]'
       )].filter(visible);
@@ -641,6 +712,7 @@
       await sleep(500);
     }
 
+    try { sessionStorage.removeItem(postSearchRunKey()); } catch {}
     const pageText = clean(document.body?.innerText || "");
     const unavailable = contentUnavailable(pageText);
     const declined = /post (?:was )?(?:declined|rejected)|declined by (?:an )?admin|rejected by (?:an )?admin|your post was not approved|post was not approved/i.test(pageText);
@@ -702,6 +774,7 @@
         unavailable,
         matchedUrl,
         matchMethod,
+        searchFilters,
         checkedAt: new Date().toISOString(),
         ...(target.postedAt ? { postedAt: target.postedAt } : {}),
       },
@@ -1289,6 +1362,7 @@
       submitAutomaticRenewal,
       classifyRenewalFeedback,
       findRenewalAdvert,
+      applyPostSearchFilters,
       checkPostedStatus,
       prepareGroupPost,
     });
