@@ -21,7 +21,10 @@ import { marketplaceHistory } from "../lib/marketplaceGroupHistory.js";
 // Facebook's own Step 2 text (verified 28 Nov 2026): "You can list in up to 20 groups."
 // The helper also reads the limit from the page and uses the lower of the two.
 export const MARKETPLACE_GROUP_LIMIT = 20;
-export const MARKETPLACE_PLAN_CANDIDATES = 80;
+// Every eligible group is sent: the helper can only tick groups Facebook offers,
+// and those are not always the CRM's highest-ranked ones.
+export const MARKETPLACE_PLAN_CANDIDATES = 500;
+const NON_UK_PATTERN = /\b(?:fraser valley|british columbia|langley bc|canada|usa|united states|australia|new zealand|ireland only)\b/i;
 const DAY = 86400000;
 const SAME_VEHICLE_GAP_DAYS = 14;
 const FREQUENCY_LIMIT_GAP_DAYS = 7;
@@ -34,6 +37,7 @@ export function normaliseMarketplaceGroupName(value) {
   return String(cleanGroupName(value) || value || "")
     .toLowerCase()
     .normalize("NFKD")
+    .replace(/&/g, " and ")
     .replace(/[^a-z0-9]+/g, " ")
     .trim();
 }
@@ -83,6 +87,7 @@ export function marketplaceExclusion(group, { pipeline = "rent2buy", registratio
   const proven = groupPipeline(group) === "proven" || Number(group.acceptedPostCount || 0) > 0;
   if (!proven && !group.muse && !isRelevantAdvertisingGroup(group)) return "not a selling or vehicle group";
 
+  if (NON_UK_PATTERN.test([group.name, group.area, group.muse?.area].filter(Boolean).join(" "))) return "outside the UK";
   if (pipeline === "rent2buy") {
     const local = isRent2BuyLocalGroup(group);
     const described = [group.name, group.area, group.muse?.area];
@@ -166,4 +171,40 @@ export function buildMarketplaceGroupPlan(groups, job = {}, now = new Date()) {
     eligibleCount: unique.length,
     excluded,
   };
+}
+
+// Adds the group plan to a Marketplace job. If the groups cannot be loaded the job
+// goes ahead without one and the helper simply skips Step 2 selection.
+export async function attachMarketplaceGroupPlan(job, { fetchGroups, now = new Date() } = {}) {
+  try {
+    const load = fetchGroups || (await import("./facebookGroupsAgent.js")).fetchFacebookGroupsState;
+    const groups = await load();
+    const plan = buildMarketplaceGroupPlan(groups, job, now);
+    return plan.candidates.length ? { ...job, groupPlan: plan } : job;
+  } catch (error) {
+    console.warn("Marketplace group plan unavailable; continuing without group selection.", error);
+    return job;
+  }
+}
+
+// After Facebook confirms the listing, records which groups it was listed in.
+export async function recordMarketplaceGroupDistribution(receipt) {
+  const groups = (Array.isArray(receipt?.groups) ? receipt.groups : []).filter((group) => group?.key);
+  if (!groups.length || !receipt?.jobId || typeof fetch !== "function") return { ok: true, skipped: true };
+  const response = await fetch("/api/facebook-groups-state", {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json" },
+    body: JSON.stringify({
+      marketplaceDistribution: {
+        jobId: receipt.jobId,
+        registration: receipt.registration,
+        pipeline: receipt.pipeline,
+        listingUrl: receipt.listingUrl,
+        publishedAt: receipt.publishedAt,
+        groups: groups.map((group) => ({ key: group.key, name: group.name })),
+      },
+    }),
+  });
+  if (!response.ok) throw new Error(`Marketplace group history returned HTTP ${response.status}`);
+  return response.json();
 }

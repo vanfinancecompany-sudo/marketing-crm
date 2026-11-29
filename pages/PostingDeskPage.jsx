@@ -12,6 +12,7 @@ import {
   sendMarketplaceJobToExtension,
 } from "../services/marketplaceAutomation.js";
 import { formatDateShort } from "../utils/creativeUtils.js";
+import { attachMarketplaceGroupPlan, recordMarketplaceGroupDistribution } from "../services/marketplaceGroupSelection.js";
 
 const POSTING_HISTORY_DAYS = 365;
 const FACEBOOK_URLS = {
@@ -748,7 +749,7 @@ export default function PostingDeskPage({
     );
 
     try {
-      const job = await buildJob(vehicle, caption || vehicle.caption || "");
+      const job = await attachMarketplaceGroupPlan(await buildJob(vehicle, caption || vehicle.caption || ""));
       renderPreparationState(
         "Preparing Facebook Marketplace",
         `${job.registration} is ready. Handing the listing to the VFC Marketplace Helper…`,
@@ -761,7 +762,7 @@ export default function PostingDeskPage({
 
       setPreparedKeys((current) => new Set([...current, key]));
       setActionMessage(
-        `${job.registration} prepared for ${job.location} with ${job.imageCount} ordered CMS image${job.imageCount === 1 ? "" : "s"}. Facebook will fill automatically. Publish it there, then the CRM will mark it advertised when Facebook confirms the live listing.`,
+        `${job.registration} prepared for ${job.location} with ${job.imageCount} ordered CMS image${job.imageCount === 1 ? "" : "s"}. Facebook will fill Step 1 automatically. Check it and click Next; on Step 2 the helper ticks suitable groups (${job.groupPlan ? `up to ${job.groupPlan.limit}` : "none available"}). Review them, then click Publish yourself. The CRM marks it advertised when Facebook confirms the live listing.`,
       );
 
       if (marketplaceWindow && !marketplaceWindow.closed) {
@@ -864,6 +865,7 @@ export default function PostingDeskPage({
       if (expectedDestination && normalizeMarketplaceDestination(destination) !== expectedDestination) return;
 
       const confirmed = await confirmFacebookPosted(vehicle, destination, receipt);
+      if (confirmed) recordMarketplaceGroupDistribution(receipt).catch((error) => console.warn("Could not record Marketplace groups.", error));
       if (confirmed && receipt.id) {
         window.postMessage({
           source: "vfc-marketing-crm",
@@ -893,7 +895,7 @@ export default function PostingDeskPage({
             <h3>{title}</h3>
             <p>
               {isMarketplaceDestination(destination)
-                ? `Choose a ${marketplaceProductLabel(destination)} van. The Marketplace helper prepares the ordered CMS photos and fills Facebook automatically. You still review the advert and click Publish yourself.`
+                ? `Choose a ${marketplaceProductLabel(destination)} van. The Marketplace helper prepares the ordered CMS photos and fills Step 1 automatically. Click Next, review the groups the helper ticks on Step 2, then click Publish yourself.`
                 : isFacebookPageDestination(destination)
                   ? "Prepare the advert, post it on Facebook, then confirm it here. Only confirmed posts count towards your daily total."
                   : `Dedicated stock posting page for ${destination}.`}
