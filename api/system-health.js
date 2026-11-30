@@ -247,8 +247,21 @@ async function checkBuffer() {
       url: BUFFER_API_URL,
       token,
       query: bufferHealthPostsQuery(channelIds),
+      // Health checks read only; publishing runs own token renewal.
+      allowOAuthRefresh: false,
     });
   } catch (error) {
+    if (error?.code === "BUFFER_OAUTH_REFRESH_DEFERRED") {
+      return {
+        ok: true,
+        facebook_ok: true,
+        instagram_ok: true,
+        checked_at: checkedAt(),
+        duration_ms: Date.now() - startedAt,
+        degraded: true,
+        reason: "buffer_oauth_renewal_pending",
+      };
+    }
     if (isBufferRateLimitCooldownError(error)) {
       return {
         ok: true,

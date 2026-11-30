@@ -18,6 +18,9 @@ import {
   getFacebookHelperStatus,
   groupCheckQueue,
   groupDueState,
+  groupPostingLabel,
+  isReadyToTest,
+  isUnsuitableForTesting,
   groupPipeline,
   hydrateFacebookGroups,
   loadFacebookGroups,
@@ -38,6 +41,7 @@ import {
   startFacebookGroupInspection,
   startFacebookPostStatusCheck,
 } from "../services/facebookGroupsAgent.js";
+import { mergeMuseGroupImport, museFlagLabel, parseMuseGroupsCsv } from "../services/museGroupImport.js";
 import { londonDateKey } from "../lib/marketingDailyOperations.js";
 import { groupActivitySourceId } from "../lib/rent2buyGroupRenewals.js";
 import { recordDailyMarketingActivity } from "../services/marketingDailyOperations.js";
@@ -206,7 +210,8 @@ export default function FacebookGroupsAgentPage({
   const [usedVehicleKeys, setUsedVehicleKeys] = useState(() => loadUsedVanKeys(productKey));
   const [statusFilter, setStatusFilter] = useState("All");
   const [segmentFilter, setSegmentFilter] = useState("All");
-  const [pipelineView, setPipelineView] = useState("new");
+  const [pipelineView, setPipelineView] = useState("ready");
+  const suitableSeen = useRef(new Set());
   const [showArchived, setShowArchived] = useState(false);
   const [busy, setBusy] = useState("");
   const [checkRun, setCheckRunState] = useState(() => loadCheckRun(productKey));
@@ -247,6 +252,7 @@ export default function FacebookGroupsAgentPage({
   }
   const [message, setMessage] = useState("");
   const [lastRun, setLastRun] = useState(null);
+  const [museImport, setMuseImport] = useState(null);
   const [helperStatus, setHelperStatus] = useState({
     checking: true,
     connected: false,
@@ -271,7 +277,17 @@ export default function FacebookGroupsAgentPage({
   );
 
   const newGroups = useMemo(
-    () => activeGroups.filter((group) => groupPipeline(group) === "new"),
+    () => activeGroups.filter((group) => groupPipeline(group) === "new" && !isUnsuitableForTesting(group)),
+    [activeGroups],
+  );
+
+  const readyGroups = useMemo(
+    () => activeGroups.filter((group) => isReadyToTest(group)),
+    [activeGroups],
+  );
+
+  const unsuitableGroups = useMemo(
+    () => activeGroups.filter((group) => isUnsuitableForTesting(group)),
     [activeGroups],
   );
 
@@ -309,7 +325,11 @@ export default function FacebookGroupsAgentPage({
         ? awaitingGroups
         : pipelineView === "membership_pending"
           ? membershipPendingGroups
-          : newGroups;
+          : pipelineView === "ready"
+            ? readyGroups
+            : pipelineView === "unsuitable"
+              ? unsuitableGroups
+              : newGroups;
 
   const visibleGroups = useMemo(
     () => pipelineGroups
@@ -478,6 +498,8 @@ export default function FacebookGroupsAgentPage({
     const result = {
       total: activeGroups.length,
       new: newGroups.length,
+      ready: readyGroups.length,
+      unsuitable: unsuitableGroups.length,
       membershipPending: membershipPendingGroups.length,
       awaiting: awaitingGroups.length,
       proven: provenGroups.length,
@@ -491,7 +513,12 @@ export default function FacebookGroupsAgentPage({
       else if (group.status !== "Red") result.amber += 1;
     }
     return result;
-  }, [activeGroups, newGroups, membershipPendingGroups, awaitingGroups, provenGroups, dueGroups, archivedGroups]);
+  }, [activeGroups, newGroups, readyGroups, unsuitableGroups, membershipPendingGroups, awaitingGroups, provenGroups, dueGroups, archivedGroups]);
+
+  const musePreview = useMemo(
+    () => (museImport?.files?.length ? mergeMuseGroupImport(groups, museImport.files).report : null),
+    [groups, museImport],
+  );
 
   useEffect(() => {
     setUsedVehicleKeys(loadUsedVanKeys(productKey));
@@ -762,6 +789,78 @@ export default function FacebookGroupsAgentPage({
     }
   }
 
+  async function readMuseFiles(event) {
+    const chosen = [...(event.target.files || [])];
+    event.target.value = "";
+    if (!chosen.length) return;
+    const files = [];
+    const errors = [];
+    for (const file of chosen) {
+      try {
+        files.push({ name: file.name, membership: "auto", ...parseMuseGroupsCsv(await file.text()) });
+      } catch (error) {
+        errors.push(`${file.name}: ${error.message || "could not be read"}`);
+      }
+    }
+    setMuseImport((current) => ({
+      open: true,
+      files: [...(current?.files || []).filter((existing) => !files.some((file) => file.name === existing.name)), ...files],
+      errors,
+      saved: null,
+    }));
+  }
+
+  function setMuseFileMembership(name, membership) {
+    setMuseImport((current) => current && ({
+      ...current,
+      saved: null,
+      files: current.files.map((file) => (file.name === name ? { ...file, membership } : file)),
+    }));
+  }
+
+  async function applyMuseImport() {
+    if (!museImport?.files?.length || busy) return;
+    setBusy("muse-import");
+    try {
+      const { groups: next, report } = mergeMuseGroupImport(groupsRef.current, museImport.files);
+      groupsRef.current = next;
+      setGroups(next);
+      const remote = saveFacebookGroups(next);
+      let savedTo = "this browser only (the CRM database was not reachable; reload the page to sync)";
+      if (remote) {
+        await remote;
+        savedTo = "the CRM database";
+      }
+      setMuseImport((current) => ({ ...current, saved: { report, savedTo } }));
+      setMessage(`Meta Muse import saved to ${savedTo}: ${report.matched.length} existing groups updated, ${report.added.length} new groups added, ${report.held.length} held for review, ${report.conflicts.length} membership differences noted.`);
+    } catch (error) {
+      setMessage(`Meta Muse import could not be saved to the CRM database: ${error.message || error}. Nothing in Facebook was changed.`);
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function openNextSuitableGroup() {
+    if (busy) return;
+    if (!selectedVehicle) {
+      setMessage("Choose a van in Post setup first, then use Next Suitable Group.");
+      return;
+    }
+    let next = readyGroups.find((group) => !suitableSeen.current.has(checkQueueKey(group)));
+    if (!next && readyGroups.length) {
+      suitableSeen.current.clear();
+      next = readyGroups[0];
+    }
+    if (!next) {
+      setMessage("No groups are ready to test yet. Run Check All Groups to find groups with normal posting.");
+      return;
+    }
+    suitableSeen.current.add(checkQueueKey(next));
+    setShowArchived(false);
+    setPipelineView("ready");
+    await preparePost(next);
+  }
+
   async function preparePost(group) {
     if (!selectedVehicle) {
       setMessage("Choose a van at the top of the page first.");
@@ -887,6 +986,10 @@ export default function FacebookGroupsAgentPage({
         <div className="posting-card__body">
           <div className="creative-card__tags">
             <span className="tag">{pipelineLabel(group)}</span>
+            <span className={`tag tag--${group.postingMode === "normal" ? "success" : ["listing_only", "posting_off", "unavailable"].includes(group.postingMode) ? "danger" : "warning"}`}
+              title={group.postingEvidence ? `Facebook showed: ${group.postingEvidence}` : undefined}>
+              {groupPostingLabel(group)}
+            </span>
             {due.due ? <span className="tag tag--success">DUE AGAIN</span> : null}
             <span className="tag">{group.segment || "Group"}</span>
             <span className="tag">{group.area || "Audience unknown"}</span>
@@ -939,6 +1042,22 @@ export default function FacebookGroupsAgentPage({
               {due.due
                 ? `Due now � last posted ${due.daysSincePost} day${due.daysSincePost === 1 ? "" : "s"} ago`
                 : `Next reminder in ${due.daysUntilDue} day${due.daysUntilDue === 1 ? "" : "s"}`}
+            </div>
+          ) : null}
+
+          {group.muse ? (
+            <div className="notice" title={group.muse.verificationNotes || undefined}>
+              <strong>Meta Muse:</strong>{" "}
+              {group.muse.fit === "unsuitable" ? "rules look unsuitable for business adverts" : group.muse.fit === "caution" ? "check rules before posting" : "no advertising restrictions stated"}
+              {group.muse.flags?.length ? ` (${group.muse.flags.map(museFlagLabel).join(", ")})` : ""}
+              {" · "}{group.muse.membership === "not_member" ? "not joined" : "joined"} when researched
+              {group.muse.area ? ` · ${group.muse.area}` : ""}
+              {group.muse.postingRestrictions && !/^none stated$/i.test(group.muse.postingRestrictions) ? (
+                <><br /><strong>Posting limits:</strong> {group.muse.postingRestrictions}</>
+              ) : null}
+              {group.muse.advertisingRules ? (
+                <><br /><strong>Rules:</strong> {group.muse.advertisingRules.slice(0, 320)}</>
+              ) : null}
             </div>
           ) : null}
 
@@ -1004,8 +1123,14 @@ export default function FacebookGroupsAgentPage({
             </p>
           </div>
           <div className="card-actions">
-            <button className="button button--primary" type="button" onClick={discoverGroups} disabled={Boolean(busy)}>
+            <button className="button button--primary" type="button" onClick={() => void openNextSuitableGroup()} disabled={Boolean(busy) || !readyGroups.length}>
+              {`Next Suitable Group (${readyGroups.length} ready)`}
+            </button>
+            <button className="button button--ghost" type="button" onClick={discoverGroups} disabled={Boolean(busy)}>
               {busy === "discovery" ? "Discovering." : "Discover New Groups"}
+            </button>
+            <button className="button button--ghost" type="button" onClick={() => setMuseImport((current) => (current?.open ? null : { open: true, files: [], errors: [], saved: null }))} disabled={Boolean(busy)}>
+              Import Muse Data
             </button>
             <button className="button button--ghost" type="button" onClick={() => void startCheckRun("groups")} disabled={Boolean(busy) || !groupQueue.length}>
               {busy === "inspection" ? "Checking Groups." : `Check All Groups (${groupQueue.length})`}
@@ -1019,6 +1144,7 @@ export default function FacebookGroupsAgentPage({
         <div className="posting-summary-strip">
           {[
             ["Active", counts.total],
+            ["Ready to Test", counts.ready],
             ["New / Testing", counts.new],
             ["Pending Membership", counts.membershipPending],
             ["Awaiting", counts.awaiting],
@@ -1044,6 +1170,68 @@ export default function FacebookGroupsAgentPage({
         </div>
 
         {message ? <div className="notice">{message}</div> : null}
+        {museImport?.open ? (
+          <div className="panel panel--nested" style={{ boxShadow: "none", marginBottom: 12 }}>
+            <h3 style={{ marginTop: 0 }}>Import Meta Muse group data</h3>
+            <p>
+              Choose one or more Muse CSV exports. Groups are matched on their Facebook group ID and URL, including archived groups.
+              Existing statuses, posting history, approval records and archive decisions are never changed; Muse's membership size,
+              area, rules and restrictions are added to each group. Groups you have not joined are never marked ready to post.
+            </p>
+            <label className="field" style={{ maxWidth: 420 }}>
+              <span className="field__label">Muse CSV files</span>
+              <input className="field__input" type="file" multiple accept=".csv,text/csv" onChange={(event) => void readMuseFiles(event)} />
+            </label>
+            {(museImport.errors || []).map((error) => <div className="notice notice--error" key={error}>{error}</div>)}
+            {(museImport.files || []).map((file) => (
+              <div className="posting-card__meta" key={file.name} style={{ alignItems: "center" }}>
+                <span><strong>{file.name}</strong> · {file.rows.length} groups{file.invalid.length ? ` · ${file.invalid.length} rows skipped (no group ID or URL)` : ""}</span>
+                <span>
+                  Membership{" "}
+                  <select value={file.membership} onChange={(event) => setMuseFileMembership(file.name, event.target.value)}>
+                    <option value="auto">From Muse's notes</option>
+                    <option value="member">Groups I have joined</option>
+                    <option value="not_member">Groups I have not joined</option>
+                  </select>
+                </span>
+              </div>
+            ))}
+            {musePreview && !museImport.saved ? (
+              <div className="notice">
+                <strong>Preview:</strong> {musePreview.rows} rows · {musePreview.matched.length} match existing groups
+                ({musePreview.archivedKept.length} archived, kept archived) · {musePreview.added.length} new
+                ({musePreview.added.filter((item) => item.membership === "not_member").length} not joined) · {musePreview.held.length} held for review
+                · {musePreview.conflicts.length} membership differences
+                {musePreview.otherProduct.length ? ` · ${musePreview.otherProduct.length} are Van Finance groups (kept as Van Finance, not shown on this page)` : ""}
+                {musePreview.held.length ? (
+                  <>
+                    <br /><strong>Held (same name as a stored group whose Facebook ID is not known yet; not imported):</strong>{" "}
+                    {musePreview.held.map((item) => `${item.name} → ${item.possibleMatches.map((match) => match.url).join(", ")}`).join("; ")}
+                  </>
+                ) : null}
+                {musePreview.conflicts.length ? (
+                  <>
+                    <br /><strong>Membership differences (recorded, nothing changed):</strong>{" "}
+                    {musePreview.conflicts.map((item) => `${item.name} (Muse: ${item.membership === "member" ? "joined" : "not joined"}; CRM: ${item.crm})`).join("; ")}
+                  </>
+                ) : null}
+              </div>
+            ) : null}
+            {museImport.saved ? (
+              <div className="notice">
+                Saved to {museImport.saved.savedTo}: {museImport.saved.report.matched.length} updated, {museImport.saved.report.added.length} added,
+                {" "}{museImport.saved.report.held.length} held. Run Check All Groups to live-check the new groups.
+              </div>
+            ) : null}
+            <div className="card-actions">
+              <button className="button button--primary" type="button" onClick={() => void applyMuseImport()}
+                disabled={Boolean(busy) || !museImport.files?.length || Boolean(museImport.saved)}>
+                {busy === "muse-import" ? "Importing." : "Apply import"}
+              </button>
+              <button className="button button--ghost" type="button" onClick={() => setMuseImport(null)}>Close</button>
+            </div>
+          </div>
+        ) : null}
         {checkRun ? (() => {
           const total = checkRun.keys.length;
           const finished = (checkRun.done || []).length;
@@ -1138,7 +1326,7 @@ export default function FacebookGroupsAgentPage({
       <section className="panel">
         <div className="panel__header">
           <div>
-            <h3>{showArchived ? "Archived / dead groups" : pipelineView === "proven" ? "Proven / Hot groups" : pipelineView === "awaiting" ? "Awaiting approval / visibility" : pipelineView === "membership_pending" ? "Pending membership" : "New & testing groups"}</h3>
+            <h3>{showArchived ? "Archived / dead groups" : pipelineView === "proven" ? "Proven / Hot groups" : pipelineView === "awaiting" ? "Awaiting approval / visibility" : pipelineView === "membership_pending" ? "Pending membership" : pipelineView === "ready" ? "Ready to test" : pipelineView === "unsuitable" ? "Listing only / posting off" : "New & testing groups"}</h3>
             <p>
               {showArchived
                 ? "Unavailable, declined or unwanted groups stay out of the working pipelines but can be restored."
@@ -1148,12 +1336,22 @@ export default function FacebookGroupsAgentPage({
                     ? "Posts already sent to Facebook and waiting for approval or visibility checks."
                     : pipelineView === "membership_pending"
                       ? "Groups where your join request is still waiting for admin approval. Once Facebook shows you as joined, they return to New & Testing."
-                      : "Fresh local selling, classified, vehicle and trade groups you have not posted to yet."}
+                      : pipelineView === "ready"
+                        ? "Untested groups where Facebook showed a normal post box (Write something / Create post). Use Next Suitable Group to work through them."
+                        : pipelineView === "unsuitable"
+                          ? "Facebook showed only Marketplace selling / listing controls, or posting is turned off. Kept out of testing, not archived; a later check can move them back."
+                          : "Untested local groups, including ones not checked yet, needing you to join first, or where Facebook did not show a clear posting option."}
             </p>
           </div>
           <div className="card-actions">
+            <button className={`button ${!showArchived && pipelineView === "ready" ? "button--primary" : "button--ghost"}`} type="button" onClick={() => { setShowArchived(false); setPipelineView("ready"); }}>
+              Ready to Test ({counts.ready})
+            </button>
             <button className={`button ${!showArchived && pipelineView === "new" ? "button--primary" : "button--ghost"}`} type="button" onClick={() => { setShowArchived(false); setPipelineView("new"); }}>
               New & Testing ({counts.new})
+            </button>
+            <button className={`button ${!showArchived && pipelineView === "unsuitable" ? "button--primary" : "button--ghost"}`} type="button" onClick={() => { setShowArchived(false); setPipelineView("unsuitable"); }}>
+              Listing only / posting off ({counts.unsuitable})
             </button>
             <button className={`button ${!showArchived && pipelineView === "membership_pending" ? "button--primary" : "button--ghost"}`} type="button" onClick={() => { setShowArchived(false); setPipelineView("membership_pending"); }}>
               Pending Membership ({counts.membershipPending})
@@ -1201,7 +1399,11 @@ export default function FacebookGroupsAgentPage({
                   ? "No posts are waiting for approval or visibility checks."
                   : pipelineView === "membership_pending"
                     ? "No group membership requests are currently pending."
-                    : "No new groups match this view yet. Run discovery to build the pipeline."}
+                    : pipelineView === "ready"
+                      ? "No groups are confirmed ready yet. Run Check All Groups: it now reads each group's posting options."
+                      : pipelineView === "unsuitable"
+                        ? "No listing-only or posting-off groups."
+                        : "No new groups match this view yet. Run discovery to build the pipeline."}
           </div>
         ) : (
           <div className="posting-card-grid posting-card-grid--dense">

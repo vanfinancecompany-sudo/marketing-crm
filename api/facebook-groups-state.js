@@ -1,4 +1,5 @@
 import { getSupabaseServiceAdmin } from "./_vansco-cache-utils.js";
+import { applyMarketplaceDistribution, mergeMarketplaceHistory } from "../lib/marketplaceGroupHistory.js";
 
 const FACEBOOK_GROUP_STATE_TABLE = "facebook_group_state";
 const FACEBOOK_GROUP_BACKUP_TABLE = "facebook_group_state_backups";
@@ -161,15 +162,49 @@ export function preserveNewerPostState(incomingRow, existingRow) {
     }
   }
   preserveIdentity(state, existingState);
+  const withHistory = mergeMarketplaceHistory(state, existingState);
 
   return {
     ...incomingRow,
     group_url: normalizeGroupUrl(state.url || incomingRow.group_url) || incomingRow.group_url,
     group_name: clean(state.name || incomingRow.group_name || "Facebook group", 500) || incomingRow.group_name,
-    finance: state.finance !== false,
-    rent2buy: state.rent2buy !== false,
-    state,
+    finance: withHistory.finance !== false,
+    rent2buy: withHistory.rent2buy !== false,
+    state: withHistory,
   };
+}
+
+// A published Marketplace listing's groups: only those rows are updated, and only
+// their Marketplace distribution history. Nothing else on the group changes.
+async function recordMarketplaceDistribution(supabase, distribution, response) {
+  const keys = [...new Set((Array.isArray(distribution?.groups) ? distribution.groups : [])
+    .map((group) => normalizeGroupUrl(group?.key || group?.url).toLowerCase())
+    .filter(Boolean))].slice(0, 40);
+  if (!keys.length || !clean(distribution?.jobId)) {
+    sendJson(response, 400, { ok: false, message: "A job ID and at least one group are required." });
+    return;
+  }
+  const { data, error } = await supabase
+    .from(FACEBOOK_GROUP_STATE_TABLE)
+    .select("group_key,group_url,group_name,finance,rent2buy,state")
+    .in("group_key", keys);
+  if (error) {
+    sendJson(response, 500, { ok: false, message: error.message || "Could not load the Marketplace groups." });
+    return;
+  }
+  const rows = (data || []).map((row) => ({
+    ...row,
+    state: applyMarketplaceDistribution(row.state || {}, distribution),
+    updated_at: new Date().toISOString(),
+  }));
+  if (rows.length) {
+    const { error: saveError } = await supabase.from(FACEBOOK_GROUP_STATE_TABLE).upsert(rows, { onConflict: "group_key" });
+    if (saveError) {
+      sendJson(response, 500, { ok: false, message: saveError.message || "Could not record the Marketplace groups." });
+      return;
+    }
+  }
+  sendJson(response, 200, { ok: true, recorded: rows.length, unknown: keys.length - rows.length });
 }
 
 export default async function handler(request, response) {
@@ -201,6 +236,10 @@ export default async function handler(request, response) {
 
     if (request.method === "POST") {
       const body = await readJsonBody(request);
+      if (body.marketplaceDistribution) {
+        await recordMarketplaceDistribution(supabase, body.marketplaceDistribution, response);
+        return;
+      }
       const input = Array.isArray(body.groups) ? body.groups.slice(0, MAX_GROUPS_PER_SAVE) : [];
       const byKey = new Map();
 
