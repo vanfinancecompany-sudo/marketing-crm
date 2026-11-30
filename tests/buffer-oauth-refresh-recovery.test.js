@@ -415,7 +415,7 @@ function blobService() {
       // Upload time matches the marker's own timestamp, as in production.
       let stamp = Date.now();
       try { const m = JSON.parse(body); stamp = Date.parse(m.updated_at || m.claimed_at || m.created_at) || stamp; } catch {}
-      const entry = { body, etag: `"v${++version}"`, uploadedAt: new Date(stamp) };
+      const entry = { body, etag: `"v${++version}"`, uploadedAt: new Date(stamp), contentType: options.contentType || "application/json" };
       objects.set(pathname, entry);
       if (!svc.staleCdn) cdn.set(pathname, entry);
       return { pathname, etag: entry.etag };
@@ -423,7 +423,7 @@ function blobService() {
     async headBlob(pathname) {
       const entry = objects.get(pathname);
       if (!entry) { const error = new Error("Vercel Blob: The requested blob does not exist"); error.name = "BlobNotFoundError"; throw error; }
-      return { url: `https://store.public.blob.vercel-storage.com/${pathname}`, etag: entry.etag, uploadedAt: entry.uploadedAt };
+      return { url: `https://store.public.blob.vercel-storage.com/${pathname}`, etag: entry.etag, uploadedAt: entry.uploadedAt, contentType: entry.contentType };
     },
     async fetchBlob(url) {
       const pathname = new URL(url).pathname.slice(1);
@@ -443,12 +443,10 @@ test("Blob lock store: create once, read content and ETag together, conditional 
   assert.equal(created, svc.objects.get("locks/a.json").etag);
   assert.equal(await store.create("locks/a.json", { version: 2, owner: "B" }), null);
   assert.equal(await store.currentEtag("locks/a.json"), created);
-  // Markers carry their own write time (the claim code always stamps one).
-  await svc.putBlob("locks/a.json", JSON.stringify({ version: 2, owner: "A", claimed_at: iso(Date.now()) }), { allowOverwrite: true });
   const read = await store.read("locks/a.json");
-  assert.equal(read.marker.owner, "A");
+  assert.equal(read.marker.state, "refreshing"); // from the content type
+  assert.equal(svc.objects.get("locks/a.json").contentType, "application/vnd.vfc.buffer-claim.refreshing+json");
   assert.equal(read.etag, svc.objects.get("locks/a.json").etag); // metadata ETag, not the public copy's
-  assert.equal(read.stale, false);
   assert.equal(await store.replace("locks/a.json", { owner: "C" }, read.etag), svc.objects.get("locks/a.json").etag);
   assert.equal(await store.replace("locks/a.json", { owner: "D" }, read.etag), null); // stale ETag
 });
@@ -481,16 +479,29 @@ test("with a fresh CDN the abandoned claim is taken over once and the token rene
   assert.equal(JSON.parse(svc.objects.get(path).body).state, "completed");
 });
 
-test("a stale public copy is never given an ETag, so it cannot be taken over", async () => {
+test("a stale public copy cannot mislead claim decisions: state, time and ETag come from metadata", async () => {
   const svc = blobService();
   const store = createBlobLockStore(svc);
   await svc.putBlob("locks/b.json", JSON.stringify({ version: 1, created_at: iso(Date.now() - 20 * HOUR) }), { allowOverwrite: false });
-  svc.staleCdn = true;
-  await svc.putBlob("locks/b.json", JSON.stringify({ version: 2, state: "refreshing", owner: "X", claimed_at: iso(Date.now()), lease_expires_at: iso(Date.now() + 90_000) }), { allowOverwrite: true });
+  svc.staleCdn = true; // the public copy keeps showing the old v1 marker
+  const live = { version: 2, state: "refreshing", owner: "X", claimed_at: iso(Date.now()), lease_expires_at: iso(Date.now() + 90_000) };
+  await svc.putBlob("locks/b.json", JSON.stringify(live), { allowOverwrite: true, contentType: "application/vnd.vfc.buffer-claim.refreshing+json" });
   const read = await store.read("locks/b.json");
-  assert.equal(read.marker.version, 1); // the CDN still serves the old copy
-  assert.equal(read.stale, true);
-  assert.equal(read.etag, "");
-  assert.equal(await store.replace("locks/b.json", { owner: "Y" }, read.etag), null);
-  assert.equal(JSON.parse(svc.objects.get("locks/b.json").body).owner, "X");
+  assert.equal(read.marker.version, 2);
+  assert.equal(read.marker.state, "refreshing");
+  assert.equal(describeRefreshLock(read.marker).status, "active"); // not "abandoned" from the stale copy
+});
+
+test("legacy markers (plain JSON content type) are aged by upload time and then taken over", async () => {
+  const svc = blobService();
+  const store = createBlobLockStore(svc);
+  const path = refreshLockPathForTest("R1");
+  // A v2 marker written by the earlier build with a plain JSON content type, 12 minutes ago.
+  await svc.putBlob(path, JSON.stringify({ version: 2, state: "refreshing", owner: "old", claimed_at: iso(Date.now() - 12 * 60 * 1000) }), { allowOverwrite: false });
+  svc.staleCdn = true;
+  const w = world();
+  const next = await w.refresh(w.state.grant, { lockStore: store });
+  assert.equal(next.refresh_token, "R2");
+  assert.deepEqual(w.state.tokenCalls, ["R1"]);
+  assert.equal(svc.objects.get(path).contentType, "application/vnd.vfc.buffer-claim.completed+json");
 });
