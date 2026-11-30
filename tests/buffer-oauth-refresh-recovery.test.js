@@ -266,3 +266,117 @@ test("monitoring never refreshes: it defers, reports overdue renewal in the day,
   const reconnect = __monitoringTokenDecisionForTest(justExpired, { version: 2, state: "reauthorize_required", last_error: "invalid_grant" }, day).error;
   assert.equal(reconnect.code, "BUFFER_OAUTH_REAUTHORIZE");
 });
+
+// ---- Ambiguous timeouts and stale owners (approval review, 30 Nov 2026) ----
+
+function timeoutError() {
+  const error = new Error("The operation was aborted due to timeout");
+  error.name = "TimeoutError";
+  return error;
+}
+
+test("ambiguous timeout where Buffer DID spend the token: one retry, then reconnect required, never a loop", async () => {
+  const w = world();
+  const tokenRequest = async (form) => {
+    w.state.tokenCalls.push(form.refresh_token);
+    // Buffer rotates R1 -> R2 but the reply never reaches this runtime.
+    w.state.validRefreshTokens.delete(form.refresh_token);
+    throw timeoutError();
+  };
+  await assert.rejects(w.refresh(w.state.grant, { tokenRequest }), { name: "TimeoutError" });
+  const released = w.onlyLock().marker;
+  assert.equal(released.state, "released");
+  assert.equal(released.outcome_uncertain, true);
+  // During the cool-down nobody touches the token.
+  await assert.rejects(w.refresh(), { code: "BUFFER_OAUTH_REFRESH_IN_PROGRESS" });
+  assert.deepEqual(w.state.tokenCalls, ["R1"]);
+  // After the cool-down exactly one owner retries; Buffer says invalid_grant; stop.
+  w.onlyLock().marker.retry_after = iso(Date.now() - 1000);
+  const retries = await Promise.allSettled([w.refresh(), w.refresh(), w.refresh()]);
+  assert.deepEqual(w.state.tokenCalls, ["R1", "R1"]);
+  assert.ok(retries.some((r) => r.status === "rejected" && r.reason.code === "BUFFER_OAUTH_REAUTHORIZE"));
+  assert.equal(w.onlyLock().marker.state, "reauthorize_required");
+  await assert.rejects(w.refresh(), { code: "BUFFER_OAUTH_REAUTHORIZE" });
+  assert.deepEqual(w.state.tokenCalls, ["R1", "R1"]);
+});
+
+test("ambiguous timeout where Buffer did NOT spend the token: the single retry recovers", async () => {
+  const w = world();
+  let first = true;
+  const tokenRequest = async (form) => {
+    if (first) { first = false; w.state.tokenCalls.push(form.refresh_token); throw timeoutError(); }
+    return w.deps.tokenRequest(form);
+  };
+  await assert.rejects(w.refresh(w.state.grant, { tokenRequest }), { name: "TimeoutError" });
+  w.onlyLock().marker.retry_after = iso(Date.now() - 1000);
+  const next = await w.refresh(w.state.grant, { tokenRequest });
+  assert.equal(next.refresh_token, "R2");
+  assert.deepEqual(w.state.tokenCalls, ["R1", "R1"]);
+});
+
+test("a former owner whose lease lapsed cannot release or overwrite the claim another runtime now holds", async () => {
+  const w = world();
+  const path = refreshLockPathForTest("R1");
+  const tokenRequest = async (form) => {
+    w.state.tokenCalls.push(form.refresh_token);
+    // While A's request is in flight its lease lapses and runtime B takes over.
+    const entry = w.state.locks.get(path);
+    w.state.locks.set(path, {
+      marker: { version: 2, state: "refreshing", owner: "B", claimed_at: iso(Date.now()), lease_expires_at: iso(Date.now() + BUFFER_OAUTH_REFRESH_LEASE_MS) },
+      etag: `${entry.etag}-B`,
+    });
+    const error = new Error("Buffer OAuth returned HTTP 503."); error.code = "HTTP_503"; error.status = 503; throw error;
+  };
+  await assert.rejects(w.refresh(w.state.grant, { tokenRequest }), { code: "HTTP_503" });
+  const marker = w.state.locks.get(path).marker;
+  assert.equal(marker.owner, "B");
+  assert.equal(marker.state, "refreshing"); // A's "released" was not applied
+  // So a third runtime still sees B's live claim and does not use the token.
+  await assert.rejects(w.refresh(), { code: "BUFFER_OAUTH_REFRESH_IN_PROGRESS" });
+  assert.deepEqual(w.state.tokenCalls, ["R1"]);
+});
+
+test("a former owner cannot mark a taken-over claim completed or reconnect-required either", async () => {
+  const w = world();
+  const path = refreshLockPathForTest("R1");
+  w.state.validRefreshTokens.clear();
+  const tokenRequest = async (form) => {
+    w.state.tokenCalls.push(form.refresh_token);
+    const entry = w.state.locks.get(path);
+    w.state.locks.set(path, { marker: { ...entry.marker, owner: "B", lease_expires_at: iso(Date.now() + BUFFER_OAUTH_REFRESH_LEASE_MS) }, etag: `${entry.etag}-B` });
+    const error = new Error("invalid_grant"); error.code = "invalid_grant"; error.status = 400; throw error;
+  };
+  await assert.rejects(w.refresh(w.state.grant, { tokenRequest }), { code: "BUFFER_OAUTH_REAUTHORIZE" });
+  assert.equal(w.state.locks.get(path).marker.owner, "B");
+  assert.equal(w.state.locks.get(path).marker.state, "refreshing");
+});
+
+test("a runtime that stalls after claiming and is taken over never calls Buffer", async () => {
+  const w = world();
+  const path = refreshLockPathForTest("R1");
+  let reads = 0;
+  const loadGrant = async () => {
+    reads += 1;
+    if (reads === 2) {
+      // Between claiming and the token request, A stalls; B takes the claim over.
+      const entry = w.state.locks.get(path);
+      w.state.locks.set(path, { marker: { ...entry.marker, owner: "B" }, etag: `${entry.etag}-B` });
+    }
+    return structuredClone(w.state.grant);
+  };
+  await assert.rejects(w.refresh(w.state.grant, { loadGrant }), { code: "BUFFER_OAUTH_REFRESH_IN_PROGRESS" });
+  assert.deepEqual(w.state.tokenCalls, []);
+});
+
+test("a runtime whose own lease is nearly over does not start a token request it cannot finish inside the lease", async () => {
+  const w = world();
+  const path = refreshLockPathForTest("R1");
+  let reads = 0;
+  const loadGrant = async () => {
+    reads += 1;
+    if (reads === 2) w.state.locks.get(path).marker.lease_expires_at = iso(Date.now() + 10_000);
+    return structuredClone(w.state.grant);
+  };
+  await assert.rejects(w.refresh(w.state.grant, { loadGrant }), { code: "BUFFER_OAUTH_REFRESH_IN_PROGRESS" });
+  assert.deepEqual(w.state.tokenCalls, []);
+});
