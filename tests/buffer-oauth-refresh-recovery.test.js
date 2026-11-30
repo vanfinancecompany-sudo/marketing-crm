@@ -32,9 +32,14 @@ function world({ refreshToken = "R1", saveFails = 0, recoveryFails = false } = {
   const lockStore = {
     async create(pathname, marker) {
       await tick();
-      if (state.locks.has(pathname)) return false;
-      state.locks.set(pathname, { marker: structuredClone(marker), etag: `e${++state.etag}` });
-      return true;
+      if (state.locks.has(pathname)) return null;
+      const etag = `e${++state.etag}`;
+      state.locks.set(pathname, { marker: structuredClone(marker), etag });
+      return etag;
+    },
+    async currentEtag(pathname) {
+      await tick();
+      return state.locks.get(pathname)?.etag || null;
     },
     async read(pathname) {
       await tick();
@@ -44,9 +49,10 @@ function world({ refreshToken = "R1", saveFails = 0, recoveryFails = false } = {
     async replace(pathname, marker, etag) {
       await tick();
       const entry = state.locks.get(pathname);
-      if (!entry || entry.etag !== etag) return false;
-      state.locks.set(pathname, { marker: structuredClone(marker), etag: `e${++state.etag}` });
-      return true;
+      if (!entry || entry.etag !== etag) return null;
+      const next = `e${++state.etag}`;
+      state.locks.set(pathname, { marker: structuredClone(marker), etag: next });
+      return next;
     },
   };
   const deps = {
@@ -375,10 +381,20 @@ test("a runtime whose own lease is nearly over does not start a token request it
   let reads = 0;
   const loadGrant = async () => {
     reads += 1;
-    if (reads === 2) w.state.locks.get(path).marker.lease_expires_at = iso(Date.now() + 10_000);
+    if (reads === 2) {
+      // This runtime stalls for 75 s after claiming: only 15 s of its 90 s lease remain.
+      const realNow = Date.now.bind(Date);
+      const start = realNow();
+      Date.now = () => realNow() + 75_000 + (realNow() - start);
+    }
     return structuredClone(w.state.grant);
   };
-  await assert.rejects(w.refresh(w.state.grant, { loadGrant }), { code: "BUFFER_OAUTH_REFRESH_IN_PROGRESS" });
+  const realNow = Date.now;
+  try {
+    await assert.rejects(w.refresh(w.state.grant, { loadGrant }), { code: "BUFFER_OAUTH_REFRESH_IN_PROGRESS" });
+  } finally {
+    Date.now = realNow;
+  }
   assert.deepEqual(w.state.tokenCalls, []);
 });
 
@@ -399,7 +415,7 @@ function blobService() {
       const entry = { body, etag: `"v${++version}"` };
       objects.set(pathname, entry);
       if (!svc.staleCdn) cdn.set(pathname, entry);
-      return { pathname };
+      return { pathname, etag: entry.etag };
     },
     async headBlob(pathname) {
       const entry = objects.get(pathname);
@@ -420,13 +436,15 @@ test("Blob lock store: create once, read content and ETag together, conditional 
   const svc = blobService();
   const store = createBlobLockStore(svc);
   assert.equal(await store.read("locks/a.json"), null);
-  assert.equal(await store.create("locks/a.json", { version: 2, owner: "A" }), true);
-  assert.equal(await store.create("locks/a.json", { version: 2, owner: "B" }), false);
+  const created = await store.create("locks/a.json", { version: 2, owner: "A" });
+  assert.equal(created, svc.objects.get("locks/a.json").etag);
+  assert.equal(await store.create("locks/a.json", { version: 2, owner: "B" }), null);
+  assert.equal(await store.currentEtag("locks/a.json"), created);
   const read = await store.read("locks/a.json");
   assert.equal(read.marker.owner, "A");
   assert.equal(read.etag, svc.objects.get("locks/a.json").etag);
-  assert.equal(await store.replace("locks/a.json", { owner: "C" }, read.etag), true);
-  assert.equal(await store.replace("locks/a.json", { owner: "D" }, read.etag), false); // stale ETag
+  assert.equal(await store.replace("locks/a.json", { owner: "C" }, read.etag), svc.objects.get("locks/a.json").etag);
+  assert.equal(await store.replace("locks/a.json", { owner: "D" }, read.etag), null); // stale ETag
 });
 
 test("09:29 race replayed: with a lagging CDN two runtimes can no longer both take over one abandoned claim", async () => {
@@ -437,9 +455,9 @@ test("09:29 race replayed: with a lagging CDN two runtimes can no longer both ta
   svc.staleCdn = true; // from now on the CDN keeps serving the old v1 marker and its old ETag
   const w = world();
   const results = await Promise.allSettled([w.refresh(w.state.grant, { lockStore: store }), w.refresh(w.state.grant, { lockStore: store })]);
-  // At most one runtime may own the claim; with the CDN stale, ownership cannot
-  // be confirmed, so nobody uses the token (fail closed) rather than two using it.
-  assert.ok(w.state.tokenCalls.length <= 1, `token used ${w.state.tokenCalls.length} times`);
+  // Exactly one runtime wins the conditional takeover; it proves ownership by
+  // the ETag it wrote (not by reading the stale copy) and renews the token once.
+  assert.deepEqual(w.state.tokenCalls, ["R1"], `token used ${w.state.tokenCalls.length} times`);
   const owners = JSON.parse(svc.objects.get(path).body).owner;
   assert.ok(owners, "exactly one v2 claim was written");
   assert.ok(results.every((r) => r.status === "rejected" ? r.reason.code === "BUFFER_OAUTH_REFRESH_IN_PROGRESS" : r.value.refresh_token === "R2"));
