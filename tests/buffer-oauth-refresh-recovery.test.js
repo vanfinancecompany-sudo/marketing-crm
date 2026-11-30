@@ -412,7 +412,10 @@ function blobService() {
       if (options.ifMatch !== undefined && (!existing || existing.etag !== options.ifMatch)) {
         const error = new Error("Precondition failed: ETag mismatch."); error.name = "BlobPreconditionFailedError"; throw error;
       }
-      const entry = { body, etag: `"v${++version}"` };
+      // Upload time matches the marker's own timestamp, as in production.
+      let stamp = Date.now();
+      try { const m = JSON.parse(body); stamp = Date.parse(m.updated_at || m.claimed_at || m.created_at) || stamp; } catch {}
+      const entry = { body, etag: `"v${++version}"`, uploadedAt: new Date(stamp) };
       objects.set(pathname, entry);
       if (!svc.staleCdn) cdn.set(pathname, entry);
       return { pathname, etag: entry.etag };
@@ -420,13 +423,13 @@ function blobService() {
     async headBlob(pathname) {
       const entry = objects.get(pathname);
       if (!entry) { const error = new Error("Vercel Blob: The requested blob does not exist"); error.name = "BlobNotFoundError"; throw error; }
-      return { url: `https://store.public.blob.vercel-storage.com/${pathname}`, etag: entry.etag };
+      return { url: `https://store.public.blob.vercel-storage.com/${pathname}`, etag: entry.etag, uploadedAt: entry.uploadedAt };
     },
     async fetchBlob(url) {
       const pathname = new URL(url).pathname.slice(1);
       const entry = cdn.get(pathname) || objects.get(pathname);
       if (!entry) return { status: 404, ok: false, headers: new Headers(), text: async () => "" };
-      return { status: 200, ok: true, headers: new Headers({ etag: entry.etag }), text: async () => entry.body };
+      return { status: 200, ok: true, headers: new Headers({ etag: `W/cdn-${entry.etag}` }), text: async () => entry.body };
     },
   };
   return svc;
@@ -440,9 +443,12 @@ test("Blob lock store: create once, read content and ETag together, conditional 
   assert.equal(created, svc.objects.get("locks/a.json").etag);
   assert.equal(await store.create("locks/a.json", { version: 2, owner: "B" }), null);
   assert.equal(await store.currentEtag("locks/a.json"), created);
+  // Markers carry their own write time (the claim code always stamps one).
+  await svc.putBlob("locks/a.json", JSON.stringify({ version: 2, owner: "A", claimed_at: iso(Date.now()) }), { allowOverwrite: true });
   const read = await store.read("locks/a.json");
   assert.equal(read.marker.owner, "A");
-  assert.equal(read.etag, svc.objects.get("locks/a.json").etag);
+  assert.equal(read.etag, svc.objects.get("locks/a.json").etag); // metadata ETag, not the public copy's
+  assert.equal(read.stale, false);
   assert.equal(await store.replace("locks/a.json", { owner: "C" }, read.etag), svc.objects.get("locks/a.json").etag);
   assert.equal(await store.replace("locks/a.json", { owner: "D" }, read.etag), null); // stale ETag
 });
@@ -473,4 +479,18 @@ test("with a fresh CDN the abandoned claim is taken over once and the token rene
   assert.deepEqual(w.state.tokenCalls, ["R1"]);
   assert.ok(results.every((r) => r.status === "fulfilled" && r.value.refresh_token === "R2"), JSON.stringify(results.map((r) => r.reason?.message)));
   assert.equal(JSON.parse(svc.objects.get(path).body).state, "completed");
+});
+
+test("a stale public copy is never given an ETag, so it cannot be taken over", async () => {
+  const svc = blobService();
+  const store = createBlobLockStore(svc);
+  await svc.putBlob("locks/b.json", JSON.stringify({ version: 1, created_at: iso(Date.now() - 20 * HOUR) }), { allowOverwrite: false });
+  svc.staleCdn = true;
+  await svc.putBlob("locks/b.json", JSON.stringify({ version: 2, state: "refreshing", owner: "X", claimed_at: iso(Date.now()), lease_expires_at: iso(Date.now() + 90_000) }), { allowOverwrite: true });
+  const read = await store.read("locks/b.json");
+  assert.equal(read.marker.version, 1); // the CDN still serves the old copy
+  assert.equal(read.stale, true);
+  assert.equal(read.etag, "");
+  assert.equal(await store.replace("locks/b.json", { owner: "Y" }, read.etag), null);
+  assert.equal(JSON.parse(svc.objects.get("locks/b.json").body).owner, "X");
 });
