@@ -1,0 +1,268 @@
+// Buffer OAuth refresh recovery: leased refresh claims, takeover of abandoned
+// claims, single use of each refresh token, failed persistence and monitoring.
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  BUFFER_OAUTH_REFRESH_LEASE_MS,
+  __monitoringTokenDecisionForTest,
+  __refreshBufferGrantForTest,
+  __refreshLockPathForTest as refreshLockPathForTest,
+  describeRefreshLock,
+} from "../lib/bufferOAuth.js";
+
+const CONFIG = { clientId: "client", clientSecret: "secret", redirectUri: "https://marketing-crm-six.vercel.app/api/buffer-oauth/callback" };
+const HOUR = 3600 * 1000;
+const iso = (ms) => new Date(ms).toISOString();
+
+// One shared "Blob store" + "Buffer" seen by every simulated Vercel runtime.
+function world({ refreshToken = "R1", saveFails = 0, recoveryFails = false } = {}) {
+  const state = {
+    grant: { access_token: "A1", refresh_token: refreshToken, expires_at: iso(Date.now() - 1000) },
+    recovered: null,
+    locks: new Map(), // pathname -> { marker, etag }
+    etag: 0,
+    validRefreshTokens: new Set([refreshToken]),
+    tokenCalls: [],
+    issued: 0,
+    saveFailuresLeft: saveFails,
+    bufferBehaviour: "ok", // ok | invalid_grant | http_503 | hang
+  };
+  const tick = () => new Promise((resolve) => setImmediate(resolve));
+  const lockStore = {
+    async create(pathname, marker) {
+      await tick();
+      if (state.locks.has(pathname)) return false;
+      state.locks.set(pathname, { marker: structuredClone(marker), etag: `e${++state.etag}` });
+      return true;
+    },
+    async read(pathname) {
+      await tick();
+      const entry = state.locks.get(pathname);
+      return entry ? { marker: structuredClone(entry.marker), etag: entry.etag } : null;
+    },
+    async replace(pathname, marker, etag) {
+      await tick();
+      const entry = state.locks.get(pathname);
+      if (!entry || entry.etag !== etag) return false;
+      state.locks.set(pathname, { marker: structuredClone(marker), etag: `e${++state.etag}` });
+      return true;
+    },
+  };
+  const deps = {
+    lockStore,
+    wait: tick,
+    async loadGrant() { await tick(); return structuredClone(state.grant); },
+    async saveGrant(grant) {
+      await tick();
+      if (state.saveFailuresLeft > 0) { state.saveFailuresLeft -= 1; throw new Error("Blob put failed"); }
+      state.grant = structuredClone(grant);
+    },
+    async loadRecoveredGrant() { await tick(); return state.recovered ? structuredClone(state.recovered) : null; },
+    async saveRecoveredGrant(grant) {
+      await tick();
+      if (recoveryFails) throw new Error("Blob put failed");
+      state.recovered = structuredClone(grant);
+    },
+    async tokenRequest(form) {
+      state.tokenCalls.push(form.refresh_token);
+      await tick();
+      if (state.bufferBehaviour === "http_503") {
+        const error = new Error("Buffer OAuth returned HTTP 503."); error.code = "HTTP_503"; error.status = 503; throw error;
+      }
+      if (state.bufferBehaviour === "invalid_grant" || !state.validRefreshTokens.has(form.refresh_token)) {
+        const error = new Error("invalid_grant"); error.code = "invalid_grant"; error.status = 400; throw error;
+      }
+      // Buffer rotates single-use refresh tokens: the old one is spent now.
+      state.validRefreshTokens.delete(form.refresh_token);
+      state.issued += 1;
+      const next = `R${state.issued + 1}`;
+      state.validRefreshTokens.add(next);
+      return { access_token: `A${state.issued + 1}`, refresh_token: next, expires_in: 3600 };
+    },
+  };
+  const refresh = (grant = state.grant, extra = {}) => __refreshBufferGrantForTest(CONFIG, structuredClone(grant), { ...deps, ...extra });
+  const onlyLock = () => [...state.locks.values()][0];
+  return { state, deps, refresh, onlyLock };
+}
+
+test("a normal refresh claims the token once, stores the replacement and settles the claim", async () => {
+  const w = world();
+  const next = await w.refresh();
+  assert.equal(next.refresh_token, "R2");
+  assert.equal(w.state.grant.refresh_token, "R2");
+  assert.deepEqual(w.state.tokenCalls, ["R1"]);
+  assert.equal(w.onlyLock().marker.state, "completed");
+});
+
+test("concurrent refreshes from several runtimes spend the single-use token exactly once", async () => {
+  const w = world();
+  const results = await Promise.allSettled([w.refresh(), w.refresh(), w.refresh(), w.refresh()]);
+  assert.deepEqual(w.state.tokenCalls, ["R1"]);
+  for (const result of results) {
+    assert.equal(result.status, "fulfilled", String(result.reason?.message));
+    assert.equal(result.value.refresh_token, "R2");
+  }
+});
+
+test("29 Nov incident: a permanent v1 marker from a stopped refresh is taken over and the token renewed", async () => {
+  const w = world();
+  // What production holds now: a v1 marker created at ~12:03 and never released.
+  w.state.locks.set(refreshLockPathForTest("R1"), { marker: { version: 1, created_at: iso(Date.now() - 20 * HOUR) }, etag: "e-old" });
+  const next = await w.refresh();
+  assert.equal(next.refresh_token, "R2");
+  assert.deepEqual(w.state.tokenCalls, ["R1"]);
+  const marker = w.onlyLock().marker;
+  assert.equal(marker.state, "completed");
+  assert.equal(marker.took_over, "abandoned");
+});
+
+test("if the stranded token was already spent, it is tried once and a reconnect is requested, never retried in a loop", async () => {
+  const w = world();
+  w.state.locks.set(refreshLockPathForTest("R1"), { marker: { version: 1, created_at: iso(Date.now() - 20 * HOUR) }, etag: "e-old" });
+  w.state.validRefreshTokens.clear(); // Buffer consumed R1 but the replacement was never stored
+  await assert.rejects(w.refresh(), (error) => {
+    assert.equal(error.code, "BUFFER_OAUTH_REAUTHORIZE");
+    assert.match(error.message, /\/api\/buffer-oauth\/connect/);
+    return true;
+  });
+  assert.equal(w.onlyLock().marker.state, "reauthorize_required");
+  await assert.rejects(w.refresh(), { code: "BUFFER_OAUTH_REAUTHORIZE" });
+  assert.deepEqual(w.state.tokenCalls, ["R1"]);
+});
+
+test("a genuine refresh in progress elsewhere is respected and its result is used", async () => {
+  const w = world();
+  w.state.locks.set(refreshLockPathForTest("R1"), {
+    marker: { version: 2, state: "refreshing", claimed_at: iso(Date.now()), lease_expires_at: iso(Date.now() + BUFFER_OAUTH_REFRESH_LEASE_MS) },
+    etag: "e-live",
+  });
+  let reads = 0;
+  const loadGrant = async () => {
+    reads += 1;
+    // The other runtime finishes while this one waits.
+    if (reads === 4) w.state.grant = { access_token: "A9", refresh_token: "R9", expires_at: iso(Date.now() + HOUR) };
+    return structuredClone(w.state.grant);
+  };
+  const next = await w.refresh(w.state.grant, { loadGrant });
+  assert.equal(next.refresh_token, "R9");
+  assert.deepEqual(w.state.tokenCalls, []);
+});
+
+test("an active claim that does not finish while waiting reports 'in progress' without touching the token", async () => {
+  const w = world();
+  w.state.locks.set(refreshLockPathForTest("R1"), {
+    marker: { version: 2, state: "refreshing", claimed_at: iso(Date.now()), lease_expires_at: iso(Date.now() + BUFFER_OAUTH_REFRESH_LEASE_MS) },
+    etag: "e-live",
+  });
+  await assert.rejects(w.refresh(), { code: "BUFFER_OAUTH_REFRESH_IN_PROGRESS" });
+  assert.deepEqual(w.state.tokenCalls, []);
+});
+
+test("an interrupted v2 refresh (runtime stopped after claiming) is recovered once its lease lapses", async () => {
+  const w = world();
+  w.state.locks.set(refreshLockPathForTest("R1"), {
+    marker: { version: 2, state: "refreshing", attempts: 1, claimed_at: iso(Date.now() - 5 * 60 * 1000), lease_expires_at: iso(Date.now() - 3 * 60 * 1000) },
+    etag: "e-dead",
+  });
+  const next = await w.refresh();
+  assert.equal(next.refresh_token, "R2");
+  assert.equal(w.onlyLock().marker.attempts, 2);
+});
+
+test("a transient Buffer failure releases the claim; retries wait for the cool-down, then succeed", async () => {
+  const w = world();
+  w.state.bufferBehaviour = "http_503";
+  await assert.rejects(w.refresh(), { code: "HTTP_503" });
+  assert.equal(w.onlyLock().marker.state, "released");
+  assert.match(w.onlyLock().marker.last_error, /503/);
+  // Straight away: cooling down, no second call to Buffer.
+  await assert.rejects(w.refresh(), { code: "BUFFER_OAUTH_REFRESH_IN_PROGRESS" });
+  assert.deepEqual(w.state.tokenCalls, ["R1"]);
+  // After the cool-down the same (unspent) token is retried successfully.
+  w.state.bufferBehaviour = "ok";
+  w.onlyLock().marker.retry_after = iso(Date.now() - 1000);
+  const next = await w.refresh();
+  assert.equal(next.refresh_token, "R2");
+  assert.deepEqual(w.state.tokenCalls, ["R1", "R1"]);
+});
+
+test("two runtimes racing to take over one abandoned claim: only one wins the conditional write", async () => {
+  const w = world();
+  w.state.locks.set(refreshLockPathForTest("R1"), { marker: { version: 1, created_at: iso(Date.now() - HOUR) }, etag: "e-old" });
+  const results = await Promise.allSettled([w.refresh(), w.refresh(), w.refresh()]);
+  assert.deepEqual(w.state.tokenCalls, ["R1"]);
+  assert.ok(results.every((result) => result.status === "fulfilled" && result.value.refresh_token === "R2"));
+});
+
+test("token rotation: each new refresh token gets its own claim and hourly renewals keep working", async () => {
+  const w = world();
+  for (let hour = 0; hour < 5; hour += 1) {
+    w.state.grant.expires_at = iso(Date.now() - 1000); // the hour has passed
+    await w.refresh();
+  }
+  assert.deepEqual(w.state.tokenCalls, ["R1", "R2", "R3", "R4", "R5"]);
+  assert.equal(w.state.grant.refresh_token, "R6");
+  assert.equal(w.state.locks.size, 5);
+});
+
+test("failed persistence: a replacement grant that cannot be saved is kept in a recovery copy and adopted next time", async () => {
+  const w = world({ saveFails: 3 });
+  const next = await w.refresh();
+  assert.equal(next.refresh_token, "R2");
+  assert.equal(w.state.grant.refresh_token, "R1"); // main slot could not be written
+  assert.equal(w.state.recovered.refresh_token, "R2");
+  assert.equal(w.onlyLock().marker.state, "completed");
+  // The next runtime still sees R1 in the main slot, but must not reuse the spent R1.
+  const again = await w.refresh(w.state.grant);
+  assert.equal(again.refresh_token, "R2");
+  assert.deepEqual(w.state.tokenCalls, ["R1"]);
+  assert.equal(w.state.grant.refresh_token, "R2"); // restored into the main slot
+});
+
+test("a save that fails once is retried before falling back", async () => {
+  const w = world({ saveFails: 1 });
+  await w.refresh();
+  assert.equal(w.state.grant.refresh_token, "R2");
+  assert.equal(w.state.recovered, null);
+});
+
+test("if neither the save nor the recovery copy can be written, the claim says reconnect is required", async () => {
+  const w = world({ saveFails: 99, recoveryFails: true });
+  const next = await w.refresh();
+  assert.equal(next.refresh_token, "R2"); // this run can still publish
+  assert.equal(w.onlyLock().marker.state, "reauthorize_required");
+  assert.match(w.onlyLock().marker.last_error, /could not be stored/);
+});
+
+test("lock states: v1 and v2 markers are classified as active, abandoned, cooling or reconnect", () => {
+  const now = Date.parse("2026-11-30T09:00:00Z");
+  assert.equal(describeRefreshLock({ version: 1, created_at: iso(now - 10_000) }, now).status, "active");
+  assert.equal(describeRefreshLock({ version: 1, created_at: iso(now - 21 * HOUR) }, now).status, "abandoned");
+  assert.equal(describeRefreshLock({ version: 2, state: "refreshing", lease_expires_at: iso(now + 5000) }, now).status, "active");
+  assert.equal(describeRefreshLock({ version: 2, state: "refreshing", lease_expires_at: iso(now - 5000) }, now).status, "abandoned");
+  assert.equal(describeRefreshLock({ version: 2, state: "released", retry_after: iso(now + 5000) }, now).status, "cooling");
+  assert.equal(describeRefreshLock({ version: 2, state: "released", retry_after: iso(now - 5000) }, now).status, "available");
+  assert.equal(describeRefreshLock({ version: 2, state: "reauthorize_required" }, now).status, "reauthorize");
+  assert.equal(describeRefreshLock({ version: 2, state: "completed", updated_at: iso(now - 5000) }, now).status, "completed");
+  assert.equal(describeRefreshLock({ version: 2, state: "completed", updated_at: iso(now - HOUR) }, now).status, "available");
+  assert.equal(describeRefreshLock(null, now).status, "abandoned");
+});
+
+test("monitoring never refreshes: it defers, reports overdue renewal in the day, stays quiet overnight and surfaces reconnects", () => {
+  const day = Date.parse("2026-11-30T12:30:00Z"); // 12:30 London (GMT)
+  const justExpired = { expires_at: iso(day - 60 * 1000) };
+  assert.equal(__monitoringTokenDecisionForTest(justExpired, null, day).error.code, "BUFFER_OAUTH_REFRESH_DEFERRED");
+  const longExpired = { expires_at: iso(day - 2 * HOUR) };
+  const overdue = __monitoringTokenDecisionForTest(longExpired, { version: 2, state: "released", last_error: "Buffer OAuth returned HTTP 503.", retry_after: iso(day - 1000) }, day).error;
+  assert.equal(overdue.code, "BUFFER_OAUTH_RENEWAL_OVERDUE");
+  assert.match(overdue.message, /HTTP 503/);
+  assert.match(overdue.message, /buffer-oauth\/connect/);
+  const night = Date.parse("2026-11-30T02:00:00Z");
+  assert.equal(__monitoringTokenDecisionForTest({ expires_at: iso(night - 3 * HOUR) }, null, night).error.code, "BUFFER_OAUTH_REFRESH_DEFERRED");
+  const earlyMorning = Date.parse("2026-11-30T06:15:00Z"); // token expired overnight; first run due 06:05
+  assert.equal(__monitoringTokenDecisionForTest({ expires_at: iso(earlyMorning - 8 * HOUR) }, null, earlyMorning).error.code, "BUFFER_OAUTH_REFRESH_DEFERRED");
+  const lateMorning = Date.parse("2026-11-30T06:40:00Z");
+  assert.equal(__monitoringTokenDecisionForTest({ expires_at: iso(lateMorning - 8 * HOUR) }, null, lateMorning).error.code, "BUFFER_OAUTH_RENEWAL_OVERDUE");
+  const reconnect = __monitoringTokenDecisionForTest(justExpired, { version: 2, state: "reauthorize_required", last_error: "invalid_grant" }, day).error;
+  assert.equal(reconnect.code, "BUFFER_OAUTH_REAUTHORIZE");
+});
