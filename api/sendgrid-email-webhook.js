@@ -1,3 +1,4 @@
+import { isAaBreakdownCoverPayload } from "../lib/applicationReceivedEventForwarder.js";
 import { createClient } from "@supabase/supabase-js";
 import { isVanscoWebhookPayload, recordVanscoEmailEvent } from "../lib/vanscoEmailEvent.js";
 import { dispatchCrmEmailEvent, enqueueCrmEmailEvent } from "../lib/crmEmailEventOutbox.js";
@@ -182,6 +183,10 @@ export default async function handler(request, response) {
         else if (vanscoResult.recorded) { summary.recorded += 1; summary.correlated += 1; }
         else summary.uncorrelated += 1;
         // Do not insert Vansco provider events into VFC reporting or forward to main CRM.
+        continue;
+      }
+      if (isAaBreakdownCoverPayload(payload)) {
+        if (await enqueueCrmEmailEvent(supabase, payload, event)) pendingCrmEvents.add(event.provider_event_id);
         continue;
       }
       const result = await processSendGridEvent(repository, event);
