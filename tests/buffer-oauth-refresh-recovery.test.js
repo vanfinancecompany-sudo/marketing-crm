@@ -8,6 +8,7 @@ import {
   __refreshBufferGrantForTest,
   __refreshLockPathForTest as refreshLockPathForTest,
   describeRefreshLock,
+  createBlobLockStore,
 } from "../lib/bufferOAuth.js";
 
 const CONFIG = { clientId: "client", clientSecret: "secret", redirectUri: "https://marketing-crm-six.vercel.app/api/buffer-oauth/callback" };
@@ -379,4 +380,79 @@ test("a runtime whose own lease is nearly over does not start a token request it
   };
   await assert.rejects(w.refresh(w.state.grant, { loadGrant }), { code: "BUFFER_OAUTH_REFRESH_IN_PROGRESS" });
   assert.deepEqual(w.state.tokenCalls, []);
+});
+
+// ---- Real Blob lock store against a simulated Blob service with a lagging CDN (30 Nov production finding) ----
+
+function blobService() {
+  const objects = new Map(); // pathname -> { body, etag }
+  let version = 0;
+  const cdn = new Map(); // pathname -> { body, etag } possibly stale
+  const svc = {
+    objects, cdn, staleCdn: false,
+    async putBlob(pathname, body, options) {
+      const existing = objects.get(pathname);
+      if (existing && options.allowOverwrite === false) throw new Error("Vercel Blob: This blob already exists");
+      if (options.ifMatch !== undefined && (!existing || existing.etag !== options.ifMatch)) {
+        const error = new Error("Precondition failed: ETag mismatch."); error.name = "BlobPreconditionFailedError"; throw error;
+      }
+      const entry = { body, etag: `"v${++version}"` };
+      objects.set(pathname, entry);
+      if (!svc.staleCdn) cdn.set(pathname, entry);
+      return { pathname };
+    },
+    async headBlob(pathname) {
+      const entry = objects.get(pathname);
+      if (!entry) { const error = new Error("Vercel Blob: The requested blob does not exist"); error.name = "BlobNotFoundError"; throw error; }
+      return { url: `https://store.public.blob.vercel-storage.com/${pathname}`, etag: entry.etag };
+    },
+    async fetchBlob(url) {
+      const pathname = new URL(url).pathname.slice(1);
+      const entry = cdn.get(pathname) || objects.get(pathname);
+      if (!entry) return { status: 404, ok: false, headers: new Headers(), text: async () => "" };
+      return { status: 200, ok: true, headers: new Headers({ etag: entry.etag }), text: async () => entry.body };
+    },
+  };
+  return svc;
+}
+
+test("Blob lock store: create once, read content and ETag together, conditional replace", async () => {
+  const svc = blobService();
+  const store = createBlobLockStore(svc);
+  assert.equal(await store.read("locks/a.json"), null);
+  assert.equal(await store.create("locks/a.json", { version: 2, owner: "A" }), true);
+  assert.equal(await store.create("locks/a.json", { version: 2, owner: "B" }), false);
+  const read = await store.read("locks/a.json");
+  assert.equal(read.marker.owner, "A");
+  assert.equal(read.etag, svc.objects.get("locks/a.json").etag);
+  assert.equal(await store.replace("locks/a.json", { owner: "C" }, read.etag), true);
+  assert.equal(await store.replace("locks/a.json", { owner: "D" }, read.etag), false); // stale ETag
+});
+
+test("09:29 race replayed: with a lagging CDN two runtimes can no longer both take over one abandoned claim", async () => {
+  const svc = blobService();
+  const store = createBlobLockStore(svc);
+  const path = refreshLockPathForTest("R1");
+  await svc.putBlob(path, JSON.stringify({ version: 1, created_at: iso(Date.now() - 20 * HOUR) }), { allowOverwrite: false });
+  svc.staleCdn = true; // from now on the CDN keeps serving the old v1 marker and its old ETag
+  const w = world();
+  const results = await Promise.allSettled([w.refresh(w.state.grant, { lockStore: store }), w.refresh(w.state.grant, { lockStore: store })]);
+  // At most one runtime may own the claim; with the CDN stale, ownership cannot
+  // be confirmed, so nobody uses the token (fail closed) rather than two using it.
+  assert.ok(w.state.tokenCalls.length <= 1, `token used ${w.state.tokenCalls.length} times`);
+  const owners = JSON.parse(svc.objects.get(path).body).owner;
+  assert.ok(owners, "exactly one v2 claim was written");
+  assert.ok(results.every((r) => r.status === "rejected" ? r.reason.code === "BUFFER_OAUTH_REFRESH_IN_PROGRESS" : r.value.refresh_token === "R2"));
+});
+
+test("with a fresh CDN the abandoned claim is taken over once and the token renewed once", async () => {
+  const svc = blobService();
+  const store = createBlobLockStore(svc);
+  const path = refreshLockPathForTest("R1");
+  await svc.putBlob(path, JSON.stringify({ version: 1, created_at: iso(Date.now() - 20 * HOUR) }), { allowOverwrite: false });
+  const w = world();
+  const results = await Promise.allSettled([w.refresh(w.state.grant, { lockStore: store }), w.refresh(w.state.grant, { lockStore: store }), w.refresh(w.state.grant, { lockStore: store })]);
+  assert.deepEqual(w.state.tokenCalls, ["R1"]);
+  assert.ok(results.every((r) => r.status === "fulfilled" && r.value.refresh_token === "R2"), JSON.stringify(results.map((r) => r.reason?.message)));
+  assert.equal(JSON.parse(svc.objects.get(path).body).state, "completed");
 });
