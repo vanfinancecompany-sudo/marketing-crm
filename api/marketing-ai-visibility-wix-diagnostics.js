@@ -54,7 +54,7 @@ async function listLiveItems(configuration) {
   }
 }
 
-function safeRecord(article, classification, selection, match) {
+export function safeRecord(article, classification, selection, match) {
   return {
     id: article.id,
     title: article.title,

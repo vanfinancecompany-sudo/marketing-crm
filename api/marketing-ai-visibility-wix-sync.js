@@ -324,7 +324,7 @@ async function syncLiveWixArticles(supabase, articleId = "") {
 
   let deactivated = 0;
   let missingLiveCandidates = 0;
-  if (!articleId) {
+  if (!articleId && errors.length === 0) {
     const deactivation = await deactivateMissingArticles(
       supabase,
       managedArticles,

@@ -10,6 +10,10 @@ const campaignsSource = fs.readFileSync(new URL("../public/campaigns/index.html"
 function loadPayloadBuilder() {
   let networkCalls = 0;
   const context = {
+    document: { readyState: "loading", addEventListener(name, callback) {
+      assert.equal(name, "DOMContentLoaded");
+      assert.equal(typeof callback, "function");
+    } },
     fetch() {
       networkCalls += 1;
       throw new Error("UI payload tests must not use the network.");

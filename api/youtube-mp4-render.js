@@ -125,7 +125,7 @@ async function fileExists(filePath) {
   }
 }
 
-function runFfmpeg(args) {
+function runFfmpeg(args, signal) {
   return new Promise((resolve, reject) => {
     if (!ffmpegPath) {
       reject(new Error("FFmpeg binary is not available."));
@@ -134,6 +134,7 @@ function runFfmpeg(args) {
 
     const child = spawn(ffmpegPath, args, {
       stdio: ["ignore", "ignore", "pipe"],
+      signal,
     });
 
     let stderr = "";
@@ -293,8 +294,9 @@ function blitImage(target, image, x, y) {
   }
 }
 
-async function downloadImage(url, filePath) {
-  const response = await fetch(url, { signal: AbortSignal.timeout(20000) });
+async function downloadImage(url, filePath, deadlineSignal) {
+  const signal = AbortSignal.any([deadlineSignal, AbortSignal.timeout(20000)]);
+  const response = await fetch(url, { signal });
   if (!response.ok) {
     throw new Error(`Image download failed ${response.status} for ${url}`);
   }
@@ -322,7 +324,8 @@ async function prepareImagePpm(imagePath, ppmPath) {
   return readPpm(ppmPath);
 }
 
-async function writeMotionImage(image, outputPath, templateKey, sceneIndex = 0) {
+async function writeMotionImage(image, outputPath, templateKey, signal) {
+  signal.throwIfAborted();
   const editorial = templateKey === "editorialImpact";
   if (editorial) {
     await writeSvgFrame(outputPath, renderEditorialImpactPhotoSvg(image));
@@ -337,7 +340,7 @@ async function writeMotionImage(image, outputPath, templateKey, sceneIndex = 0) 
     "-frames:v",
     "1",
     outputPath,
-  ]);
+  ], signal);
   return { filePath: outputPath };
 }
 
@@ -963,14 +966,15 @@ function buildSceneClipArgs({ framePath, image, clipPath, sceneDuration, sceneIn
 
 async function renderSceneClip(options) {
   if (options.templateKey === "editorialImpact") {
-    await runFfmpeg(buildSceneClipArgs({ ...options, lightFade: false }));
+    await runFfmpeg(buildSceneClipArgs({ ...options, lightFade: false }), options.signal);
     return { lightFadeApplied: false };
   }
   try {
-    await runFfmpeg(buildSceneClipArgs({ ...options, lightFade: true }));
+    await runFfmpeg(buildSceneClipArgs({ ...options, lightFade: true }), options.signal);
     return { lightFadeApplied: true };
   } catch (error) {
-    await runFfmpeg(buildSceneClipArgs({ ...options, lightFade: false }));
+    options.signal.throwIfAborted();
+    await runFfmpeg(buildSceneClipArgs({ ...options, lightFade: false }), options.signal);
     return {
       lightFadeApplied: false,
       lightFadeWarning: `Light fade disabled for scene ${options.sceneIndex + 1}: ${compactError(error)}`,
@@ -1114,6 +1118,9 @@ export default async function handler(req, res) {
   const concatPath = path.join(workDir, "frames.txt");
   const clipConcatPath = path.join(workDir, "scene-clips.txt");
 
+  const signal = AbortSignal.timeout(Math.max(1, 110000 - (Date.now() - startedAt)));
+  const stageTimes = {};
+  let stage = "download";
   console.log("[youtube-mp4-render] render start", {
     startedAt: new Date(startedAt).toISOString(),
     blobPath,
@@ -1124,25 +1131,30 @@ export default async function handler(req, res) {
   try {
     const preparedImages = [];
     const imageDownloadFailures = [];
-    for (let index = 0; index < imageUrls.length; index += 1) {
-      const imagePath = path.join(workDir, `source-${index + 1}`);
-      try {
-        preparedImages.push(await downloadImage(imageUrls[index], imagePath));
-      } catch (error) {
-        imageDownloadFailures.push({
-          index: index + 1,
-          url: imageUrls[index],
-          error: compactError(error),
+    for (let offset = 0; offset < imageUrls.length; offset += 3) {
+      signal.throwIfAborted();
+      const group = imageUrls.slice(offset, offset + 3);
+      const results = await Promise.allSettled(group.map((url, index) =>
+        downloadImage(url, path.join(workDir, `source-${offset + index + 1}`), signal)));
+      for (const [index, result] of results.entries()) {
+        if (result.status === "fulfilled") preparedImages.push(result.value);
+        else imageDownloadFailures.push({
+          index: offset + index + 1, url: group[index], error: compactError(result.reason),
         });
       }
     }
+    signal.throwIfAborted();
+    stageTimes.download = Date.now() - startedAt;
 
     if (!preparedImages.length) {
       throw new Error("No supplied image URLs could be downloaded for the real vehicle POC.");
     }
 
+    stage = "frames";
+    const framesStarted = Date.now();
     const framePaths = [];
     for (let index = 0; index < frameCount; index += 1) {
+      signal.throwIfAborted();
       const framePath = path.join(workDir, `frame-${index + 1}.png`);
       const image = preparedImages[Math.min(index, preparedImages.length - 1)];
       await writeVehicleFrame(framePath, {
@@ -1157,6 +1169,9 @@ export default async function handler(req, res) {
       framePaths.push(framePath);
     }
 
+    stageTimes.frames = Date.now() - framesStarted;
+    stage = "encode";
+    const encodeStarted = Date.now();
     const concatLines = [];
     for (const framePath of framePaths) {
       concatLines.push(`file '${framePath.replace(/\\/g, "/")}'`);
@@ -1218,7 +1233,7 @@ export default async function handler(req, res) {
         for (let index = 0; index < motionImageCount; index += 1) {
           const motionImagePath = path.join(workDir, `motion-source-${index + 1}.png`);
           const sourceImage = preparedImages[Math.min(index, preparedImages.length - 1)];
-          const motionImage = await writeMotionImage(sourceImage, motionImagePath, templateKey, index);
+          const motionImage = await writeMotionImage(sourceImage, motionImagePath, templateKey, signal);
           motionImagePaths.push(motionImagePath);
           motionImages.push(motionImage);
         }
@@ -1239,6 +1254,7 @@ export default async function handler(req, res) {
               layer, path.join(workDir, `editorial-${layer}-${index + 1}.png`),
             ]));
             for (const [layer, layerPath] of Object.entries(paths)) {
+              signal.throwIfAborted();
               await writeSvgFrame(layerPath, renderEditorialImpactSvg({
                 frameNumber: index + 1, frameCount, frame: frameSpecs[index], image,
                 defaults, headerText, layer,
@@ -1264,6 +1280,7 @@ export default async function handler(req, res) {
             sceneIndex: index,
             fps,
             templateKey,
+            signal,
           });
           clipPaths.push(clipPath);
           if (result.lightFadeApplied) lightFadeApplied = true;
@@ -1278,10 +1295,11 @@ export default async function handler(req, res) {
           audioFilterArgs,
           durationSeconds,
           outputPath,
-        }));
+        }), signal);
         motionApplied = true;
         motionWarning = lightFadeWarnings.join(" ");
       } catch (motionError) {
+        signal.throwIfAborted();
         motionWarning = `Premium motion render fell back to static video: ${compactError(motionError)}`;
         console.warn("[youtube-mp4-render] premiumMotion fallback", { error: motionWarning });
       } finally {
@@ -1301,10 +1319,13 @@ export default async function handler(req, res) {
         durationSeconds,
         fps,
         outputPath,
-      }));
+      }), signal);
     }
 
     const renderedAt = Date.now();
+    stageTimes.encode = renderedAt - encodeStarted;
+    stage = "upload";
+    signal.throwIfAborted();
     const output = await fs.readFile(outputPath);
     const estimatedMbps = durationSeconds > 0 ? Number(((output.length * 8) / durationSeconds / 1000000).toFixed(2)) : null;
     const qualityWarning = estimatedMbps !== null && estimatedMbps < 6
@@ -1314,14 +1335,17 @@ export default async function handler(req, res) {
       access: "public",
       contentType: "video/mp4",
       addRandomSuffix: false,
+      abortSignal: signal,
     });
     const finishedAt = Date.now();
+    stageTimes.upload = finishedAt - renderedAt;
 
     console.log("[youtube-mp4-render] upload success", {
       blobPath,
       sizeBytes: output.length,
       renderTimeMs: renderedAt - startedAt,
       totalTimeMs: finishedAt - startedAt,
+      stageTimes,
       url: uploaded.url,
       audioEmbedded,
       motionApplied,
@@ -1357,10 +1381,12 @@ export default async function handler(req, res) {
       message: "YouTube MP4 generated and uploaded to temporary Blob storage.",
     });
   } catch (error) {
-    const message = compactError(error);
-    console.error("[youtube-mp4-render] failed", { error: message });
-    sendJson(res, 500, {
+    const timedOut = signal.aborted;
+    const message = timedOut ? "Reel render exceeded its safe time budget and can be retried." : compactError(error);
+    console.error("[youtube-mp4-render] failed", { error: message, stage, stageTimes, productKey, elapsedMs: Date.now() - startedAt });
+    sendJson(res, timedOut ? 503 : 500, {
       ok: false,
+      retryable: timedOut,
       error: message,
     });
   } finally {

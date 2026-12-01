@@ -95,7 +95,7 @@ test("review warnings do not block corrected-draft saving", () => {
   assert.equal(correctionSaveEligibility(proposalStateForArticle(proposal), article).eligible, true);
 });
 
-test("material links and product-separation failures still block", () => {
+test("malformed links block and product separation remains a review warning", () => {
   const brokenLink = evaluatePublishingSafety(financeArticle({
     content_markdown: `${financeArticle().content_markdown}\n\n[Apply](javascript:alert(1))`,
   }), { ignoreAssessmentFreshness: true });
@@ -110,17 +110,17 @@ test("material links and product-separation failures still block", () => {
     generation_metadata: { product_scope_override: "rent2buy" },
     content_markdown: `## Introduction\n\n${filler}\n\n## Next steps\n\nReview the terms.`,
   }, { ignoreAssessmentFreshness: true, scopeOverride: "rent2buy" });
-  assert.ok(rent2buy.hard_block_reasons.some((reason) => /Rent2Buy content/.test(reason)));
+  assert.ok(rent2buy.review_warnings.some((reason) => /Rent2Buy content/.test(reason)));
 });
 
-test("UI shows compact status and regeneration only for genuine material blocks", async () => {
+test("optional correction UI separates warnings, errors and explicit saving", async () => {
   const source = await read("../components/PublishingSafetyCorrections.jsx");
-  assert.match(source, /Ready to save/);
-  assert.match(source, /Review and confirm/);
-  assert.match(source, /Blocked — genuine material issue remains/);
-  assert.match(source, /1 business claim needs your confirmation/);
-  assert.match(source, /Formatting repaired automatically\. No material blocks remain\./);
-  assert.match(source, /effectiveStatus === "blocked"[\s\S]*Regenerate Correction/);
+  assert.match(source, /Ready to send to Wix/);
+  assert.match(source, /Technical error — action required/);
+  assert.match(source, /Warnings — review before sending/);
+  assert.match(source, /confirm the flagged business or financial claim/);
+  assert.match(source, /Use <strong>Save Corrected Draft<\/strong>/);
+  assert.match(source, /Optional proposal discarded\. The current saved article is unchanged/);
 });
 
 test("no automatic approval or live Wix publishing is introduced", async () => {

@@ -102,6 +102,7 @@ test("selected campaigns and recent contact history load production identities a
         gte(column, value) { call.filters.push(["gte", column, value]); return query; },
         gt(column, value) { call.filters.push(["gt", column, value]); return query; },
         not(column, operator, value) { call.filters.push(["not", column, operator, value]); return query; },
+        order(column) { call.order = column; return query; },
         async range(from, to) {
           call.range = [from, to];
           return { data: rowsByCall[calls.indexOf(call)] || [], error: null };

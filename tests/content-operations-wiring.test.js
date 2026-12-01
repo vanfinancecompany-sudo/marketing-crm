@@ -129,16 +129,14 @@ test("Knowledge Hub card uses sent-to-Wix wording", async () => {
   assert.doesNotMatch(dashboard, /knowledge_hub_article:\s*"published"/);
 });
 
-test("Knowledge Hub activity records only the first successful Wix draft", async () => {
+test("Knowledge Hub activity receipts identify the first draft and retain a stable activity identity", async () => {
   const api = await read("../api/marketing-wix-publishing.js");
-  assert.match(
-    api,
-    /result\.operation!=="created"\|\|clean\(article\.wix_item_id\)/,
-  );
-  assert.match(api, /activity_type:"knowledge_hub_article"/);
-  assert.match(api, /source:"knowledge_hub_wix_draft"/);
-  assert.match(api, /source_id:article\.id/);
-  assert.match(api, /created_or_updated:"created"/);
+  assert.match(api, /if \(article\.wix_item_id \|\|/);
+  assert.match(api, /result\.operation !== "created".*result\.itemId !== article\.id/);
+  assert.match(api, /activity_type:\s*"knowledge_hub_article"/);
+  assert.match(api, /source:\s*"knowledge_hub_wix_draft"/);
+  assert.match(api, /source_id:\s*article\.id/);
+  assert.match(api, /created_or_updated:\s*"created"/);
 });
 
 test("migration remains required and preserves fixed-column defaults", async () => {
@@ -159,16 +157,11 @@ test("migration remains required and preserves fixed-column defaults", async () 
   );
 });
 
-test("Wix success remains draft-only when activity tracking fails", async () => {
+test("Wix draft remains recoverable if audit recording fails", async () => {
   const api = await read("../api/marketing-wix-publishing.js");
-  const wixLib = await read("../lib/wixPublishing.js");
-  assert.match(
-    api,
-    /contentOperationsWarning="Wix draft created, but Content Operations could not be updated\."/,
-  );
-  assert.match(api, /published:false/);
-  assert.doesNotMatch(
-    `${api}\n${wixLib}`,
-    /publishLive|livePublish|status:\s*["']published["']/,
-  );
+  const wixLib = await read("../lib/wixKnowledgeRichContentPublishing.js");
+  assert.match(api, /wix_audit_pending:\s*receipt/);
+  assert.match(api, /CRM audit is pending and can be retried without writing to Wix/);
+  assert.match(api, /published:\s*false/);
+  assert.doesNotMatch(api + wixLib, /publishLive|livePublish|status:\s*["']published["']/);
 });

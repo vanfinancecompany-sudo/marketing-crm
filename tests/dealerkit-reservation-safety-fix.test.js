@@ -2,7 +2,6 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import "./dealerkit-production-safety-audit-regression.test.js";
-import "./dealerkit-manual-media-delete.test.js";
 import { verifyDealerKitReservedRegistration } from "../api/_dealerkit-reservation-verification.js";
 
 const environment = {

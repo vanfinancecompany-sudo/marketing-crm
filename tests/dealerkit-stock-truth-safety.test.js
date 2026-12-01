@@ -1,3 +1,4 @@
+import { isSoldRemovalReview } from "../lib/dealerKitPublicAvailability.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -40,7 +41,7 @@ function transformedClassifier() {
     "isNeverShowStatus",
     "classifyWatchRecord",
   ];
-  return new Function(`${names.map((name) => extractFunction(source, name)).join("\n")}\nreturn classifyWatchRecord;`)();
+  return new Function("isSoldRemovalReview", `${names.map((name) => extractFunction(source, name)).join("\n")}\nreturn classifyWatchRecord;`)(isSoldRemovalReview);
 }
 
 function sourceStateSupabase(rows) {

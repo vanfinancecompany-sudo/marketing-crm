@@ -58,12 +58,12 @@ test("duplicate FAQ is consolidated", () => {
 test("valid stored Markdown does not create a false raw-Markdown block", () => {
   const markdown = `${detailedBody}\n\n**Important**\n\n- First point\n- Second point\n\n---\n\n| Item | Detail |\n| --- | --- |\n| Term | Varies |`;
   const result = evaluatePublishingSafety({ ...baseArticle, content_markdown: markdown }, { assessment, ignoreAssessmentFreshness:true });
-  assert.equal(result.hard_block_reasons.includes("Unprocessed formatting or raw markdown detected."), false);
+  assert.equal(result.review_warnings.includes("Unprocessed formatting or raw markdown detected."), false);
 });
 
-test("rendered raw Markdown still blocks", () => {
+test("rendered raw Markdown remains visible as a warning", () => {
   const result = evaluatePublishingSafety({ ...baseArticle, preview_text:"## Heading **raw bold**" }, { assessment, ignoreAssessmentFreshness:true });
-  assert.ok(result.hard_block_reasons.includes("Unprocessed formatting or raw markdown detected."));
+  assert.ok(result.review_warnings.includes("Unprocessed formatting or raw markdown detected."));
 });
 
 test("raw Markdown repair preserves article depth and useful headings", () => {
@@ -82,16 +82,25 @@ test("unresolved automatic hard blocks make correction incomplete and disable ac
   assert.equal(canAcceptCorrection(verification),false);
 });
 
-test("manual finance confirmation is separated from automatic hard blocks", () => {
-  const reason = "Unverified financial or business claim requires confirmation.";
-  const verification = verifyCorrectionResults({ originalSafety:{hard_block_reasons:[reason]}, proposedSafety:{hard_block_reasons:[reason],requires_manual_claim_review:true}, manualConfirmationRequired:["APR wording requires confirmation."] });
-  assert.equal(verification.correction_complete,true);
-  assert.deepEqual(verification.remaining_hard_blocks,[]);
+test("manual finance warnings do not conceal technical errors", () => {
+  const warning = "Unverified financial or business claim requires confirmation.";
+  const technical = "Broken or malformed link detected.";
+  const state = { review_warnings: [warning], requires_manual_claim_review: true };
+  const review = verifyCorrectionResults({
+    originalSafety: state, proposedSafety: state, manualConfirmationRequired: ["APR wording requires confirmation."],
+  });
+  assert.equal(review.correction_complete, true);
+  assert.deepEqual(review.remaining_hard_blocks, []);
+  const blocked = verifyCorrectionResults({
+    originalSafety: state, proposedSafety: { ...state, hard_block_reasons: [technical] },
+  });
+  assert.equal(blocked.correction_complete, false);
+  assert.deepEqual(blocked.remaining_hard_blocks, [technical]);
 });
 
 test("regeneration prompt uses only remaining unresolved reasons", () => {
   const prompt = buildSafetyCorrectionPrompt({ article:baseArticle, safety:{hard_block_reasons:["First issue","Second issue"],checks:{}}, unresolvedReasons:["Second issue"] });
-  const failureSection = prompt.split("Exact safety failures to repair in this run:")[1].split("Safety states:")[0];
+  const failureSection = prompt.split("Exact remaining material issues to repair:")[1].split("Confirmed Business Knowledge:")[0];
   assert.match(failureSection,/Second issue/);
   assert.doesNotMatch(failureSection,/First issue/);
 });

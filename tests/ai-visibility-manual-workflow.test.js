@@ -97,7 +97,9 @@ test("Google remains explicit and no AI generation API or live Wix publishing is
   const providers = await read("../lib/aiVisibilityProviders.js");
   const wix = await read("../api/marketing-wix-publishing.js");
   assert.match(component, /Check Google for Published Pages/);
-  assert.doesNotMatch(component, /useEffect\([^]*checkGoogleForPublishedPages/);
+  const effects = Array.from(component.matchAll(/useEffect\([\s\S]*?^  \}[^\n]*\);/gm), ([effect]) => effect);
+  assert.ok(effects.length > 0);
+  for (const effect of effects) assert.doesNotMatch(effect, /checkGoogleForPublishedPages\(/);
   assert.doesNotMatch(providers, /api\.openai\.com|generativelanguage\.googleapis|api\.perplexity/);
   assert.doesNotMatch(wix, /publishLive|livePublish/);
 });

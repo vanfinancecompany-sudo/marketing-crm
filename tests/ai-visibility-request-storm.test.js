@@ -21,8 +21,8 @@ test("AI Visibility loads are cached and do not automatically refresh Google sta
 
 test("deliberate Google checks retain long timeouts and bypass passive cooldown", () => {
   assert.match(service, /const SINGLE_GOOGLE_CHECK_TIMEOUT_MS = 90000;/);
-  assert.match(service, /const BULK_GOOGLE_CHECK_TIMEOUT_MS = 240000;/);
-  assert.match(service, /timeoutMs: BULK_GOOGLE_CHECK_TIMEOUT_MS/);
+  assert.match(service, /const GOOGLE_BULK_CONCURRENCY = 5;/);
+  assert.match(service, /timeoutMs: SINGLE_GOOGLE_CHECK_TIMEOUT_MS/);
   assert.match(service, /cooldown: false/);
   assert.equal(vercel.functions["api/marketing-ai-visibility-google.js"].maxDuration, 300);
 });

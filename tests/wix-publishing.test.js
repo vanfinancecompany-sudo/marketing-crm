@@ -1,3 +1,5 @@
+import { evaluatePublishingSafety } from "../lib/publishingSafety.js";
+import { wixPublishingRevision } from "../lib/wixPublishingAcknowledgement.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -14,7 +16,7 @@ import {
   wixPublishingConfiguration,
 } from "../lib/wixPublishing.js";
 import {
-  publishKnowledgeArticleToWix,
+  publishKnowledgeArticleToWix, recoverPendingDraftAudit,
 } from "../api/marketing-wix-publishing.js";
 import wixPublishingHandler from "../api/marketing-wix-publishing.js";
 
@@ -406,10 +408,27 @@ test("Wix authentication failures are classified without returning credentials",
   );
 });
 
-function mockSupabase(initialArticle) {
+function richDraftCollectionResponse() {
+  return jsonResponse(200, { dataCollection: {
+    id: "Import3",
+    fields: [{ key: "content", type: "RICH_CONTENT" }],
+    plugins: [{ type: "DRAFT_ITEMS", draftItemsOptions: { draftsCollectionId: "Import3Drafts" } }],
+  } });
+}
+
+function mockSupabase(initialArticle, { failActivity = false } = {}) {
+  const links = suggestions.filter((link) => link.status === "accepted");
+  const warnings = evaluatePublishingSafety(initialArticle).review_warnings;
+  initialArticle = { ...initialArticle, updated_at: "2026-12-01T10:00:00Z", generation_metadata: {
+    publishing_warnings_acknowledged_at: "2026-12-01T10:00:00Z",
+    publishing_warnings_acknowledged: warnings,
+    publishing_warnings_acknowledged_revision: wixPublishingRevision(initialArticle, links),
+  } };
   const state = {
     article: { ...initialArticle },
-    links: suggestions,
+    activities: [],
+    failActivity,
+    links: suggestions.map((link) => ({ ...link, article_id: initialArticle.id })),
     events: [],
   };
   function builder(table) {
@@ -419,6 +438,10 @@ function mockSupabase(initialArticle) {
       update(values) { query.operation = "update"; query.values = values; return api; },
       insert(values) { query.operation = "insert"; query.values = values; return api; },
       eq(field, value) { query.filters.push([field, value]); return api; },
+      order() { return api; },
+      limit() { return api; },
+      maybeSingle() { return Promise.resolve(execute()); },
+      contains() { return api; },
       single() { return Promise.resolve(execute()); },
       then(resolve, reject) { return Promise.resolve(execute()).then(resolve, reject); },
     };
@@ -439,7 +462,15 @@ function mockSupabase(initialArticle) {
         };
       }
       if (table === "knowledge_editorial_events" && query.operation === "insert") {
+        if (state.events.some((item) => item.details.event_key === query.values.details.event_key)) return { error: { code: "23505" } };
         state.events.push(query.values);
+        return { data: query.values, error: null };
+      }
+      if (table === "knowledge_article_editorial_assessments") return { data: null, error: null };
+      if (table === "knowledge_business_sections") return { data: [], error: null };
+      if (table === "marketing_daily_activity_events" && query.operation === "insert") {
+        if (state.failActivity) return { error: { code: "fixture_failure" } };
+        state.activities.push(query.values);
         return { data: query.values, error: null };
       }
       return { data: null, error: new Error(`Unexpected mock query for ${table}`) };
@@ -452,7 +483,7 @@ function mockSupabase(initialArticle) {
 test("successful result saves Wix item, sync state and audit event in the CRM", async () => {
   const { client, state } = mockSupabase(approvedArticle());
   const fetchImpl = async (url) => {
-    if (url.includes("/collections/Import3")) return collectionResponse("TEXT");
+    if (url.includes("/collections/Import3")) return richDraftCollectionResponse();
     if (url.endsWith("/query")) return jsonResponse(200, { dataItems: [] });
     return jsonResponse(200, { dataItem: { id: "saved-wix-item" } });
   };
@@ -471,10 +502,13 @@ test("successful result saves Wix item, sync state and audit event in the CRM", 
   assert.equal(result.article.wix_sync_status, "synced");
   assert.equal(result.article.wix_last_error, "");
   assert.equal(result.wix.published, false);
-  assert.equal(result.wix.content_field_type, "TEXT");
+  assert.equal(result.wix.content_field_type, "RICH_CONTENT");
+  assert.equal(result.wix.draft_collection_id, "Import3Drafts");
   assert.equal(typeof result.wix.content_field_type, "string");
   assert.equal(state.events.length, 1);
-  assert.equal(state.events[0].details.content_field_type, "TEXT");
+  assert.equal(state.events[0].details.content_field_type, "RICH_CONTENT");
+  assert.equal(state.activities.length, 1);
+  assert.equal(state.article.wix_audit_pending, null);
   assert.equal(state.events[0].details.automatic_publication, false);
 });
 
@@ -493,8 +527,9 @@ test("failed WDE0073 recovery clears the stored Wix item so Retry can create", a
         WIX_KNOWLEDGE_COLLECTION_ID: "Import3",
       },
       fetchImpl: async (url) => {
-        if (url.includes("/collections/Import3")) return collectionResponse();
-        if (url.endsWith("/items/deleted-wix-item")) {
+        if (url.includes("/collections/Import3")) return richDraftCollectionResponse();
+        if (url.endsWith("/query")) return jsonResponse(200, { dataItems: [] });
+        if (url.endsWith("/items/create-draft")) {
           return jsonResponse(404, {
             details: {
               applicationError: {
@@ -543,7 +578,33 @@ test("migration, UI and API preserve draft-only publishing semantics", () => {
   assert.match(api, /automatic_publication: false/);
   assert.match(ui, /Create Wix Draft/);
   assert.match(ui, /Update Wix Draft/);
-  assert.match(ui, /article\?\.status !== "approved"/);
+  assert.match(api, /article\.status !== "approved"/);
+  assert.match(api, /hasWixWarningAcknowledgement/);
   assert.match(service, /marketing-wix-publishing/);
   assert.doesNotMatch(service, /WIX_API_KEY|wix-site-id/);
+});
+
+test("Wix audit retry uses its durable receipt and never creates another draft", async () => {
+  const { client, state } = mockSupabase(approvedArticle(), { failActivity: true });
+  let remoteCreates = 0;
+  const result = await publishKnowledgeArticleToWix({
+    supabase: client, articleId: state.article.id,
+    environment: { WIX_API_KEY: "fixture", WIX_SITE_ID: "fixture", WIX_KNOWLEDGE_COLLECTION_ID: "Import3" },
+    fetchImpl: async (url) => {
+      if (url.includes("/collections/Import3")) return richDraftCollectionResponse();
+      if (url.endsWith("/query")) return jsonResponse(200, { dataItems: [] });
+      remoteCreates += 1;
+      return jsonResponse(200, { dataItem: { id: "first-draft" } });
+    },
+  });
+  assert.match(result.content_operations_warning, /CRM audit is pending/);
+  assert.ok(state.article.wix_audit_pending);
+  assert.equal(state.events.length, 1);
+  state.failActivity = false;
+  assert.equal(await recoverPendingDraftAudit(client, state.article), "");
+  assert.equal(await recoverPendingDraftAudit(client, state.article), "");
+  assert.equal(state.article.wix_audit_pending, null);
+  assert.equal(remoteCreates, 1);
+  assert.equal(state.events.length, 1);
+  assert.equal(state.activities.length, 1);
 });

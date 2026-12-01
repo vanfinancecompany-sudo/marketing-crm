@@ -76,7 +76,7 @@ test("Markdown heading, rule and CTA spacing is repaired automatically", () => {
   assert.match(output, /1\. First\n2\. Second\n\nApply now/);
 });
 
-test("mild repetition is a review warning while material repetition remains blocked", () => {
+test("mild and material repetition have distinct review warnings", () => {
   const mild = financeArticle({ content_markdown: `## Introduction\n\nThis guide explains the main agreement terms for a business van.\n\n${filler}\n\n## Key Features\n\nThis guide explains the key agreement terms for your selected business vehicle.\n\n## Next Steps\n\nReview everything before applying.` });
   const mildSafety = evaluatePublishingSafety(mild, { assessment: { created_at: new Date(Date.now() + 1000).toISOString() }, scopeOverride: "finance" });
   assert.equal(mildSafety.hard_block_reasons.includes(PUBLISHING_SAFETY_MESSAGES.repetition), false);
@@ -84,7 +84,8 @@ test("mild repetition is a review warning while material repetition remains bloc
   const repeated = "This exact detailed sentence is repeated to create material duplication across the article.";
   const material = financeArticle({ content_markdown: `## Introduction\n\n${repeated}\n\n${filler}\n\n## Key Features\n\n${repeated}\n\n## Next Steps\n\nReview the agreement.` });
   const materialSafety = evaluatePublishingSafety(material, { assessment: { created_at: new Date(Date.now() + 1000).toISOString() }, scopeOverride: "finance" });
-  assert.ok(materialSafety.hard_block_reasons.includes(PUBLISHING_SAFETY_MESSAGES.repetition));
+  assert.ok(materialSafety.review_warnings.includes(PUBLISHING_SAFETY_MESSAGES.repetition));
+  assert.ok(!materialSafety.hard_block_reasons.includes(PUBLISHING_SAFETY_MESSAGES.repetition));
 });
 
 test("one correction preview runs targeted repair, Markdown normalisation and final status", () => {
@@ -114,14 +115,13 @@ test("protected-link errors require an exact changed value", () => {
   assert.equal(error.error_type, "url_changed");
 });
 
-test("technical details are collapsed by default and bulk status labels are compact", async () => {
+test("technical details are collapsed and bulk proposals preserve explicit review", async () => {
   const source = await readFile(new URL("../components/PublishingSafetyCorrections.jsx", import.meta.url), "utf8");
-  assert.match(source, /<details[^>]*><summary><strong>Show technical details<\/strong><\/summary>/);
+  assert.match(source, /<details[^>]*><summary>Show technical details<\/summary>/);
   assert.doesNotMatch(source, /<details[^>]*\sopen(?:=|\s|>)/);
-  assert.match(source, /Ready to accept/);
-  assert.match(source, /Review and confirm/);
-  assert.match(source, /Blocked — material corrections required/);
-  assert.match(source, /resultStatus === "ready" \? "Ready" : resultStatus === "review" \? "Review" : "Blocked"/);
+  assert.match(source, /Optional proposal ready — open article to review/);
+  assert.match(source, /Technical error — action required/);
+  assert.doesNotMatch(source, /acceptPublishingCorrection|publishKnowledgeArticleToWix/);
 });
 
 test("unchanged links and company name remain protected", () => {

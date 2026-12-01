@@ -43,7 +43,7 @@ test("injected Accept Corrections action is removed from the user-facing flow", 
   const correction = await read("../components/PublishingSafetyCorrections.jsx");
   assert.doesNotMatch(correction, />Accept Corrections</);
   assert.doesNotMatch(correction, /data-knowledge-accept-corrections/);
-  assert.match(correction, /Save from the main article editor/);
+  assert.match(correction, /Use <strong>Save Corrected Draft/);
   assert.match(correction, /Save Corrected Draft/);
 });
 
@@ -88,7 +88,7 @@ test("save flow creates revision, reloads server data and verifies all fields to
   assert.match(wix, /Promise\.all\(\[loadKnowledgeHub\(\), loadEditorialEngine\(\)\]\)/);
   assert.match(wix, /verifyAcceptedCorrection\(saved, activeProposal\.after, acceptedLinks\)/);
   assert.match(wix, /Corrected article saved successfully\./);
-  assert.match(wix, /Revision: AI safety correction/);
+  assert.match(wix, /revision: "AI safety correction"/);
   assert.match(wix, /Saved content verified: Yes/);
 });
 
@@ -119,17 +119,17 @@ test("proposal clears only after verified success and mismatches identify exact 
   assert.match(wix, /verification_errors: verification\.correction_save_verification_errors/);
 });
 
-test("approval and Wix stay disabled until visible verified save and reanalysis", async () => {
+test("a failed correction verification blocks export and optional proposals can be ignored", async () => {
   const wix = await read("../components/KnowledgeHubWixPublishing.jsx");
-  assert.match(wix, /correction_save_verified === true && correctionState\?\.visible_success_displayed === true/);
-  assert.match(wix, /!correctionSaveVerified \|\| analysisStaleAfterCorrection/);
-  assert.match(wix, /Save and verify the corrected draft before approval and Wix export/);
-  assert.match(wix, /Reanalyse the corrected draft before approval and Wix export/);
+  assert.match(wix, /status === "verification_failed"/);
+  assert.match(wix, /technicalBlocked = safety\.hard_blocked \|\| correctionVerificationFailed/);
+  assert.match(wix, /actionDisabled = .*hasUnsavedChanges.*technicalBlocked.*!warningsConfirmed/);
+  assert.match(wix, /ignore the proposal and send the current saved article/);
 });
 
 test("bulk proposals require opening each article to save", async () => {
   const correction = await read("../components/PublishingSafetyCorrections.jsx");
-  assert.match(correction, /Proposal ready — open article to save/);
+  assert.match(correction, /Optional proposal ready — open article to review/);
   assert.doesNotMatch(correction, /acceptPublishingCorrection/);
 });
 

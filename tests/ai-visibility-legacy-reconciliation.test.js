@@ -1,3 +1,4 @@
+import diagnosticsHandler, { safeRecord } from "../api/marketing-ai-visibility-wix-diagnostics.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
@@ -98,7 +99,19 @@ test("safe diagnostic endpoint exposes only approved article lifecycle fields", 
   assert.match(diagnostic, /wix_managed_reason/);
   assert.match(diagnostic, /deactivation_reason/);
   assert.doesNotMatch(diagnostic, /SUPABASE_SERVICE_ROLE_KEY.*response/i);
-  assert.doesNotMatch(diagnostic, /customer|email|phone/i);
+  const record = safeRecord({
+    id: "fixture", title: "Fixture", email: "sensitive@example.test", customer_id: "private", phone: "private",
+  }, { managed: true, reason: "known" }, { selected: false }, { method: "item_id" });
+  assert.equal(record.id, "fixture");
+  assert.equal(record.live_identity_match_method, "item_id");
+  for (const field of ["customer_id", "email", "phone"]) assert.equal(Object.hasOwn(record, field), false);
+  let status;
+  let body;
+  const response = { setHeader() {}, status(value) { status = value; return this; }, json(value) { body = value; } };
+  await diagnosticsHandler({ method: "POST", headers: {} }, response);
+  assert.equal(status, 401);
+  assert.equal(body.ok, false);
+  assert.equal(Object.hasOwn(body, "unmatched_records"), false);
 });
 
 test("sync result visibly includes every requested diagnostic count", async () => {

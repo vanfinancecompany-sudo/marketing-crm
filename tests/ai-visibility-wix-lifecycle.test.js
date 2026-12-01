@@ -204,7 +204,8 @@ test("47 active historical rows with shared root URL reconcile to 19 live and 28
     unpublished_at: "2026-07-30T08:00:00Z",
   }));
   const after = [...current, ...deactivated, manual];
-  assert.equal(buildVisibilitySummary({ articles: after }).published_pages, 19);
+  assert.equal(buildVisibilitySummary({ articles: after.filter((row) => isWixKnowledgeManagedArticle(row, "knowledge-hub")) }).published_pages, 19);
+  assert.equal(buildVisibilitySummary({ articles: after }).published_pages, 20, "Dashboard includes the manually confirmed page");
   assert.equal(
     deactivated.filter(
       (row) => deactivationSelectionReason(row, liveIdentities, "knowledge-hub").selected,

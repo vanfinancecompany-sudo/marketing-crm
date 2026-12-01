@@ -34,34 +34,35 @@ test("combined approve and create or update Wix draft flow is available", async 
   assert.match(api, /publishKnowledgeArticleToWix/);
 });
 
-test("safety, stale analysis and unsaved corrections stop the combined action", async () => {
+test("technical safety, current warnings and unsaved changes control combined export", async () => {
   const ui = await read("../components/KnowledgeHubWixPublishing.jsx");
   const api = await read("../api/marketing-knowledge-safety-approval.js");
-  assert.match(ui, /Corrections are not saved\. Accept corrections before continuing\./);
-  assert.match(api, /ensureSafe\(latest/);
+  assert.match(ui, /Unsaved editor changes must be saved before continuing/);
+  assert.match(ui, /if \(technicalBlocked\)/);
+  assert.match(api, /requireTechnicalSafety\(safety\)/);
   assert.match(api, /Saved content differs from the reviewed article/);
-  assert.match(api, /currentContentHash/);
+  assert.match(api, /requireWarningAcknowledgement\(safety,reviewedHash===savedHash/);
 });
 
 test("approval refresh returns saved article and Wix state", async () => {
   const api = await read("../api/marketing-knowledge-safety-approval.js");
-  assert.match(api, /const refreshed = await loadLatestArticle/);
-  assert.match(api, /article: refreshed/);
-  assert.match(api, /wix: wixResult\.wix/);
+  assert.match(api, /const refreshed\s*=\s*await loadLatestArticle/);
+  assert.match(api, /article:\s*refreshed/);
+  assert.match(api, /wix:\s*wixResult\.wix/);
 });
 
 test("already approved articles use Wix-only labels without forced reapproval", async () => {
   const ui = await read("../components/KnowledgeHubWixPublishing.jsx");
   const api = await read("../api/marketing-knowledge-safety-approval.js");
   assert.match(ui, /isApproved[\s\S]*Update Wix Draft[\s\S]*Create Wix Draft/);
-  assert.match(api, /if \(latest\.status !== "approved"\)/);
+  assert.match(api, /approvalPerformed = latest\.status !== "approved"/);
 });
 
 test("partial Wix failure provides Retry Wix Draft", async () => {
   const ui = await read("../components/KnowledgeHubWixPublishing.jsx");
   const api = await read("../api/marketing-knowledge-safety-approval.js");
   assert.match(api, /Article approved, but Wix draft creation failed\./);
-  assert.match(api, /retry_wix: true/);
+  assert.match(api, /retry_wix:\s*true/);
   assert.match(ui, /Retry Wix Draft/);
 });
 
@@ -69,28 +70,25 @@ test("duplicate clicks are prevented and Wix remains draft-only", async () => {
   const ui = await read("../components/KnowledgeHubWixPublishing.jsx");
   const api = await read("../api/marketing-knowledge-safety-approval.js");
   assert.match(ui, /running\.current \|\| busy/);
-  assert.match(api, /live_published: false/);
+  assert.match(api, /live_published:\s*false/);
   assert.doesNotMatch(api, /publishLive|livePublish|status:\s*"published"/);
 });
 
-test("Accepting state renders before the API is awaited", async () => {
-  const source = await read("../components/PublishingSafetyCorrections.jsx");
-  const statusIndex = source.indexOf('setStatus("accepting")');
-  const progressIndex = source.indexOf('setMessage("Saving and verifying corrections…")');
-  const paintIndex = source.indexOf("await nextPaint()");
-  const apiIndex = source.indexOf("await acceptPublishingCorrection");
-  assert.ok(statusIndex >= 0);
-  assert.ok(progressIndex > statusIndex);
-  assert.ok(paintIndex > progressIndex);
-  assert.ok(apiIndex > paintIndex);
-  assert.match(source, /status === "accepting" \? "Accepting…" : "Accept Corrections"/);
+test("main editor locks and publishes saving state before sending the proposal", async () => {
+  const ui = await read("../components/KnowledgeHubWixPublishing.jsx");
+  const save = ui.slice(ui.indexOf("async function saveCorrectedDraft"), ui.indexOf("async function runCombined"));
+  const lock = save.indexOf("running.current = true");
+  const progress = save.indexOf('status: "saving_corrected_draft"');
+  const revision = save.indexOf("await recordArticleRevision(");
+  const write = save.indexOf("await acceptPublishingCorrection(");
+  assert.ok(lock >= 0 && progress > lock && revision > progress && write > revision);
 });
 
-test("all correction controls are disabled while accepting", async () => {
-  const source = await read("../components/PublishingSafetyCorrections.jsx");
-  assert.match(source, /acceptDisabled = status === "working" \|\| status === "accepting"/);
-  assert.match(source, /disabled=\{status === "working" \|\| status === "accepting"\}[\s\S]{0,180}>Regenerate Correction/);
-  assert.match(source, /disabled=\{status === "working" \|\| status === "accepting"\}[\s\S]{0,260}>Discard Corrections/);
+test("a save in progress prevents another save or combined export", async () => {
+  const ui = await read("../components/KnowledgeHubWixPublishing.jsx");
+  assert.match(ui, /if \(running\.current \|\| savingCorrection\) return/);
+  assert.match(ui, /disabled=\{savingCorrection\|\|!saveEligibility\.eligible\}/);
+  assert.match(ui, /actionDisabled = busy \|\| savingCorrection/);
 });
 
 test("success banner is prominent, persistent, focusable and scrolled into view", async () => {
@@ -105,14 +103,11 @@ test("success banner is prominent, persistent, focusable and scrolled into view"
   assert.match(source, /insertAdjacentElement\("afterend"/);
 });
 
-test("successful acceptance clears proposal UI and persists banner state", async () => {
-  const source = await read("../components/PublishingSafetyCorrections.jsx");
-  assert.match(source, /correction_save_verified: true/);
-  assert.match(source, /writeKnowledgeCorrectionState\(successState\)/);
-  assert.match(source, /dispatchKnowledgeCorrectionState\(successState\)/);
-  assert.match(source, /setProposal\(null\)/);
-  assert.match(source, /setStatus\("accepted"\)/);
-  assert.match(source, /status === "accepted"/);
+test("verified save clears the proposal after persistence and shows a status banner", async () => {
+  const ui = await read("../components/KnowledgeHubWixPublishing.jsx");
+  assert.match(ui, /verifyAcceptedCorrection\([\s\S]*?status: "main_editor_saved"[\s\S]*?proposal: null[\s\S]*?correction_save_verified: true/);
+  assert.match(ui, /publishKnowledgeCorrectionState\(successState\)/);
+  assert.match(ui, /role="status" aria-live="polite"><strong>Corrected article saved successfully/);
 });
 
 test("saved fields and accepted internal-link anchors are verified against proposal", () => {
@@ -133,28 +128,29 @@ test("saved fields and accepted internal-link anchors are verified against propo
   assert.equal(linkMismatch.correction_save_verification_errors[0].field, "accepted_internal_link_anchors");
 });
 
-test("article, revision, analysis and Wix state are refreshed from server after acceptance", async () => {
-  const source = await read("../components/PublishingSafetyCorrections.jsx");
-  assert.match(source, /Promise\.all\(\[loadKnowledgeHub\(\), loadEditorialEngine\(\)\]\)/);
-  assert.match(source, /editorial\.link_suggestions/);
-  assert.match(source, /editorial\.assessments/);
-  assert.match(source, /article: \{ \.\.\.saved, internal_link_suggestions: acceptedLinks \}/);
-  assert.match(source, /window\.location\.reload\(\)/);
+test("corrected draft preserves the original revision and verifies refreshed article and accepted links", async () => {
+  const ui = await read("../components/KnowledgeHubWixPublishing.jsx");
+  assert.match(ui, /await recordArticleRevision\([\s\S]*?await acceptPublishingCorrection\(/);
+  assert.match(ui, /Promise\.all\(\[loadKnowledgeHub\(\), loadEditorialEngine\(\)\]\)/);
+  assert.match(ui, /editorial\.link_suggestions/);
+  assert.match(ui, /verifyAcceptedCorrection\(saved, activeProposal\.after, acceptedLinks\)/);
+  assert.match(ui, /article: \{ \.\.\.saved, internal_link_suggestions: acceptedLinks \}/);
 });
 
-test("Wix actions remain disabled until correction save verification succeeds", async () => {
-  const source = await read("../components/KnowledgeHubWixPublishing.jsx");
-  assert.match(source, /correctionSaveVerified = !correctionApplies \|\| correctionState\?\.correction_save_verified === true/);
-  assert.match(source, /actionDisabled = busy \|\| hasUnsavedChanges \|\| !correctionSaveVerified/);
-  assert.match(source, /Corrections could not be verified after saving\./);
-  assert.match(source, /Approval and Wix actions remain disabled\./);
+test("failed saved-field verification prevents sending a correction to Wix", async () => {
+  const ui = await read("../components/KnowledgeHubWixPublishing.jsx");
+  assert.match(ui, /correctionVerificationFailed[\s\S]*?technicalBlocked = .*correctionVerificationFailed/);
+  assert.match(ui, /technicalBlocked[\s\S]*?actionDisabled = .*technicalBlocked/);
+  assert.match(ui, /Corrected draft could not be verified\. Mismatched fields/);
 });
 
-test("API failure restores correction controls and keeps the proposal", async () => {
-  const source = await read("../components/PublishingSafetyCorrections.jsx");
-  assert.match(source, /catch \(error\)[\s\S]*setStatus\("ready"\)/);
-  assert.match(source, /setAcceptError\(error\.message/);
-  assert.doesNotMatch(source, /catch \(error\)[\s\S]{0,220}setProposal\(null\)/);
+test("failed optional save keeps the proposal and releases the main editor lock", async () => {
+  const ui = await read("../components/KnowledgeHubWixPublishing.jsx");
+  const failure = ui.slice(ui.indexOf('status:"save_failed"'), ui.indexOf("async function runCombined"));
+  assert.match(failure, /correction_save_verified:false/);
+  assert.match(failure, /publishKnowledgeCorrectionState\(failedState\)/);
+  assert.doesNotMatch(failure, /proposal:\s*null/);
+  assert.match(failure, /finally \{ setSavingCorrection\(false\); running\.current=false/);
 });
 
 test("legacy top-level Approve is hidden while advanced Approve only remains", async () => {

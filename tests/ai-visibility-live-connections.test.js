@@ -151,15 +151,18 @@ test("sync summary distinguishes matching, saved pages and missing URLs with det
   assert.match(api, /items_missing_usable_live_url/);
   assert.match(api, /dynamic_link_fields/);
   assert.match(component, /Wix LIVE items matched/);
-  assert.match(component, /Published pages verified and saved/);
+  assert.match(component, /Active records updated:.*active_records_updated/);
+  assert.match(component, /items_missing_usable_live_url/);
   assert.match(component, /Show sync error details/);
 });
 
 test("provider cards use the same refreshed stored Google connection state", async () => {
   const service = await read("../services/aiVisibility.js");
   const page = await read("../pages/AIVisibilityPage.jsx");
-  assert.match(service, /await loadGoogleSearchConsoleConnection\(\)/);
-  assert.match(service, /return requestAiVisibility\("load"\)/);
+  assert.match(service, /loadGoogleSearchConsoleConnection = \(\) =>[\s\S]{0,120}requestConnection/);
+  const panel = await read("../components/AIVisibilityLiveConnections.jsx");
+  assert.match(panel, /Promise\.all\(\[\s*loadAiVisibility\(\),\s*loadGoogleSearchConsoleConnection\(\),?\s*\]\)/);
+  assert.match(service, /requestAiVisibility\("load", \{\}, \{ cache: true \}\)/);
   assert.match(page, /ProviderConnections providers=\{data.provider_connections\}/);
 });
 
@@ -169,14 +172,16 @@ test("Google remains manual until clicked and no live Wix publication is introdu
   const wixPublishing = await read("../api/marketing-wix-publishing.js");
   assert.match(component, /Check Google for Published Pages/);
   assert.match(component, /Check Google now/);
-  assert.doesNotMatch(component, /useEffect\([^]*checkGoogleForPublishedPages/);
+  const effects = Array.from(component.matchAll(/useEffect\([\s\S]*?^  \}[^\n]*\);/gm), ([effect]) => effect);
+  assert.ok(effects.length > 0);
+  for (const effect of effects) assert.doesNotMatch(effect, /checkGoogleForPublishedPages\(/);
   assert.doesNotMatch(`${wixSync}\n${wixPublishing}`, /publishLive|livePublish|status:\s*["']published["']/);
 });
 
 test("AI providers remain manual and no rankings are fabricated", async () => {
   const providers = await read("../lib/aiVisibilityProviders.js");
   const connections = await read("../api/marketing-ai-visibility-connections.js");
-  assert.match(providers, /Manual evidence only/);
+  assert.match(providers, /manual_evidence_only: manualOnly/);
   assert.match(connections, /ranking_position_supplied:\s*false/);
 });
 

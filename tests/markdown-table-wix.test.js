@@ -104,7 +104,9 @@ test("labels keep article body size and line height with weight 600", () => {
   assert.match(html, new RegExp(css.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
   assert.match(html, /\.kh-responsive-table thead th,\.kh-responsive-table tbody th\{font-weight:600\}/);
   assert.match(html, /\.kh-table-card__field strong\{font-weight:600\}/);
-  assert.doesNotMatch(html, /font-size\s*:\s*(?:small|smaller|\d+(?:\.\d+)?px)(?!18px)/);
+  const sizes = Array.from(html.matchAll(/font-size\s*:\s*([^;}\s]+)/g), ([, size]) => size);
+  assert.ok(sizes.length > 0);
+  assert.ok(sizes.every((size) => size === "18px"));
 });
 
 test("desktop table, mobile cards and malformed fallback share article typography", () => {
@@ -136,9 +138,10 @@ test("stored Markdown is never mutated", () => {
 
 test("Wix export remains draft-only", async () => {
   const api = await read("../api/marketing-wix-publishing.js");
-  const lib = await read("../lib/wixPublishing.js");
-  assert.match(api, /content_status:"Draft"/);
-  assert.match(api, /published:false/);
-  assert.match(lib, /syncStatus: "Draft"/);
+  const lib = await read("../lib/wixKnowledgeRichContentPublishing.js");
+  assert.match(api, /pending_draft: true/);
+  assert.match(api, /published_by_this_action: false/);
+  assert.match(api, /published:\s*false/);
+  assert.match(lib, /resolveWixDraftItemsCollectionId/);
   assert.doesNotMatch(`${api}\n${lib}`, /publishLive|livePublish|status:\s*["']published["']/);
 });

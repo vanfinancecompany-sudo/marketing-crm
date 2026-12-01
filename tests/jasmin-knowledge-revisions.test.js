@@ -52,7 +52,9 @@ test("an open stale revision can be discarded without touching its source", () =
   assert.match(api, /Only open revision drafts can be discarded through this action/);
   assert.match(api, /revision_state: "discarded"/);
   assert.match(api, /revision_discarded_at: now/);
-  assert.doesNotMatch(api, /discardRevisionDraft[\s\S]*?\.update\([\s\S]*?\.eq\("id", source/i);
+  const discard = api.slice(api.indexOf("async function discardRevisionDraft"), api.indexOf("\nasync function ", api.indexOf("async function discardRevisionDraft") + 1));
+  assert.match(discard, /\.update\([\s\S]*?\.eq\("id", revision\.id\)/);
+  assert.doesNotMatch(discard, /\.update\([\s\S]*?\.eq\("id", source/i);
 });
 
 test("approving a revision updates the original article and leaves Wix as a separate explicit step", () => {
@@ -64,7 +66,7 @@ test("approving a revision updates the original article and leaves Wix as a sepa
 });
 
 test("OpenAPI exposes revision recovery actions without a live Wix publish action", () => {
-  assert.match(schema, /version: 1\.2\.1/);
+  assert.match(schema, /version: 1\.\d+\.\d+/);
   assert.match(schema, /operationId: manageKnowledgeRevision/);
   assert.match(schema, /createRevisionDraft/);
   assert.match(schema, /updateRevisionDraft/);

@@ -76,15 +76,15 @@ for (const pipeline of Object.keys(builders)) {
     const readUrl = new URL(read.url, "https://crm.example");
     assert.equal(readUrl.searchParams.get("pipeline"), pipeline);
     assert.equal(readUrl.searchParams.get("mode"), "marketplace-gallery");
-    assert.equal(f.wixCalls.length, 1, "Marketplace must read only the authoritative detail gallery");
-    assert.equal(f.wixCalls[0].body.dataCollectionId, WIX_ADVERT_IMAGE_LANES[pipeline].detail);
+    assert.ok(f.wixCalls.length > 0 && f.wixCalls.length <= 7, "Only bounded registration-variant reads are permitted");
+    assert.ok(f.wixCalls.every((call) => call.body.dataCollectionId === WIX_ADVERT_IMAGE_LANES[pipeline].detail));
   });
   test(`${pipeline} Marketplace gallery does not require the listing-card record`, async t => {
     const f = fixture(t, pipeline, { listingNotFound: true });
     const job = await f.build();
     assert.deepEqual(job.images, [publicUrl("first"), publicUrl("second"), publicUrl("third")]);
-    assert.equal(f.wixCalls.length, 1);
-    assert.equal(f.wixCalls[0].body.dataCollectionId, WIX_ADVERT_IMAGE_LANES[pipeline].detail);
+    assert.ok(f.wixCalls.length > 0 && f.wixCalls.length <= 7);
+    assert.ok(f.wixCalls.every((call) => call.body.dataCollectionId === WIX_ADVERT_IMAGE_LANES[pipeline].detail));
   });
   test(`${pipeline} deduplicates before limiting to 20 without reordering`, async t => {
     const images = Array.from({ length: 25 }, (_, index) => publicUrl(String(index)));

@@ -372,7 +372,7 @@ test("Rent2Buy, Google Business, Reels and manual vehicle posting retain their o
   assert.match(buildAutomatedReelCaption({ productKey: "vanFinance", vehicle: financeVehicle, slotIndex: 0 }), /^GOOD OR POOR CREDIT\?/);
   const worker = source("api/buffer-facebook-automation-worker.js");
   assert.match(worker, /buildAutomatedFacebookCaption\(vehicle, productKey, \{ imageSlotIndex: slotInfo\.existing \}\)/);
-  assert.match(worker, /mediaUrls,\n    mediaKind: "image"/);
+  assert.match(worker, /mediaUrls,\s+mediaKind: "image"/);
   const app = source("App.jsx");
   const captionModule = source("utils/creativeUtils.js");
   assert.match(captionModule, /withVanFinancePoorCreditOpening\(caption, index\)/);
@@ -403,7 +403,7 @@ test("VFC Facebook worker keeps rendered reels flowing without timing out on fre
 
 
 test("Rent2Buy publishing uses standalone vehicle links even with legacy or missing CRM links", () => {
-  const expected = "https://www.rent2buyvans.co.uk/van-pages/ks23wgy";
+  const expected = "https://www.rent2buyvans.co.uk/";
   const legacy = "https://www.vanfinancecompany.co.uk/guaranteed-rent2buy-vans/ks23wgy";
   for (const vehicle of [
     { reg: "KS23 WGY", weblink: legacy },

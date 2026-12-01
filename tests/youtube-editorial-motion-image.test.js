@@ -30,7 +30,7 @@ test("Editorial Impact motion renderer passes the downloaded image object, not a
   );
   assert.match(
     source,
-    /writeMotionImage\(sourceImage, motionImagePath, templateKey, index\)/,
+    /writeMotionImage\(sourceImage, motionImagePath, templateKey, signal\)/,
   );
   assert.doesNotMatch(
     source,

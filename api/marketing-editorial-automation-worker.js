@@ -36,7 +36,7 @@ function getSupabase() {
 }
 
 function data(result, fallback) {
-  if (result.error) throw new Error(result.error.message || fallback);
+  if (result.error) throw new Error(result.error.message || fallback, { cause: result.error });
   return result.data;
 }
 
@@ -120,7 +120,7 @@ async function recoverStaleJobs(supabase, run, now = new Date()) {
   return stale.length;
 }
 
-async function processOpportunityScan(supabase, settings) {
+export async function processOpportunityScan(supabase) {
   const [articles, assessments, concepts, mappings, topics, knowledgeSettings] = await Promise.all([
     supabase.from("knowledge_articles").select("*").neq("status", "archived"),
     supabase
@@ -144,27 +144,28 @@ async function processOpportunityScan(supabase, settings) {
     topics: topics.data || [],
     freshnessDays: knowledgeSettings.data?.freshness_days || 180,
   });
-  const fingerprints = opportunities.map((item) => item.fingerprint);
-  const existing = fingerprints.length
-    ? data(
-        await supabase
-          .from("knowledge_automation_opportunities")
-          .select("fingerprint")
-          .in("fingerprint", fingerprints),
-        "Existing opportunities could not be checked."
-      )
-    : [];
-  const existingSet = new Set((existing || []).map((item) => item.fingerprint));
-  const fresh = opportunities.filter((item) => !existingSet.has(item.fingerprint));
-  if (fresh.length) {
-    data(
-      await supabase.from("knowledge_automation_opportunities").insert(fresh),
+  let created = 0;
+  for (let offset = 0; offset < opportunities.length; offset += 100) {
+    // Scores and fingerprints already incorporate these transient inputs.
+    const batch = opportunities.slice(offset, offset + 100).map(({
+      opportunity_type, title, reason, evidence, source_article_id, source_concept_id,
+      primary_product, customer_journey, business_value, conversion_potential,
+      editorial_effort, priority_score, fingerprint, status,
+    }) => ({
+      opportunity_type, title, reason, evidence, source_article_id, source_concept_id,
+      primary_product, customer_journey, business_value, conversion_potential,
+      editorial_effort, priority_score, fingerprint, status,
+    }));
+    const inserted = data(
+      await supabase.from("knowledge_automation_opportunities")
+        .upsert(batch, { onConflict: "fingerprint", ignoreDuplicates: true }).select("id"),
       "Scanner opportunities could not be saved."
     );
+    created += inserted?.length || 0;
   }
   return {
     opportunities_identified: opportunities.length,
-    opportunities_created: fresh.length,
+    opportunities_created: created,
     explanation: "Deterministic scanner evaluated freshness, scores, FAQ, CTA, links and coverage.",
   };
 }
@@ -474,7 +475,7 @@ async function executeJob(supabase, job, settings) {
   assertSafeAutomationAction(job.job_type);
   switch (job.job_type) {
     case "opportunity_scan":
-      return processOpportunityScan(supabase, settings);
+      return processOpportunityScan(supabase);
     case "topic_discovery":
       return processTopicDiscovery(supabase);
     case "draft_factory":
@@ -526,7 +527,9 @@ async function completeJob(supabase, run, job, result, started) {
 async function failJob(supabase, run, job, error, started) {
   const completedAt = new Date();
   const duration = completedAt.getTime() - started.getTime();
-  const retry = nextRetry(job, completedAt);
+  const schemaFailure = job.job_type === "opportunity_scan" &&
+    ["PGRST204", "PGRST205", "42703", "42P01"].includes(error.cause?.code);
+  const retry = schemaFailure ? { retry: false } : nextRetry(job, completedAt);
   data(
     await supabase
       .from("knowledge_automation_jobs")

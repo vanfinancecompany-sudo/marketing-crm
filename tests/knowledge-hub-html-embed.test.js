@@ -16,13 +16,16 @@ test("Knowledge Hub HTML embed is self-contained and uses the existing public se
 });
 
 test("Knowledge Hub HTML embed keeps balanced initial card spacing and hides empty result space", () => {
-  assert.match(source, /padding:\s*22px 24px/);
-  assert.match(source, /\.status:empty, \.results:empty\s*\{\s*display:\s*none/);
+  assert.match(source, /\.shell\s*\{[^}]*padding:\s*20px 24px/);
+  assert.match(source, /\.inline-status:empty\s*\{\s*display:\s*none/);
+  assert.match(source, /\.hidden\s*\{\s*display:\s*none/);
+  assert.match(source, /id="resultsView"[^>]*class="[^"]*hidden|class="[^"]*hidden[^"]*"[^>]*id="resultsView"|resultsView\.classList\.(?:add|toggle)\("hidden"/);
 });
 
 test("Knowledge Hub HTML embed preserves search and selection telemetry", () => {
   assert.match(source, /action:\s*"search"/);
   assert.match(source, /action:\s*"select"/);
   assert.match(source, /search_request_id/);
-  assert.match(source, /visitor_id:\s*visitor/);
+  assert.match(source, /const analyticsVisitor = analyticsVisitorId\(visitor, internalTest\)/);
+  assert.equal(Array.from(source.matchAll(/visitor_id:\s*analyticsVisitor\b/g)).length, 2);
 });

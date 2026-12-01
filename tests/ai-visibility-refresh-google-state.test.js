@@ -182,8 +182,10 @@ test("Google service uses one effective connection endpoint for both panels", as
   const service = await read("../services/aiVisibility.js");
   assert.match(service, /CONNECTIONS_API_ROUTE = "\/api\/marketing-ai-visibility-google"/);
   assert.match(service, /loadGoogleSearchConsoleConnection/);
-  assert.match(service, /await loadGoogleSearchConsoleConnection\(\)/);
-  assert.match(service, /AIVisibilityPendingState/);
+  const panel = await read("../components/AIVisibilityLiveConnections.jsx");
+  assert.match(panel, /Promise\.all\(\[\s*loadAiVisibility\(\),\s*loadGoogleSearchConsoleConnection\(\),?\s*\]\)/);
+  const pending = await read("../components/AIVisibilityPendingState.jsx");
+  assert.match(pending, /patchCurrentProviderCards/);
 });
 
 test("pending UI enhancer covers cards, filters, table and evidence detail", async () => {

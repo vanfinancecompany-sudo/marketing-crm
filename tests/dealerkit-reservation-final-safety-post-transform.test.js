@@ -1,3 +1,4 @@
+import { isSoldRemovalReview } from "../lib/dealerKitPublicAvailability.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -36,7 +37,7 @@ function loadTransformedClassifier() {
     "classifyWatchRecord",
   ];
   const body = `${names.map((name) => extractFunction(source, name)).join("\n")}\nreturn classifyWatchRecord;`;
-  return { source, classify: new Function(body)() };
+  return { source, classify: new Function("isSoldRemovalReview", body)(isSoldRemovalReview) };
 }
 
 test("post-transform reservation endpoints use exact identity and final per-write verification", () => {

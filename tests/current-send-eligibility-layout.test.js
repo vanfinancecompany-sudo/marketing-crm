@@ -41,15 +41,16 @@ function processedRecipientSupabase(rows) {
     select() { return this; },
     eq() { return this; },
     in(column, statuses) { calls.push({ column, statuses }); return this; },
-    async range() { return { data: rows, error: null }; },
+    order() { return this; },
+    async range(from, to) { return { data: rows.slice(from, to + 1), error: null }; },
   };
   return { supabase: { from() { return query; } }, calls };
 }
 
-test("only existing provider-submission or later statuses block a current send", async () => {
-  assert.deepEqual(CURRENT_SEND_PROCESSED_RECIPIENT_STATUSES, ["accepted", "sent", "delivered", "opened", "clicked", "submission_unknown"]);
+test("pending reservations and provider submissions block a current send", async () => {
+  assert.deepEqual(CURRENT_SEND_PROCESSED_RECIPIENT_STATUSES, ["pending", "accepted", "sent", "delivered", "opened", "clicked", "submission_unknown"]);
   assert.equal(CURRENT_SEND_PROCESSED_RECIPIENT_STATUSES.includes("failed"), false);
-  assert.equal(CURRENT_SEND_PROCESSED_RECIPIENT_STATUSES.includes("pending"), false);
+  assert.equal(CURRENT_SEND_PROCESSED_RECIPIENT_STATUSES.includes("pending"), true);
 
   const { supabase, calls } = processedRecipientSupabase([{ customer_id: "VFC-1", email: "sent@example.com" }]);
   const processed = await loadCurrentSendProcessedIdentities(supabase, "campaign-1");

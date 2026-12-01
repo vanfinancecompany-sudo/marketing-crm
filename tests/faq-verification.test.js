@@ -109,7 +109,7 @@ test("genuine FAQ mismatch keeps proposal and blocks approval and Wix", async ()
   assert.match(wix, /\.\.\.correctionState/);
   assert.doesNotMatch(wix, /status: "verification_failed"[\s\S]{0,180}proposal: null/);
   assert.match(wix, /correctionSaveVerified[\s\S]*actionDisabled/);
-  assert.match(wix, /Save and verify the corrected draft before approval and Wix export/);
+  assert.match(wix, /Corrected draft could not be verified\. Mismatched fields/);
 });
 
 test("proposal submission and acceptance API use the canonical FAQ normaliser", async () => {

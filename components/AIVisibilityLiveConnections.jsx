@@ -44,6 +44,8 @@ function displaySummary(summary = {}) {
   return [
     `Wix items checked: ${summary.wix_items_checked || 0}`,
     `Wix LIVE items matched: ${summary.wix_live_items_matched || 0}`,
+    `Published pages verified and saved: ${summary.published_pages_verified_and_saved || 0}`,
+    `Missing usable live URL: ${summary.items_missing_usable_live_url || 0}`,
     `Active records updated: ${summary.active_records_updated || 0}`,
     `Previously live records deactivated: ${summary.previously_live_records_deactivated || 0}`,
     `Reactivated: ${summary.reactivated_records || 0}`,
