@@ -309,6 +309,7 @@ async function queueProductionSend(supabase, body = {}) {
     "Could not load prepared send."
   );
   if (!send) throw new ApiError(404, "Prepared send was not found.");
+  if (send.metadata?.audience_mode === "frozen_batches") throw new ApiError(409, "Confirm this audience through the campaign queue endpoint.");
   const selectedProvider = activeEmailProvider();
   const preparedProvider = String(send.metadata?.email_provider || send.provider || "brevo").toLowerCase();
   if (preparedProvider !== selectedProvider) throw new ApiError(409, "Email provider changed after preparation. Prepare the send again.");

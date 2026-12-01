@@ -9,8 +9,7 @@ const campaignsSource = fs.readFileSync(new URL("../public/campaigns/index.html"
 
 function loadPayloadBuilder() {
   let networkCalls = 0;
-  const context = {
-    document: { readyState: "loading", addEventListener(name, callback) {
+  const context = { document: { readyState: "loading", addEventListener(name, callback) {
       assert.equal(name, "DOMContentLoaded");
       assert.equal(typeof callback, "function");
     } },
@@ -27,16 +26,16 @@ function loadPayloadBuilder() {
   };
 }
 
-const input = (email = "internal@vanfinancecompany.co.uk") => ({
+const input = (email = "internal@example.test") => ({
   id: "11111111-1111-4111-8111-111111111111",
   email,
 });
 
 test("campaign test send payload contains only the campaign and destination email", () => {
   const { build } = loadPayloadBuilder();
-  assert.deepEqual({ ...build(input(" internal@vanfinancecompany.co.uk ")) }, {
+  assert.deepEqual({ ...build(input(" internal@example.test ")) }, {
     id: "11111111-1111-4111-8111-111111111111",
-    email: "internal@vanfinancecompany.co.uk",
+    email: "internal@example.test",
   });
 });
 
@@ -49,7 +48,7 @@ test("campaign test-send UI removes first-name input and uses the existing endpo
 
 test("production campaign-send preparation and confirmation remain independent of test first name", () => {
   const productionSource = sendingSource.slice(sendingSource.indexOf("async function prepareSend()"));
-  assert.match(productionSource, /sendApi\("prepareProductionSend", \{ id, batch_size: batchSize \}\)/);
+  assert.match(productionSource, /sendApi\("prepareProductionSend", \{ id, recipient_quantity: quantity \}\)/);
   assert.match(productionSource, /sendApi\("confirmProductionSend", \{/);
   assert.doesNotMatch(productionSource, /test_first_name|testSendFirstName/);
 });

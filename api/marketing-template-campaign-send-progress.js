@@ -95,7 +95,7 @@ export function summarizeSendProgress(send = {}, liveRecipients = null) {
   const status = String(send.status || "unknown");
   const queueState = String(metadata.queue_state || "");
   let phase = status;
-  if (status === "sending") phase = processed > 0 ? "sending" : (queueState || "queued");
+  if (status === "sending") phase = ["paused", "cooldown"].includes(queueState) ? queueState : processed > 0 ? "sending" : (queueState || "queued");
   if (status === "completed") phase = "completed";
   if (status === "partially_failed") phase = "completed_with_issues";
 
@@ -112,6 +112,8 @@ export function summarizeSendProgress(send = {}, liveRecipients = null) {
     failed,
     suppressed,
     unknown,
+    skipped_duplicates: live ? safeCount(live.duplicates) : safeCount(metadata.skipped_queue_duplicate_count),
+    cooldown_until: metadata.cooldown_until || "",
     progress_percent: progressPercent,
     created_at: send.created_at || "",
     started_at: send.started_at || "",
@@ -124,7 +126,7 @@ export function summarizeSendProgress(send = {}, liveRecipients = null) {
 async function loadSend(supabase, body) {
   const sendId = String(body.send_id || body.sendId || "").trim();
   const campaignId = String(body.campaign_id || body.campaignId || body.id || "").trim();
-  if (!sendId && !campaignId) {
+  if (!sendId && !campaignId && body.restore_latest !== true) {
     const error = new Error("Send ID or campaign ID is required.");
     error.statusCode = 400;
     throw error;
@@ -136,27 +138,28 @@ async function loadSend(supabase, body) {
     .eq("send_type", "production");
 
   if (sendId) {
-    query = query.eq("id", sendId).maybeSingle();
-  } else {
-    query = query.eq("campaign_id", campaignId).order("created_at", { ascending: false }).limit(1).maybeSingle();
+    return assertSupabase(await query.eq("id", sendId).maybeSingle(), "Could not load campaign send.").data;
   }
+  if (campaignId) query = query.eq("campaign_id", campaignId);
+  const activeQuery = supabase.from("marketing_email_sends").select(SEND_COLUMNS)
+    .eq("send_type", "production").eq("status", "sending").contains("metadata", { dispatch_mode: "queued_worker" });
+  if (campaignId) activeQuery.eq("campaign_id", campaignId);
+  const active = assertSupabase(await activeQuery.order("created_at", { ascending: true }).order("id").limit(1).maybeSingle(),
+    "Could not load active campaign progress.");
+  if (active.data) return active.data;
+  if (body.restore_latest === true) query = query.contains("metadata", { dispatch_mode: "queued_worker" });
+  query = query.order("created_at", { ascending: false }).limit(1).maybeSingle();
 
   const result = assertSupabase(await query, "Could not load campaign send progress.");
   return result.data || null;
 }
 
 async function loadLiveRecipientProgress(supabase, send) {
-  if (!send?.id || String(send.status || "") !== "sending") return null;
-  const result = assertSupabase(
-    await supabase
-      .from("marketing_email_send_recipients")
-      .select("status")
-      .eq("send_id", send.id)
-      .eq("send_type", "production")
-      .limit(500),
-    "Could not load live recipient progress."
-  );
-  return summarizeRecipientStatuses(result.data || []);
+  if (!send?.id || !["sending", "completed", "partially_failed", "failed"].includes(send.status)) return null;
+  const result = assertSupabase(await supabase.rpc("campaign_send_recipient_totals", { p_send_id: send.id }),
+    "Could not load overall recipient progress.");
+  const totals = result.data?.[0];
+  return totals ? { ...totals, processed: totals.finished } : null;
 }
 
 export default async function handler(request, response) {
