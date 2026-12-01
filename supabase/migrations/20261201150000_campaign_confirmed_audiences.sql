@@ -54,7 +54,9 @@ $$;
 
 -- Match the existing contact-frequency trigger's normalized lookup at campaign scale.
 create index if not exists marketing_email_production_normalized_email_idx
-  on public.marketing_email_send_recipients (lower(btrim(email))) where send_type = 'production';
+  on public.marketing_email_send_recipients (lower(btrim(email)), campaign_id) where send_type = 'production';
+create index if not exists marketing_email_production_customer_campaign_idx
+  on public.marketing_email_send_recipients (customer_id, campaign_id) where send_type = 'production';
 
 create function public.stage_campaign_send_batch(p_send_id uuid)
 returns integer language plpgsql set search_path = '' as $$
@@ -62,6 +64,7 @@ declare
   v_send public.marketing_email_sends%rowtype;
   v_recipient public.marketing_campaign_send_audience%rowtype;
   v_staged integer := 0;
+  v_last_position integer;
 begin
   select * into v_send from public.marketing_email_sends where id = p_send_id for update;
   if not found or v_send.status <> 'sending'
@@ -70,17 +73,26 @@ begin
       where send_id = p_send_id and status = 'pending') then return 0; end if;
   -- Retry after a transaction interruption starts from the same durable audience.
   for v_recipient in
+    -- Keep each database reservation short while the worker drains 40 per scheduled run.
     select * from public.marketing_campaign_send_audience where send_id = p_send_id
-      order by position limit 1000
+      order by position limit 200
   loop
     begin
       if exists (
-        select 1 from public.marketing_email_send_recipients
-        where campaign_id = v_send.campaign_id and send_type = 'production'
-          and (customer_id = v_recipient.customer_id or lower(btrim(email)) = v_recipient.email)
-          and (first_sent_at is not null or provider_message_id is not null or status in
-            ('pending', 'accepted', 'sent', 'delivered', 'opened', 'clicked', 'submission_unknown',
-             'deferred', 'soft_bounced', 'hard_bounced', 'blocked', 'complained', 'unsubscribed'))
+        select 1 from (
+          select first_sent_at, provider_message_id, status
+          from public.marketing_email_send_recipients
+          where campaign_id = v_send.campaign_id and send_type = 'production'
+            and customer_id = v_recipient.customer_id
+          union all
+          select first_sent_at, provider_message_id, status
+          from public.marketing_email_send_recipients
+          where campaign_id = v_send.campaign_id and send_type = 'production'
+            and lower(btrim(email)) = v_recipient.email
+        ) existing
+        where first_sent_at is not null or provider_message_id is not null or status in
+          ('pending', 'accepted', 'sent', 'delivered', 'opened', 'clicked', 'submission_unknown',
+           'deferred', 'soft_bounced', 'hard_bounced', 'blocked', 'complained', 'unsubscribed')
       ) then raise unique_violation; end if;
 
       insert into public.marketing_email_send_recipients
@@ -94,10 +106,11 @@ begin
       values (p_send_id, v_send.campaign_id, 'production', v_recipient.customer_id,
         v_recipient.email, 'skipped_duplicate', 'Already reserved, sent or within the contact frequency limit.');
     end;
-    delete from public.marketing_campaign_send_audience
-      where send_id = p_send_id and position = v_recipient.position;
+    v_last_position := v_recipient.position;
     v_staged := v_staged + 1;
   end loop;
+  delete from public.marketing_campaign_send_audience
+    where send_id = p_send_id and position <= v_last_position;
   return v_staged;
 end;
 $$;
