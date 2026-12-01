@@ -26,34 +26,30 @@ test("authoritative Wix dynamic-page link wins over shared Knowledge Hub URL", (
   assert.equal(isSharedKnowledgeHubUrl(result.url), false);
 });
 
-test("authoritative Wix slug replaces the shared Knowledge Hub root", () => {
-  const result = resolveWixLiveArticleUrl({
+test("a Wix slug requires a configured article route when only a shared root is returned", () => {
+  const item = {
     id: "wix-2",
-    data: {
-      url: root,
-      slug: "rent2buy-mileage-allowance",
-    },
-  });
-
-  assert.equal(
-    result.url,
-    "https://www.vanfinancecompany.co.uk/knowledge-hub/rent2buy-mileage-allowance",
-  );
-  assert.equal(result.source, "wix_slug_route");
+    data: { url: root, slug: "rent2buy-mileage-allowance" },
+  };
+  assert.equal(resolveWixLiveArticleUrl(item).url, "");
+  assert.equal(resolveWixLiveArticleUrl(item).source, "unavailable");
+  const result = resolveWixLiveArticleUrl(item, { articleUrlPrefix: root });
+  assert.equal(result.url, "https://www.vanfinancecompany.co.uk/knowledge-hub/rent2buy-mileage-allowance");
+  assert.equal(result.source, "configured_slug_route");
   assert.equal(result.source_field, "slug");
 });
 
-test("two different Wix items cannot resolve to the shared Knowledge Hub root", () => {
-  const first = resolveWixLiveArticleUrl({
-    id: "wix-1",
-    data: { url: root, slug: "first-article" },
-  });
-  const second = resolveWixLiveArticleUrl({
-    id: "wix-2",
-    data: { url: root, slug: "second-article" },
-  });
-
+test("distinct Wix items never use the shared Knowledge Hub root as their canonical URL", () => {
+  const items = [
+    { id: "wix-1", data: { url: root, slug: "first-article" } },
+    { id: "wix-2", data: { url: root, slug: "second-article" } },
+  ];
+  assert.deepEqual(items.map((item) => resolveWixLiveArticleUrl(item).url), ["", ""]);
+  const [first, second] = items.map((item) =>
+    resolveWixLiveArticleUrl(item, { articleUrlPrefix: root }));
   assert.notEqual(first.url, second.url);
+  assert.ok(first.url.endsWith("/first-article"));
+  assert.ok(second.url.endsWith("/second-article"));
   assert.equal(isSharedKnowledgeHubUrl(first.url), false);
   assert.equal(isSharedKnowledgeHubUrl(second.url), false);
 });
