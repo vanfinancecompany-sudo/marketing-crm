@@ -95,3 +95,20 @@ test("the Rent2Buy hero artwork is a committed, email-safe JPEG", () => {
   assert.equal(file[0], 0xff); assert.equal(file[1], 0xd8);
   assert.ok(file.length < 200 * 1024, `hero is ${file.length} bytes`);
 });
+
+test("live Rent2Buy stock formats: 'PM' monthly, a REGISTRATION spec line, 'MILLAGE' and electric vans", async () => {
+  const rows = [
+    { id: "rent-a", registration: "KS23WGY", picture: "https://images.example/a.jpg", monthly: "£415 PM", week: "", initialRental: "INITIAL RENTAL £1,530 +VAT", vanDescription: "Ford Transit Custom 300 Limited", vanSpec: "REGISTRATION: KS23 WGY\nYEAR: 2023/23\nMILEAGE: 60,000\nFUEL TYPE: DIESEL\nEURO: 6", webLink: "https://www.rent2buyvans.co.uk/van-pages/ks23wgy", term: "x36", is_active: true },
+    { id: "rent-b", registration: "YJ66XCZ", picture: "https://images.example/b.jpg", monthly: "£535 P/M", week: "", initialRental: "INITIAL RENTAL £2140 +VAT", vanDescription: "Mercedes Sprinter", vanSpec: "REGISTRATION: YJ66 XCZ\nYEAR: 2016/66\nMILLAGE: 99,000\nEURO: 6", webLink: "https://www.rent2buyvans.co.uk/van-pages/yj66xcz", is_active: true },
+    { id: "rent-c", registration: "LX73YCR", picture: "https://images.example/c.jpg", monthly: "£360 PM", week: "", initialRental: "INITIAL RENTAL £1,600 +VAT", vanDescription: "Vauxhall Vivaro Electric", vanSpec: "REGISTRATION: LX73 YCR\nYEAR: 2023/73\nMILEAGE: 28,000\nFUEL TYPE: ELECTRIC", webLink: "https://www.rent2buyvans.co.uk/van-pages/lx73ycr", is_active: true },
+  ];
+  const supabase = { from(table) { return { select() { return this; }, eq() { return this; }, limit() { return Promise.resolve({ data: table === "rent_vehicles" ? rows : [], error: null }); } }; } };
+  const template = rent2BuyTemplate(3);
+  template.content_blocks[2].settings.selected_vehicles = rows.map((row) => ({ snapshot_status: "unresolved", selection_id: `rent2buy:${row.id}`, source_id: row.id, registration: "", title: "", image_override_url: "" }));
+  const { preview } = await previewTemplate(supabase, { template });
+  const text = preview.html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
+  assert.match(text, /Ford Transit Custom 300 Limited KS23 WGY 2023 · 60,000 miles · Euro 6 £415 monthly rental Initial rental: £1,530 \+ VAT/);
+  assert.match(text, /Mercedes Sprinter YJ66 XCZ 2016 · 99,000 miles · Euro 6 £535 monthly rental Initial rental: £2,140 \+ VAT/);
+  assert.match(text, /Vauxhall Vivaro Electric LX73 YCR 2023 · 28,000 miles · Electric £360 monthly rental/);
+  assert.doesNotMatch(text, /PM monthly|P\/M monthly|Ks23 Wgy/);
+});
