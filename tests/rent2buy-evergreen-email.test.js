@@ -18,7 +18,7 @@ function rentRow(index) {
     initialRental: "£1,000 + VAT",
     vanDescription: `Renault Trafic SL28 Business+ dCi ${index}`,
     vanSpec: `YEAR: 2023\nMILEAGE: 1${index},000\nEURO STATUS: EURO 6`,
-    webLink: `https://www.rent2buyvans.co.uk/van-pages/${plate.toLowerCase()}`,
+    webLink: `https://www.vanfinancecompany.co.uk/guaranteed-rent2buy-vans/${plate.toLowerCase()}`, // production format
     is_active: true,
   };
 }
