@@ -13,6 +13,8 @@
     progress: null,
     lastRefreshAt: 0,
     completionRefreshedFor: "",
+    restoreAttemptAt: 0,
+    restoredOnOpen: false,
   };
 
   function $(id) { return document.getElementById(id); }
@@ -23,15 +25,7 @@
   }
 
   function currentCampaignId() {
-    const selected = document.querySelector("#campaignRows tr.is-selected button[data-open]");
-    if (selected?.dataset.open) return selected.dataset.open;
-    const title = $("detailTitle")?.textContent?.trim();
-    if (!title) return "";
-    const button = Array.from(document.querySelectorAll("#campaignRows button[data-open]")).find((candidate) => {
-      const row = candidate.closest("tr");
-      return row?.innerText?.includes(title);
-    });
-    return button?.dataset.open || "";
+    return document.querySelector("#campaignRows tr.is-selected button[data-open]")?.dataset.open || "";
   }
 
   function setMessage(text, error = false) {
@@ -106,16 +100,17 @@
     return $("productionBatchSize");
   }
 
-  function requestedBatchSize() {
+  function requestedQuantity() {
+    if ($("productionAllEligible")?.checked) return "all";
     const value = Number(batchInput()?.value || 0);
-    if (!Number.isInteger(value) || value < 1 || value > 1000) {
-      throw new Error("Enter a batch size between 1 and 1000.");
+    if (!Number.isSafeInteger(value) || value < 1) {
+      throw new Error("Enter a positive whole number or choose All eligible recipients.");
     }
     return value;
   }
 
   function activeProgressIsSending() {
-    return ["preparing", "queued", "reserving", "sending"].includes(String(flow.progress?.phase || ""));
+    return ["preparing", "queued", "reserving", "sending", "paused", "cooldown"].includes(String(flow.progress?.phase || ""));
   }
 
   function syncButtonState() {
@@ -126,15 +121,16 @@
     const blockedByFoundation = Boolean(oldPrepare?.disabled);
     const blocked = flow.busy || activeProgressIsSending() || blockedByFoundation;
     button.disabled = blocked;
-    input.disabled = flow.busy || activeProgressIsSending();
+    const all = $("productionAllEligible");
+    if (all) all.disabled = blocked;
+    input.disabled = blocked || Boolean(all?.checked);
     const count = Number(input.value || 0);
     button.textContent = flow.busy
       ? "Preparing & Queueing…"
       : activeProgressIsSending()
-        ? "Batch Sending…"
-        : Number.isInteger(count) && count >= 1 && count <= 1000
-          ? `Send ${fmt.format(count)} Emails`
-          : "Send Batch";
+        ? "Campaign queued"
+        : all?.checked ? "Send All Eligible Recipients"
+        : Number.isSafeInteger(count) && count >= 1 ? `Send ${fmt.format(count)} Emails` : "Send Campaign";
   }
 
   function renderLocalStage(phase, requested, text) {
@@ -159,7 +155,14 @@
     if (progress.phase === "preparing") return "Preparing audience…";
     if (["queued", "reserving"].includes(progress.phase)) return "Queued, waiting for sender…";
     if (progress.phase === "sending") return "Sending emails…";
-    if (progress.phase === "completed") return "Batch completed";
+    if (progress.phase === "paused") return "Campaign paused";
+    if (progress.phase === "cooldown") {
+      const until = new Date(progress.cooldown_until || "");
+      return Number.isFinite(until.getTime())
+        ? "Automatic resume after " + until.toLocaleString("en-GB")
+        : "Waiting for provider cooldown…";
+    }
+    if (progress.phase === "completed") return "Campaign completed";
     if (progress.phase === "completed_with_issues" || progress.status === "partially_failed") return "Batch completed with issues";
     if (progress.status === "failed") return "Batch failed";
     if (progress.status === "cancelled") return "Batch cancelled";
@@ -195,7 +198,7 @@
         <div class="simple-send-progress__status"><span class="simple-send-stage">${phaseLabel(progress)}</span></div>
         <div class="simple-send-progress__count">${fmt.format(processed)} / ${fmt.format(requested)}</div>
       </div>
-      <div class="simple-send-progress__track" role="progressbar" aria-label="Current email batch progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${percent}">
+      <div class="simple-send-progress__track" role="progressbar" aria-label="Overall campaign email progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${percent}">
         <div class="simple-send-progress__fill" style="width:${percent}%"></div>
       </div>
       <div class="simple-send-progress__detail">
@@ -205,9 +208,12 @@
         ${failed ? `<span><strong>${fmt.format(failed)}</strong> failed</span>` : ""}
         ${unknown ? `<span><strong>${fmt.format(unknown)}</strong> needs checking</span>` : ""}
         <span><strong>${percent}%</strong> complete</span>
+        ${progress.skipped_duplicates ? `<span><strong>${fmt.format(progress.skipped_duplicates)}</strong> skipped by duplicate or contact limits</span>` : ""}
       </div>
       ${progress.error_summary ? `<p class="simple-send-help" style="margin-top:8px;">${String(progress.error_summary).replace(/[&<>"']/g, (char) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[char]))}</p>` : ""}
+      ${progress.phase === "paused" ? `<button type="button" id="resumeCampaignSend">Resume Campaign</button>` : ""}
     `;
+    $("resumeCampaignSend")?.addEventListener("click", resumeCampaign);
     syncButtonState();
   }
 
@@ -224,7 +230,7 @@
       : { campaign_id: campaignId };
     const result = await progressApi(payload);
     if (!result.found || !result.progress) return;
-    if (result.progress.campaign_id !== campaignId) return;
+    if (result.progress.campaign_id !== campaignId || currentCampaignId() !== campaignId) return;
 
     flow.progress = result.progress;
     flow.activeSendId = ["sending", "preparing"].includes(result.progress.status) ? result.progress.send_id : "";
@@ -235,8 +241,8 @@
       flow.completionRefreshedFor = result.progress.send_id;
       setMessage(
         result.progress.status === "completed"
-          ? `Batch complete: ${fmt.format(result.progress.accepted)} emails accepted by the provider.`
-          : `Batch finished with status ${result.progress.status}. Check the progress details below.`,
+          ? `Campaign complete: ${fmt.format(result.progress.accepted)} emails accepted by the provider.`
+          : `Campaign finished with status ${result.progress.status}. Check the progress details below.`,
         result.progress.status === "failed"
       );
       refreshFoundationOnce();
@@ -253,12 +259,12 @@
     if (flow.busy || activeProgressIsSending()) return;
     const campaignId = currentCampaignId();
     if (!campaignId) {
-      setMessage("Open a campaign before sending a batch.", true);
+      setMessage("Open a campaign before sending.", true);
       return;
     }
 
-    let batchSize;
-    try { batchSize = requestedBatchSize(); }
+    let quantity;
+    try { quantity = requestedQuantity(); }
     catch (error) {
       setMessage(error.message, true);
       return;
@@ -275,18 +281,18 @@
     flow.campaignId = campaignId;
     flow.activeSendId = "";
     flow.completionRefreshedFor = "";
-    renderLocalStage("preparing", batchSize, "Preparing audience…");
+    renderLocalStage("preparing", quantity === "all" ? 0 : quantity, "Preparing audience…");
     syncButtonState();
-    setMessage(`Preparing ${fmt.format(batchSize)} recipients and queueing the batch…`);
+    setMessage(quantity === "all" ? "Preparing all eligible recipients…" : `Preparing up to ${fmt.format(quantity)} recipients…`);
 
     let preparation = null;
     try {
       const prepared = await sendApi("prepareProductionSend", {
         id: campaignId,
-        batch_size: batchSize,
+        recipient_quantity: quantity,
       });
       preparation = prepared.preparation;
-      const actualCount = Number(preparation?.proposed_batch_size || batchSize);
+      const actualCount = Number(preparation?.proposed_batch_size);
       renderLocalStage("queued", actualCount, "Audience prepared, queueing…");
 
       const queued = await sendApi("confirmProductionSend", {
@@ -322,7 +328,8 @@
       flow.activeSendId = "";
       flow.progress = null;
       renderProgress();
-      setMessage(error.message || "The batch could not be queued.", true);
+      await pollProgress({ discover: true }).catch(() => {});
+      if (!activeProgressIsSending()) setMessage(error.message || "The campaign could not be queued.", true);
     } finally {
       syncButtonState();
     }
@@ -341,7 +348,7 @@
     if (!sendArea) return false;
 
     const warning = sendArea.querySelector(".send-warning");
-    if (warning) warning.textContent = "Maximum 1,000 recipients per batch. Enter how many you want, then press Send Batch once.";
+    if (warning) warning.textContent = "Choose a quantity or all eligible recipients. The server queues the campaign in batches and continues after you leave.";
     const heading = sendArea.querySelector(".send-danger");
     if (heading) heading.textContent = "This button sends real customer email.";
 
@@ -372,7 +379,7 @@
 
       const help = document.createElement("p");
       help.className = "simple-send-help";
-      help.textContent = "One click prepares the audience, queues the emails, and starts the background sender. You can leave this page after it is queued.";
+      help.textContent = "Press Send once. When the campaign is queued, you can close this page while the server sends the emails.";
       toolbar.parentNode.insertBefore(help, toolbar.nextSibling);
 
       const progress = document.createElement("div");
@@ -382,6 +389,7 @@
       help.parentNode.insertBefore(progress, help.nextSibling);
 
       input.addEventListener("input", syncButtonState);
+      $("productionAllEligible")?.addEventListener("change", syncButtonState);
       input.addEventListener("keydown", (event) => {
         if (event.key === "Enter") {
           event.preventDefault();
@@ -392,6 +400,36 @@
 
     syncButtonState();
     return true;
+  }
+
+  async function resumeCampaign() {
+    if (flow.busy || flow.progress?.phase !== "paused") return;
+    if (!window.confirm("Resume the remaining recipients? Review unresolved provider outcomes first.")) return;
+    flow.busy = true;
+    try {
+      await sendApi("resumeProductionSend", { send_id: flow.progress.send_id });
+      await pollProgress();
+    } catch (error) {
+      setMessage(error.message, true);
+    } finally {
+      flow.busy = false;
+      syncButtonState();
+    }
+  }
+
+  function restoreCampaignOnOpen() {
+    if (!getStoredKey()) {
+      flow.restoredOnOpen = false;
+      return;
+    }
+    if (flow.restoredOnOpen || currentCampaignId() || Date.now() - flow.restoreAttemptAt < POLL_MS) return;
+    flow.restoreAttemptAt = Date.now();
+    progressApi({ restore_latest: true }).then((result) => {
+      flow.restoredOnOpen = true;
+      if (result.progress?.campaign_id && !currentCampaignId() && getStoredKey()) {
+        window.dispatchEvent(new CustomEvent("marketing:restore-campaign-send", { detail: result.progress.campaign_id }));
+      }
+    }).catch(() => {});
   }
 
   function watchCampaign() {
@@ -408,6 +446,7 @@
   }
 
   setInterval(() => {
+    restoreCampaignOnOpen();
     if (!installSimpleFlow()) return;
     watchCampaign();
     syncButtonState();

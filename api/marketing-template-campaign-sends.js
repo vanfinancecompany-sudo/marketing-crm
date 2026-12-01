@@ -336,7 +336,7 @@ async function callBrevoEmail({ to, name, subject, html, text = "", tags = [], h
         data = { message: responseText.slice(0, 300) };
       }
     }
-    if (!response.ok) throw new BrevoHttpError(response.status, responseText || JSON.stringify(data));
+    if (!response.ok) throw Object.assign(new BrevoHttpError(response.status, responseText || JSON.stringify(data)), { retryAfter: response.headers?.get?.("retry-after") });
     const messageId = data.messageId || data.messageIds?.[0] || "";
     if (!messageId) throw new AmbiguousSubmissionError("Brevo response did not include a message id.");
     return { messageId, response: data };
@@ -413,7 +413,7 @@ async function callSMTP2GO({ to, name, subject, html, text = "", cc = [], bcc = 
         data = { error: responseText.slice(0, 300) };
       }
     }
-    if (!response.ok) throw new SMTP2GOHttpError(response.status, responseText || JSON.stringify(data));
+    if (!response.ok) throw Object.assign(new SMTP2GOHttpError(response.status, responseText || JSON.stringify(data)), { retryAfter: response.headers?.get?.("retry-after") });
     const succeeded = Number(data?.data?.succeeded || 0);
     const failed = Number(data?.data?.failed || 0);
     const messageId = data?.data?.email_id || "";
@@ -842,16 +842,48 @@ function countsMatch(send, counts) {
     && Number(send.metadata?.additional_recent_contact_excluded_count || 0) === counts.additional_recent_contact_excluded_count;
 }
 
+export function requestedRecipientQuantity(value) {
+  if (value === "all") return Infinity;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) {
+    throw new ApiError(400, "Choose All eligible recipients or enter a positive whole number.");
+  }
+  return value;
+}
+
+async function storeConfirmedAudience(supabase, sendId, recipients) {
+  try {
+    for (let offset = 0; offset < recipients.length; offset += PAGE_SIZE) {
+      const batch = recipients.slice(offset, offset + PAGE_SIZE).map((recipient, index) => ({
+        send_id: sendId,
+        position: offset + index,
+        customer_id: recipient.customer_id,
+        email: recipient.email,
+        personalization: {
+          name: recipient.name, first_name: recipient.first_name, last_name: recipient.last_name,
+          company: recipient.company, queue_state: "queued",
+        },
+      }));
+      assertSupabase(await supabase.from("marketing_campaign_send_audience").insert(batch),
+        "Could not save the prepared audience.");
+    }
+  } catch (error) {
+    await supabase.from("marketing_email_sends").update({ status: "cancelled", completed_at: new Date().toISOString() })
+      .eq("id", sendId).eq("status", "preparing");
+    throw error;
+  }
+}
+
 async function prepareProductionSend(supabase, body = {}) {
   const campaign = await loadOwnedTemplateCampaign(supabase, body.id || body.campaign?.id);
   if (campaign.status !== "ready") throw new ApiError(400, "Only Ready campaigns can prepare a production send.");
   if (campaign.status === "archived") throw new ApiError(400, "Archived campaigns cannot send.");
   const selectedProvider = activeEmailProvider();
   requireProductionSendConfig(selectedProvider);
-  const batchSize = requestedBatchSize(body.batch_size || body.batchSize);
-  const resolved = await resolveRecipients(supabase, campaign);
+  const frozenAudience = Object.hasOwn(body, "recipient_quantity");
+  const batchSize = frozenAudience ? requestedRecipientQuantity(body.recipient_quantity) : requestedBatchSize(body.batch_size || body.batchSize);
+  const resolved = await resolveRecipients(supabase, campaign, { limit: batchSize });
   if (resolved.counts.final_eligible_count <= 0) throw new ApiError(400, "No eligible recipients remain for this campaign.");
-  const selectedCount = Math.min(batchSize, resolved.counts.final_eligible_count, MAX_PRODUCTION_BATCH_SIZE);
+  const selectedCount = Math.min(batchSize, resolved.counts.final_eligible_count);
   const rendered = renderFrozenCampaign(campaign, { test: false, mode: "recipient", values: { campaign_name: campaign.name }, unsubscribeUrl: "{{unsubscribe_url}}" });
   const totalSkipped = resolved.counts.skipped_duplicate_count + resolved.counts.history_excluded_count;
   const token = randomToken();
@@ -886,12 +918,14 @@ async function prepareProductionSend(supabase, body = {}) {
           additional_recent_contact_excluded_count: resolved.counts.additional_recent_contact_excluded_count,
           recent_contact_excluded_count: resolved.counts.recent_contact_excluded_count,
           proposed_batch_size: selectedCount,
+          ...(frozenAudience ? { audience_mode: "frozen_batches", campaign_snapshot: campaign } : {}),
           sender_email_configured: emailProviderConfigStatus().sender_email_configured,
           email_provider: selectedProvider,
         },
       }).select(SEND_COLUMNS).single(),
       "Could not create production-send preparation."
     );
+    if (frozenAudience) await storeConfirmedAudience(supabase, send.id, resolved.recipients.slice(0, selectedCount));
     return {
       preparation: {
         send_id: send.id,
@@ -944,6 +978,7 @@ async function confirmProductionSend(supabase, body = {}) {
     "Could not load prepared send."
   );
   if (!send) throw new ApiError(404, "Prepared send was not found.");
+  if (send.metadata?.audience_mode === "frozen_batches") throw new ApiError(409, "Confirm this audience through the campaign queue endpoint.");
   const selectedProvider = activeEmailProvider();
   const preparedProvider = String(send.metadata?.email_provider || send.provider || "brevo").toLowerCase();
   if (preparedProvider !== selectedProvider) throw new ApiError(409, "Email provider changed after preparation. Prepare the send again.");

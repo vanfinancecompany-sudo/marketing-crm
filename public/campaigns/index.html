@@ -848,11 +848,14 @@
         if (archiveId) archiveCampaign(archiveId).catch((error) => showMessage(error.message, true));
       });
 
+      window.addEventListener("marketing:restore-campaign-send", (event) => {
+        if (!state.selectedCampaign && event.detail) openCampaign(event.detail).catch((error) => showMessage(error.message, true));
+      });
       validateStoredAccess();
     </script>
     <script src="/campaigns/sendgrid-test-control.js"></script>
-    <script src="/campaigns/campaign-send-payload.js"></script>
-    <script src="/campaigns/sending-foundation.js"></script>
+    <script src="/campaigns/campaign-send-payload.js?v=20261201-campaign-audience"></script>
+    <script src="/campaigns/sending-foundation.js?v=20261201-campaign-audience"></script>
     <script src="/campaigns/reporting-foundation.js"></script>
     <script src="/campaigns/ui-preview-polish-v2.js?v=20260717-no-preview-injector"></script>
   </body>

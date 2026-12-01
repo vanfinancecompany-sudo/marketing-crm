@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import test from "node:test";
 import { CURRENT_SEND_PROCESSED_RECIPIENT_STATUSES } from "../lib/marketingCurrentSendEligibility.js";
-import { summarizeRecipientRows } from "../api/marketing-template-campaign-send-worker.js";
+import { summarizeRecipientRows, recoverStaleClaims, classifyProviderHold, combineProviderHolds } from "../api/marketing-template-campaign-send-worker.js";
 import { inspectOrphanReservation } from "../api/marketing-template-campaign-send-orphan-worker.js";
 import { reservationIsSafeToRecover } from "../api/marketing-template-campaign-sends-hardened.js";
 
@@ -182,4 +182,50 @@ test("pristine reservation recovery accepts a 1,000-email batch but rejects larg
   assert.equal(reservationIsSafeToRecover({ ...send, requested_count: 1001,
     metadata: { ...send.metadata, queued_recipient_count: 1001 } }, [...recipients, recipients[0]]), false);
   assert.equal(reservationIsSafeToRecover(send, recipients.slice(0, 999)), false);
+});
+
+test("provider rejections honor Retry-After and uncertain outcomes pause for review", () => {
+  const now = Date.parse("2026-12-01T12:00:00Z");
+  const throttled = classifyProviderHold({ providerStatusCode: 429, retryAfter: "900" }, now);
+  const longer = classifyProviderHold({ providerStatusCode: 429, retryAfter: "Tue, 01 Dec 2026 12:30:00 GMT" }, now);
+  const ambiguous = classifyProviderHold({ providerStatusCode: 503 }, now);
+  assert.equal(throttled.until, "2026-12-01T12:15:00.000Z");
+  assert.equal(classifyProviderHold({ providerStatusCode: 429 }, now).until, "2026-12-01T12:05:00.000Z");
+  assert.equal(combineProviderHolds([throttled, longer]), longer);
+  assert.equal(combineProviderHolds([throttled, ambiguous]), ambiguous);
+  assert.equal(ambiguous.ambiguous, true);
+  assert.equal(ambiguous.retryable, false);
+  assert.equal(classifyProviderHold({ providerStatusCode: 402 }, now).retryable, false);
+});
+
+test("restart recovery returns untouched claims and quarantines attempts with unknown outcomes", async () => {
+  const staleAt = "2026-12-01T11:40:00.000Z";
+  const fixtures = [
+    { id: "untouched", status: "pending", last_event_at: staleAt, metadata: { worker_claim_id: "old" } },
+    { id: "attempted", status: "pending", last_event_at: staleAt,
+      metadata: { worker_claim_id: "old", provider_attempt_started_at: staleAt } },
+  ];
+  const updates = [];
+  const supabase = {
+    from() {
+      const query = {
+        select() { return this; }, lt() { return this; }, limit() { return this; },
+        eq(field, value) { this.filters.push([field, value]); return this; },
+        update(patch) { this.patch = patch; return this; },
+        filters: [],
+        then(resolve) {
+          if (!this.patch) return resolve({ data: fixtures });
+          updates.push({ patch: this.patch, filters: this.filters });
+          return resolve({});
+        },
+      };
+      return query;
+    },
+  };
+  const recovered = await recoverStaleClaims(supabase, { id: "fixture-send" }, new Date("2026-12-01T12:00:00Z"));
+  assert.deepEqual(recovered, { requeued: 1, unknown: 1 });
+  assert.equal(updates[0].patch.last_event_at, null);
+  assert.equal(updates[0].patch.metadata.worker_claim_id, null);
+  assert.equal(updates[1].patch.status, "submission_unknown");
+  assert.deepEqual(updates[1].filters, [["id", "attempted"], ["status", "pending"], ["last_event_at", staleAt]]);
 });

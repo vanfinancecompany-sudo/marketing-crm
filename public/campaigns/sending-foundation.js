@@ -168,7 +168,7 @@
     const totalAudience = Number(progress.total_audience || 0);
     const alreadyProcessed = Number(progress.already_processed || 0);
     const eligibleRemaining = Math.max(0, Number(progress.eligible_remaining || 0));
-    const nextBatchSize = Math.max(1, Math.min(1000, Number($("productionBatchSize")?.value || 25)));
+    const nextBatchSize = $("productionAllEligible")?.checked ? eligibleRemaining : Math.max(1, Number($("productionBatchSize")?.value || 25));
     const remainingAfterBatch = Math.max(0, eligibleRemaining - nextBatchSize);
     const progressPercent = Math.max(0, Math.min(100, Number(progress.progress_percent || 0)));
     const items = [
@@ -235,11 +235,12 @@
       </section>
       <section class="send-area" style="margin-top:14px;">
         <div class="send-danger">This sends real customer email.</div>
-        <div class="send-warning">Maximum 1,000 recipients per confirmed batch.</div>
+        <div class="send-warning">Choose a recipient quantity or send to all eligible recipients.</div>
         <div class="form-grid">
-          <label>Batch size
-            <input id="productionBatchSize" type="number" min="1" max="1000" value="25" />
+          <label>Recipient quantity
+            <input id="productionBatchSize" type="number" min="1" step="1" value="25" />
           </label>
+          <label><input id="productionAllEligible" type="checkbox" /> All eligible recipients</label>
           <label>Confirmation phrase
             <input id="productionConfirmationPhrase" placeholder="Prepare first" />
           </label>
@@ -282,6 +283,7 @@
     $("confirmSendButton").addEventListener("click", () => confirmSend().catch((error) => setMessage(error.message, true)));
     $("cancelPreparedSendButton").addEventListener("click", () => cancelPreparation().catch((error) => setMessage(error.message, true)));
     $("productionBatchSize").addEventListener("input", renderCampaignProgress);
+    $("productionAllEligible").addEventListener("change", renderCampaignProgress);
   }
   function renderBrevoStatus() {
     const brevo = state.brevo || {};
@@ -420,8 +422,8 @@
     const id = currentCampaignId();
     if (!id) throw new Error("Open a campaign before preparing a send.");
     if (currentCampaignStatus() !== "ready") throw new Error("Only Ready campaigns can prepare production sends.");
-    const batchSize = Number($("productionBatchSize").value || 25);
-    const result = await sendApi("prepareProductionSend", { id, batch_size: batchSize });
+    const quantity = $("productionAllEligible").checked ? "all" : Number($("productionBatchSize").value);
+    const result = await sendApi("prepareProductionSend", { id, recipient_quantity: quantity });
     state.preparation = result.preparation;
     $("productionConfirmationPhrase").value = "";
     setMessage(`Prepared. Type ${result.preparation.confirmation_phrase} to send one limited batch.`);
@@ -431,7 +433,7 @@
     const prep = state.preparation;
     if (!prep) throw new Error("Prepare the send first.");
     const phrase = $("productionConfirmationPhrase").value.trim();
-    const batchSize = Number($("productionBatchSize").value || prep.proposed_batch_size || 25);
+    const batchSize = Number(prep.proposed_batch_size);
     const result = await sendApi("confirmProductionSend", {
       send_id: prep.send_id,
       confirmation_token: prep.confirmation_token,

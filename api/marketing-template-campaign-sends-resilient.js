@@ -166,7 +166,6 @@ export async function queueFast(supabase, body = {}) {
   const sendId = body.send_id || body.sendId;
   const token = String(body.confirmation_token || body.confirmationToken || "");
   const phrase = cleanText(body.confirmation_phrase || body.confirmationPhrase || "", 80);
-  const requestedInput = batchSize(body.batch_size || body.batchSize);
   if (!sendId || !token) throw new ApiError(400, "Confirmation token is required.");
 
   const { data: send } = ok(await supabase.from("marketing_email_sends").select(SEND_COLUMNS).eq("id", sendId).maybeSingle(), "Could not load prepared send.");
@@ -176,9 +175,23 @@ export async function queueFast(supabase, body = {}) {
   requireConfig(provider);
   if (send.status !== "preparing") throw new ApiError(409, "This send is no longer waiting for confirmation.");
   if (send.confirmation_token_hash !== hash(token)) throw new ApiError(409, "Confirmation token is invalid or has already been used.");
-  if (Date.now() > new Date(send.metadata?.token_expires_at || 0).getTime()) throw new ApiError(409, "Confirmation token has expired. Prepare the send again.");
+  const expiresAt = new Date(send.metadata?.token_expires_at || 0).getTime();
+  if (!expiresAt || Date.now() > expiresAt) throw new ApiError(409, "Confirmation token has expired. Prepare the send again.");
   const requested = Number(send.requested_count || 0);
-  if (requestedInput !== requested || phrase !== `SEND ${requested}`) throw new ApiError(409, "Batch confirmation no longer matches the prepared send. Prepare the send again.");
+  if (send.metadata?.audience_mode === "frozen_batches") {
+    if (phrase !== `SEND ${requested}` || Number(body.batch_size ?? body.batchSize) !== requested) {
+      throw new ApiError(409, "Confirmation no longer matches the prepared audience. Prepare the send again.");
+    }
+    const queued = ok(await supabase.rpc("confirm_campaign_send_audience", {
+      p_send_id: send.id, p_token_hash: hash(token),
+    }), "Could not queue campaign.").data?.[0];
+    if (!queued) throw new ApiError(409, "The campaign changed or a send is already queued. Refresh and try again.");
+    return {
+      send: queued, queued: true, queued_count: requested,
+      message: `Campaign queued: ${requested} emails. Sending continues in the background.`,
+    };
+  }
+  if (batchSize(body.batch_size || body.batchSize) !== requested || phrase !== `SEND ${requested}`) throw new ApiError(409, "Batch confirmation no longer matches the prepared send. Prepare the send again.");
 
   const campaignResult = ok(await supabase.from("marketing_campaigns").select(CAMPAIGN_COLUMNS).eq("id", send.campaign_id).maybeSingle(), "Could not load campaign snapshot.");
   const campaign = campaignResult.data;
@@ -220,13 +233,31 @@ export async function queueFast(supabase, body = {}) {
   }
 }
 
+async function resumePausedSend(supabase, sendId) {
+  if (!sendId) throw new ApiError(400, "Send ID is required.");
+  const { data: send } = ok(await supabase.from("marketing_email_sends").select(SEND_COLUMNS)
+    .eq("id", sendId).eq("send_type", "production").eq("status", "sending").maybeSingle(), "Could not load campaign send.");
+  if (send?.metadata?.queue_state !== "paused") throw new ApiError(409, "This campaign is not paused.");
+  const updated = ok(await supabase.from("marketing_email_sends").update({
+    metadata: { ...send.metadata, queue_state: "queued", cooldown_until: null, resumed_at: new Date().toISOString() },
+    error_summary: "",
+  }).eq("id", send.id).eq("status", "sending").eq("updated_at", send.updated_at)
+    .select(SEND_COLUMNS).maybeSingle(), "Could not resume campaign.");
+  if (!updated.data) throw new ApiError(409, "The campaign state changed. Refresh and try again.");
+  return { send: updated.data };
+}
+
 export default async function handler(req, res) {
   res.setHeader("Cache-Control", "no-store, max-age=0");
   const body = bodyOf(req);
   const action = body.action || "sendHistory";
-  if (req.method === "POST" && (action === "confirmProductionSend" || action === "sendProductionBatch")) {
+  if (req.method === "POST" && (action === "confirmProductionSend" || action === "sendProductionBatch" || action === "resumeProductionSend")) {
     if (!authorized(req)) return json(res, 401, { ok: false, message: "Campaign Sending API access denied." });
-    try { return json(res, 200, { ok: true, ...(await queueFast(db(), body)) }); }
+    try {
+      const supabase = db();
+      const result = action === "resumeProductionSend" ? await resumePausedSend(supabase, body.send_id) : await queueFast(supabase, body);
+      return json(res, 200, { ok: true, ...result });
+    }
     catch (error) {
       console.error("[campaign-send-resilient] request failed", { action, message: error?.message || String(error) });
       return json(res, error?.statusCode || 500, { ok: false, message: error?.message || "Campaign queue error." });
