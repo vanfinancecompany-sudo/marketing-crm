@@ -3,7 +3,7 @@ import { fileURLToPath } from "node:url";
 
 function patchReservationEndpoint(relativePath, nextFunctionName) {
   const targetPath = fileURLToPath(new URL(relativePath, import.meta.url));
-  let source = fs.readFileSync(targetPath, "utf8");
+  let source = fs.readFileSync(targetPath, "utf8").replace(/\r\n/g, "\n");
 
   if (!source.includes('from "./_dealerkit-reservation-verification.js"')) {
     const importAnchor = '} from "./_vansco-cache-utils.js";';
