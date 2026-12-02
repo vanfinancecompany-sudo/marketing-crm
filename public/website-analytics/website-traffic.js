@@ -1,8 +1,8 @@
 // Website traffic · Vercel Web Analytics (primary source). Renders the central contract from
-// /api/ga4-pipeline-summary?traffic=1. No calculations here: values, statuses and windows come
-// from lib/websiteTraffic.js. Unavailable or out-of-coverage figures are never shown as zero.
+// /api/ga4-pipeline-summary?traffic=1. Values, statuses and windows come from lib/websiteTraffic.js.
 const status = document.getElementById('websiteTrafficStatus');
 const container = document.getElementById('websiteTrafficSites');
+const diagnostics = document.getElementById('websiteTrafficDiagnostics');
 const nf = new Intl.NumberFormat('en-GB');
 let traffic = null, generation = 0;
 
@@ -44,36 +44,107 @@ function statusLine(metric, site) {
   return parts.join(' · ');
 }
 
-function metricBlock(label, metric, site) {
-  const box = el('div', `wt-metric wt-${metric?.status || 'unavailable'}`);
-  box.append(el('span', 'wt-label', label));
-  box.append(el('strong', 'wt-value', shown(metric) ? nf.format(metric.value) : (metric?.status === 'outside_coverage' ? 'Outside coverage' : 'Unavailable')));
-  box.append(el('small', 'wt-status', statusLine(metric, site)));
-  return box;
+function metricCell(metric, site) {
+  const cell = el('td', 'wt-metric wt-' + (metric?.status || 'unavailable'));
+  const label = STATUS_LABEL[metric?.status] || 'Unavailable';
+  cell.append(el('strong', 'wt-value', shown(metric) ? nf.format(metric.value) : label));
+  const note = statusLine(metric, site);
+  if ((shown(metric) && metric.status !== 'available') || note !== label) cell.append(el('small', 'wt-status', note));
+  return cell;
+}
+
+function tableWithHeaders(labels) {
+  const table = el('table');
+  const head = table.createTHead().insertRow();
+  for (const label of labels) {
+    const cell = el('th', '', label);
+    cell.scope = 'col';
+    head.append(cell);
+  }
+  return table;
+}
+
+const utcDay = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', timeZone: 'UTC' });
+const DAY_MS = 86400000;
+
+function dailyTrend(daily) {
+  const trend = el('section', 'wt-trend');
+  trend.append(el('h4', '', 'Daily traffic trend'));
+  const rows = [...(daily?.rows || [])].sort((a, b) => a.date.localeCompare(b.date));
+  const start = Date.parse(rows[0]?.date);
+  const end = Date.parse(rows.at(-1)?.date);
+  if (!Number.isFinite(start) || !Number.isFinite(end)) {
+    const reason = REASON_TEXT[daily?.reason] || daily?.reason;
+    const message = !daily || daily.status === 'unavailable'
+      ? ['Unavailable', reason].filter(Boolean).join(' · ')
+      : 'No daily data in the covered period yet.';
+    trend.append(el('p', 'wt-coverage', message));
+    return trend;
+  }
+
+  const chartMax = Math.max(1, ...rows.flatMap(day => [day.estimatedVisitors, day.pageViews].filter(Number.isFinite)));
+  const legend = el('div', 'wt-legend');
+  legend.append(el('span', 'wt-key-visitors', 'Estimated visitors'), el('span', 'wt-key-views', 'Page views'));
+  const scale = el('small', 'wt-chart-scale', '0–' + nf.format(chartMax));
+  scale.setAttribute('aria-hidden', 'true');
+  legend.append(scale);
+  const chart = el('div', 'wt-chart');
+  chart.setAttribute('aria-hidden', 'true');
+  chart.style.setProperty('--days', String((end - start) / DAY_MS + 1));
+  const dates = el('div', 'wt-chart-dates');
+  dates.setAttribute('aria-hidden', 'true');
+  dates.append(el('span', '', utcDay.format(start)));
+  if (start !== end) dates.append(el('span', '', utcDay.format(end)));
+
+  const table = tableWithHeaders(['Date (UTC)', 'Estimated visitors', 'Page views', 'Status']);
+  const tbody = table.createTBody();
+  for (const day of rows) {
+    const date = Date.parse(day.date);
+    const label = STATUS_LABEL[day.status] || 'Unavailable';
+    const group = el('div', 'wt-bars wt-day-' + day.status);
+    group.style.gridColumn = String((date - start) / DAY_MS + 1);
+    const row = tbody.insertRow();
+    row.append(el('td', '', utcDay.format(date)));
+    for (const [name, key, style] of [['Estimated visitors', 'estimatedVisitors', 'wt-key-visitors'], ['Page views', 'pageViews', 'wt-key-views']]) {
+      const value = day[key];
+      const formatted = Number.isFinite(value) ? nf.format(value) : '—';
+      row.append(el('td', '', formatted));
+      const bar = el('span', style);
+      if (Number.isFinite(value)) bar.style.height = value === 0 ? '1px' : (value / chartMax * 100) + '%';
+      bar.title = utcDay.format(date) + ' · ' + name + ' · ' + formatted + ' · ' + label;
+      group.append(bar);
+    }
+    row.append(el('td', '', label));
+    chart.append(group);
+  }
+
+  const details = el('details', 'analytics-subsection wt-daily-values');
+  const wrap = el('div', 'table-wrap');
+  wrap.append(table);
+  details.append(el('summary', '', 'Daily figures'), wrap);
+  const status = STATUS_LABEL[daily.status] || 'Unavailable';
+  trend.append(legend, chart, dates, el('p', 'wt-coverage', status + ' · UTC days. Lighter bars show provisional days.'), details);
+  return trend;
 }
 
 function siteCard(site) {
   const card = el('article', 'wt-site');
-  const head = el('div', 'wt-head');
-  head.append(el('h3', '', site.label));
-  head.append(el('span', 'wt-source', site.primarySource === 'vercel' ? 'Primary · Vercel Web Analytics' : 'Primary · GA4 (Vercel shown for comparison)'));
-  card.append(head);
-  card.append(el('p', 'wt-coverage', `Vercel collection from ${time(site.coverageStart)} · covered public pages on ${site.host}`));
+  card.append(el('h3', '', site.label));
+  card.append(el('p', 'wt-coverage', 'Vercel collection from ' + time(site.coverageStart) + ' · ' + site.host));
+  if (site.primarySource !== 'vercel') card.append(el('p', 'wt-coverage', 'GA4 is configured as this website’s primary source.'));
 
-  const table = el('div', 'wt-grid');
+  const table = tableWithHeaders(['Period', 'Estimated visitors', 'Page views']);
+  const tbody = table.createTBody();
   for (const [key, title] of PERIODS) {
     const period = site.periods?.[key];
-    const row = el('div', 'wt-row');
-    row.append(el('div', 'wt-period', title));
-    row.append(metricBlock('Estimated visitors', period?.estimatedVisitors, site));
-    row.append(metricBlock('Page views', period?.pageViews, site));
-    table.append(row);
+    const heading = el('th', 'wt-period', title);
+    heading.scope = 'row';
+    tbody.insertRow().append(heading, metricCell(period?.estimatedVisitors, site), metricCell(period?.pageViews, site));
   }
-  card.append(table);
+  card.append(table, dailyTrend(site.daily));
 
-  const lists = el('div', 'wt-lists');
-  const ref = el('div', 'wt-list');
-  ref.append(el('h4', '', 'Referral hosts · page views'));
+  const ref = el('section', 'wt-list');
+  ref.append(el('h4', '', 'Traffic sources by page views'));
   const referrals = site.referrals || {};
   if (referrals.rows?.length) {
     for (const row of referrals.rows) {
@@ -85,10 +156,13 @@ function siteCard(site) {
   } else {
     ref.append(el('small', '', referrals.status === 'unavailable' ? `Unavailable · ${REASON_TEXT[referrals.reason] || referrals.reason}` : 'No referral rows in the covered period yet'));
   }
-  lists.append(ref);
+  card.append(ref);
+  return card;
+}
 
-  const bots = el('div', 'wt-list');
-  bots.append(el('h4', '', 'Automated traffic · separate measures'));
+function automationCard(site) {
+  const bots = el('article', 'wt-site wt-list');
+  bots.append(el('h4', '', site.label));
   const botRequests = site.bot?.botRequests;
   const b1 = el('p'); b1.append(el('span', '', 'Bot requests · Vercel'), el('b', '', shown(botRequests) ? nf.format(botRequests.value) : 'Unavailable'));
   bots.append(b1, el('small', '', statusLine(botRequests, site)));
@@ -98,34 +172,26 @@ function siteCard(site) {
     bots.append(line);
   }
   bots.append(el('small', '', 'First-party sessions with no page view or meaningful event: unverified, possibly automated. Not subtracted from visitors.'));
-  lists.append(bots);
-  card.append(lists);
-  return card;
-}
-
-function installStyles() {
-  if (document.getElementById('websiteTrafficStyles')) return;
-  const style = document.createElement('style');
-  style.id = 'websiteTrafficStyles';
-  style.textContent = `.website-traffic-sites{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:16px;margin:12px 0}.wt-site{border:1px solid #e4e7ec;border-radius:16px;padding:16px;background:#fff}.wt-head{display:flex;justify-content:space-between;gap:10px;align-items:flex-start}.wt-head h3{margin:0;font-size:18px}.wt-source{font-size:11px;font-weight:800;text-transform:uppercase;letter-spacing:.05em;background:#101828;color:#fff;border-radius:999px;padding:5px 9px;white-space:nowrap}.wt-coverage{margin:6px 0 12px;color:#667085;font-size:12px}.wt-grid{display:grid;gap:8px}.wt-row{display:grid;grid-template-columns:120px 1fr 1fr;gap:8px;align-items:stretch}.wt-period{font-size:12px;font-weight:800;color:#344054;align-self:center}.wt-metric{border:1px solid #eef0f4;border-radius:12px;padding:9px 10px;background:#f9fafb}.wt-label{display:block;font-size:11px;color:#667085;font-weight:700}.wt-value{display:block;font-size:20px;color:#101828}.wt-status{display:block;font-size:11px;color:#667085;margin-top:2px}.wt-provisional{border-left:3px solid #f79009}.wt-stale{border-left:3px solid #d92d20}.wt-unavailable .wt-value,.wt-outside_coverage .wt-value{font-size:14px;color:#98a2b3}.wt-lists{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:12px}.wt-list h4{margin:0 0 6px;font-size:13px}.wt-list p{display:flex;justify-content:space-between;gap:10px;margin:0 0 4px;font-size:13px}.wt-list span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.wt-list small{display:block;color:#667085;font-size:11px;line-height:1.4;margin-top:4px}@media(max-width:720px){.wt-row{grid-template-columns:1fr 1fr}.wt-period{grid-column:1/-1}.wt-lists{grid-template-columns:1fr}}`;
-  document.head.appendChild(style);
+  return bots;
 }
 
 function render() {
   if (!traffic || !container) return;
   container.replaceChildren();
+  diagnostics.replaceChildren();
   const selected = document.querySelector('.site-tab.is-active')?.dataset?.site || 'all';
   for (const site of Object.values(traffic.sites || {})) {
     if (selected !== 'all' && selected !== site.key) continue;
     container.append(siteCard(site));
+    diagnostics.append(automationCard(site));
   }
   status.textContent = traffic.configured
-    ? `Vercel Web Analytics · fetched ${time(traffic.generatedAt)} UK time · each website shown separately (visitor estimates are not added together).`
-    : (traffic.message || 'Vercel Web Analytics reporting is not configured. Figures are unavailable, not zero.');
+    ? 'Updated ' + time(traffic.generatedAt) + ' UK time.'
+    : 'Vercel Web Analytics is unavailable.';
 }
 
 async function load() {
-  if (!status || !container) return;
+  if (!status || !container || !diagnostics) return;
   const token = ++generation;
   status.textContent = 'Loading website traffic…';
   try {
@@ -136,11 +202,14 @@ async function load() {
     traffic = payload.websiteTraffic;
     render();
   } catch {
-    if (token === generation) { container.replaceChildren(); status.textContent = 'Website traffic is temporarily unavailable. No zero totals have been substituted. Refresh to retry.'; }
+    if (token === generation) {
+      container.replaceChildren();
+      diagnostics.replaceChildren();
+      status.textContent = 'Website traffic is temporarily unavailable. Refresh to retry.';
+    }
   }
 }
 
-installStyles();
 document.getElementById('refreshButton')?.addEventListener('click', load);
 document.getElementById('siteTabs')?.addEventListener('click', () => window.setTimeout(render, 0));
 load();

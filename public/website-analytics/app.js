@@ -269,10 +269,9 @@ function renderApplicationRows() {
   $('formRows').innerHTML = sites.length ? sites.map((site) => {
     const events = site.current?.events || {};
     return `<tr>
-      <td>${siteTag(site)}</td><td>${fmtNumber(events.applicationStarts)}</td><td>${fmtNumber(events.applicationCompletions)}</td>
-      <td>${fmtNumber(events.generateLead)}</td><td>${fmtNumber(events.proofsReceived)}</td><td>${events.conversionRate == null ? '—' : fmtPct(events.conversionRate)}</td>
+      <td>${siteTag(site)}</td><td>${fmtNumber(events.generateLead)}</td><td>${fmtNumber(events.proofsReceived)}</td>
     </tr>`;
-  }).join('') : emptyRow(6);
+  }).join('') : emptyRow(3);
 }
 
 function renderAll() {
@@ -334,7 +333,10 @@ function initTabs() {
     const button = event.target.closest('[data-site]');
     if (!button) return;
     selectedSite = button.dataset.site || 'all';
-    document.querySelectorAll('.site-tab').forEach((tab) => tab.classList.toggle('is-active', tab === button));
+    document.querySelectorAll('.site-tab').forEach((tab) => {
+      tab.classList.toggle('is-active', tab === button);
+      tab.setAttribute('aria-pressed', String(tab === button));
+    });
     if (ga4Data) renderAll();
   });
 }
