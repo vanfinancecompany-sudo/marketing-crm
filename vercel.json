@@ -3,7 +3,8 @@
     "deploymentEnabled": {
       "feature/vehicle-image-suite-dealerkit-bridge": false,
       "codex/branded-story-previews": false,
-      "codex/story-artwork-publishing-integration": false
+      "codex/story-artwork-publishing-integration": false,
+      "codex/rent2buy-daily-csv-integration": false
     }
   },
   "ignoreCommand": "test \"$VERCEL_PROJECT_ID\" = \"prj_zD76dAe2MHZdBTO08GNFSqOb9UHf\"",
