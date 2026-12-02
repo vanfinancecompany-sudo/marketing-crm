@@ -2,7 +2,7 @@ import { withCronHealth } from "../lib/cronHealthTelemetry.js";
 import { createClient } from "@supabase/supabase-js";
 import { sendSendGridEmail } from "../lib/emailProviders/sendgrid.js";
 import { cleanEmail } from "../lib/marketingCustomerUpsert.js";
-import { MAX_VERIFICATION_ROWS, downloadAllOutstanding, parseRecoveryOutcomes, recoveryCsv, recoveryData, syncRecoveryContacts } from "../lib/rent2buyContactRecovery.js";
+import { MAX_VERIFICATION_ROWS, downloadAllOutstanding, fetchDiscoveryProgress, parseRecoveryOutcomes, recoveryCsv, recoveryData, syncRecoveryContacts } from "../lib/rent2buyContactRecovery.js";
 
 async function handler(request, response) {
   response.setHeader("Cache-Control", "no-store");
@@ -34,6 +34,13 @@ async function handler(request, response) {
       return response.status(200).json({ sent: true, count });
     }
     const { action, rows, confirmEligibility, expectedReady } = request.body || {};
+    if (action === "discovery_progress") {
+      try {
+        return response.status(200).json({ progress: await fetchDiscoveryProgress() });
+      } catch {
+        return response.status(502).json({ message: "Business Finder discovery progress is unavailable." });
+      }
+    }
     if (action === "status") {
       if (request.body.sync === true) await syncRecoveryContacts(supabase);
       const [counts] = recoveryData(await supabase.rpc("rent2buy_recovery_counts"));
