@@ -50,7 +50,10 @@ Every metric carries `metricId`, `siteKey`, `provider`, `unit`, `definitionVersi
 ## Rollback
 
 1. **Per-site source switch (no code change):** set `WEBSITE_TRAFFIC_PRIMARY_SOURCE=ga4` (or per site) in the Marketing CRM Production environment and redeploy. Both CRMs then show the previous GA4 headline under its GA4 label; Vercel stays visible as comparison on the Website Analytics page.
-2. **Full revert:** Vercel Instant Rollback of each CRM to its previous Production deployment (Marketing CRM `dpl_6wC3ReKu6RTMeG2bRMkvZR3zsW4o` / `main` 3590c12; Main CRM its current Production deployment from `main` 0498ee0).
+2. **Full revert:** Vercel Instant Rollback (or Promote) of each CRM to the deployment that was serving its production domain before this release:
+   - Marketing CRM (`marketing-crm-six.vercel.app`): `dpl_3ZtbKQT19FPcruCrbm7eXiYhVSxU` (commit 3590c12, built from `codex/rent2buy-contact-recovery-release`). Released 2 Dec 2026 as `dpl_AF7wF37ZMmm2Ri6Y48cThpXGfGC6` (`main` 0f32c13c).
+   - Main CRM (`crm-roan-rho.vercel.app`): `dpl_8HzbhEg4XXRCJQcUU1jpmk7ctjTf` (`main` 0498ee0). Released 2 Dec 2026 as `dpl_8pUUj877YBxG7Bt7nb6g6GHHkg6M` (`main` e11f663).
+   - Both production domains were pinned by manual promotion, so a merge to `main` alone does not move them. Check the domain's alias before and after any release.
 3. Nothing in this change writes data, changes collection, consent, intake, profiles, alerts, journeys or schedules, so rollback needs no data repair.
 
 ## Outstanding
