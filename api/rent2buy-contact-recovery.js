@@ -40,12 +40,12 @@ async function handler(request, response) {
       return response.status(200).json({ counts });
     }
     if (action === "download_all") {
-      const outstanding = await downloadAllOutstanding(supabase);
+      const { rows: outstanding, limited } = await downloadAllOutstanding(supabase);
       const [counts] = recoveryData(await supabase.rpc("rent2buy_recovery_counts"));
       if (!outstanding.length) return response.status(200).json({ count: 0, counts });
       const day = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/London", dateStyle: "short" }).format(new Date());
       return response.status(200).json({ csv: recoveryCsv(outstanding), count: outstanding.length, counts,
-        filename: "rent2buy-verification-" + day + ".csv" });
+        limited, limit: MAX_VERIFICATION_ROWS, filename: "rent2buy-verification-" + day + ".csv" });
     }
     if (action === "download" || action === "redownload") {
       const exported = recoveryData(await supabase.rpc("export_rent2buy_recovery", { p_previous: action === "redownload" }));

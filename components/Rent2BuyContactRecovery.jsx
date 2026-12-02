@@ -48,7 +48,10 @@ export default function Rent2BuyContactRecovery() {
       const result = await request(action, payload);
       if (action === "download_all") {
         if (result.count) downloadFile(result.filename, result.csv);
-        setMessage(result.count ? "Downloaded " + result.count + " outstanding contacts. Upload the Verifalia results when cleaning is complete." : "No contacts are awaiting verification.");
+        if (result.limited) setError(true);
+        setMessage(!result.count ? "No contacts are awaiting verification."
+          : result.limited ? "Limit reached: downloaded the first " + result.count + " of " + (result.counts?.pending ?? "more") + " outstanding contacts (maximum " + result.limit + " per file). Upload these results, then download again for the rest."
+          : "Downloaded " + result.count + " outstanding contacts. Upload the Verifalia results when cleaning is complete.");
       } else if (action === "upload") {
         setMessage("Recorded " + result.recorded + " verification results.");
       } else if (action === "import") {
