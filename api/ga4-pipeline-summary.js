@@ -48,7 +48,10 @@ function withLiveApplicationCompletions(summary,live){
    const liveStarts=number(liveSite?.starts);
    const liveExplicitStarts=number(liveSite?.explicitStarts);
    const liveCompletions=number(liveSite?.completions);
-   const hasLiveApplicationActivity=Boolean(liveSite)&&(liveReaches>0||liveStarts>0||liveCompletions>0);
+   // First-party tracking is the source for application journeys whenever it loaded,
+   // including a genuine zero. GA4 is only a labelled fallback when it did not load.
+   const hasLiveApplicationActivity=Boolean(liveSite);
+   const integrated=live.sites?.vfcRent2Buy||null;
    const effectiveStarts=hasLiveApplicationActivity?liveStarts:ga4Starts;
    const effectiveCompletions=hasLiveApplicationActivity?liveCompletions:ga4Completions;
    const effectiveConversionRate=effectiveStarts>0&&effectiveCompletions<=effectiveStarts
@@ -62,6 +65,8 @@ function withLiveApplicationCompletions(summary,live){
     liveApplicationStartsToday:liveStarts,
     liveExplicitApplicationStartsToday:liveExplicitStarts,
     liveApplicationCompletionsToday:liveCompletions,
+    ...(liveSite&&'eligibleStarts' in liveSite?{liveEligibleApplicationStartsToday:number(liveSite.eligibleStarts),liveIneligibleChecksToday:number(liveSite.ineligibleChecks)}:{}),
+    ...(site.key==='vanFinance'&&integrated?{liveIntegratedRent2BuyToday:{reaches:number(integrated.reaches),starts:number(integrated.starts),eligibleStarts:number(integrated.eligibleStarts),ineligibleChecks:number(integrated.ineligibleChecks),completions:number(integrated.completions)}}:{}),
     applicationStartsToday:effectiveStarts,
     applicationCompletionsToday:effectiveCompletions,
     applicationStartSource:hasLiveApplicationActivity?'first_party_live':'ga4',

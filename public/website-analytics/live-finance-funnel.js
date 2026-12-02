@@ -63,6 +63,15 @@
     head.append(title, score);
     element.appendChild(head);
 
+    if (latest?.outcomes && latest.starts) {
+      const outcomes = document.createElement('p');
+      outcomes.className = 'live-finance-funnel__submissions';
+      outcomes.textContent = `Of ${latest.starts} started: ${latest.outcomes.completed || 0} completed · `
+        + `${latest.outcomes.submittedNotConfirmed || 0} submitted but not confirmed · `
+        + `${latest.outcomes.leftBeforeSubmitting || 0} left before submitting`;
+      element.appendChild(outcomes);
+    }
+
     if (latest && (latest.submitAttempts || latest.submitFailures)) {
       const submissions = document.createElement('p');
       submissions.className = 'live-finance-funnel__submissions';

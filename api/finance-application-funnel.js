@@ -74,6 +74,12 @@ export function buildFinanceApplicationFunnel(rows = []) {
   // an application the customer believes was sent. It is the reconciliation queue.
   const unresolvedFailures = [...failures].filter((sessionId) => !completions.has(sessionId)).length;
   const failureReasons = groupCounts(failedRows.map((row) => ({ ...row, failure_reason: row?.metadata?.failure_reason })), 'failure_reason');
+  // Every started session ends in exactly one outcome, so the three always add up to starts.
+  const outcomes = {
+    completed: [...starts].filter((id) => completions.has(id)).length,
+    submittedNotConfirmed: [...starts].filter((id) => !completions.has(id) && attempts.has(id)).length,
+    leftBeforeSubmitting: [...starts].filter((id) => !completions.has(id) && !attempts.has(id)).length,
+  };
   const viewed = rows.filter((row) => row.event_name === 'finance_application_step_viewed');
   const blocked = rows.filter((row) => row.event_name === 'finance_application_step_blocked');
 
@@ -104,6 +110,7 @@ export function buildFinanceApplicationFunnel(rows = []) {
     submitFailureEvents: failedRows.length,
     completionEvents: rows.filter((row) => row.event_name === 'finance_application_completed').length,
     unresolvedFailures,
+    outcomes,
     failureReasons,
     steps,
     blockedDevices: groupCounts(blocked, 'device_category'),

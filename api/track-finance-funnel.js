@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { getSupabaseServiceAdmin, isMissingSupabaseObjectError } from './_vansco-cache-utils.js';
 
 const ALLOWED_ORIGINS = new Set([
@@ -15,7 +16,24 @@ const EVENTS = new Set([
   'finance_application_submit_attempted',
   'finance_application_submit_failed',
   'finance_application_completed',
+  // Rent2Buy applications made on the VFC website: the same minimal, consent-free
+  // milestones as the standalone Rent2Buy site, stored under the VFC origin.
+  'rent2buy_full_application_opened',
+  'rent2buy_postcode_pass',
+  'rent2buy_postcode_fail',
+  'rent2buy_application_completed',
 ]);
+// Milestones counted once per analytics session. The server derives their event ID
+// from the session, so a repeated report (re-mount, duplicated tab) is ignored by the
+// existing unique event_id constraint instead of being stored twice.
+const ONCE_PER_SESSION = new Set([
+  'finance_application_reached',
+  'finance_application_started',
+  'rent2buy_full_application_opened',
+  'rent2buy_postcode_pass',
+  'rent2buy_postcode_fail',
+]);
+const RENT2BUY_PATH = '/rent2buy-concept/apply';
 // Fixed failure categories only. Upstream error text is never accepted.
 const FAILURE_REASONS = new Set(['timeout', 'network', 'unconfirmed', 'rejected', 'unavailable']);
 const STEP_NAMES = new Set([
@@ -41,6 +59,16 @@ function cleanId(value) {
 function cleanEventId(value) {
   const id = String(value || '').trim().toLowerCase();
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id) ? id : '';
+}
+
+export function onceEventId(sessionId, eventName) {
+  const hex = createHash('sha1').update(`vfc-funnel-once:${sessionId}:${eventName}`).digest('hex');
+  // RFC 4122 name-based (version 5) layout.
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-${((parseInt(hex.slice(16, 18), 16) & 0x3f) | 0x80).toString(16)}${hex.slice(18, 20)}-${hex.slice(20, 32)}`;
+}
+
+export function isRent2BuyEvent(eventName) {
+  return String(eventName || '').startsWith('rent2buy_');
 }
 
 function cleanEnum(value, values) {
@@ -102,17 +130,20 @@ function setCors(request, response) {
   return allowed;
 }
 
-function sanitize(body = {}) {
+export function sanitize(body = {}) {
   const eventName = String(body.eventName || '').trim();
   const sessionId = cleanId(body.sessionId);
   const visitorId = cleanId(body.visitorId);
-  const eventId = cleanEventId(body.eventId);
-  if (!EVENTS.has(eventName) || !sessionId || !visitorId || !eventId) return null;
+  const clientEventId = cleanEventId(body.eventId);
+  if (!EVENTS.has(eventName) || !sessionId || !visitorId || !clientEventId) return null;
+  const eventId = ONCE_PER_SESSION.has(eventName) ? onceEventId(sessionId, eventName) : clientEventId;
+  const rent2buy = isRent2BuyEvent(eventName);
 
-  const step = cleanStep(body.step);
-  const totalSteps = cleanStep(body.totalSteps);
+  // Finance step details only; Rent2Buy milestones carry no step or failure data.
+  const step = rent2buy ? null : cleanStep(body.step);
+  const totalSteps = rent2buy ? null : cleanStep(body.totalSteps);
   const requestedStepName = String(body.stepName || '').trim();
-  const stepName = STEP_NAMES.has(requestedStepName) ? requestedStepName : null;
+  const stepName = !rent2buy && STEP_NAMES.has(requestedStepName) ? requestedStepName : null;
   if ((eventName === 'finance_application_step_viewed' || eventName === 'finance_application_step_blocked') && (!step || !totalSteps || !stepName)) return null;
 
   const viewport = Number(body.viewportWidth);
@@ -121,6 +152,7 @@ function sanitize(body = {}) {
     : null;
   return {
     eventName,
+    product: rent2buy ? 'rent2buy' : 'finance',
     failureReason,
     eventId,
     sessionId,
@@ -161,9 +193,9 @@ export default async function handler(request, response) {
       p_visitor_id: payload.visitorId,
       p_event_name: payload.eventName,
       p_occurred_at: new Date().toISOString(),
-      p_path: '/apply',
-      p_page_url: 'https://www.vanfinancecompany.co.uk/apply',
-      p_landing_path: '/apply',
+      p_path: payload.product === 'rent2buy' ? RENT2BUY_PATH : '/apply',
+      p_page_url: `https://www.vanfinancecompany.co.uk${payload.product === 'rent2buy' ? RENT2BUY_PATH : '/apply'}`,
+      p_landing_path: payload.product === 'rent2buy' ? RENT2BUY_PATH : '/apply',
       p_site_origin: SITE_ORIGIN,
       p_referrer: payload.referrer,
       p_source: payload.source,
@@ -175,7 +207,7 @@ export default async function handler(request, response) {
       p_viewport_width: payload.viewportWidth,
       p_vehicle_registration: null,
       p_metadata: {
-        product: 'finance',
+        product: payload.product,
         interaction: 'form',
         ...(payload.step ? { step: payload.step } : {}),
         ...(payload.totalSteps ? { total_steps: payload.totalSteps } : {}),
