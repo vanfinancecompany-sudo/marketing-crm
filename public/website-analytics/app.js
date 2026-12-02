@@ -17,7 +17,9 @@ function escapeHtml(value) {
 }
 
 function fmtNumber(value, digits = 0) {
-  const number = Number(value || 0);
+  // Missing is shown as a dash, never as zero.
+  if (value === null || value === undefined || value === '' || !Number.isFinite(Number(value))) return '—';
+  const number = Number(value);
   return digits ? number.toFixed(digits) : nf.format(Math.round(number));
 }
 
@@ -36,9 +38,11 @@ function fmtDuration(seconds) {
 }
 
 function delta(current, previous, lowerIsBetter = false) {
-  const a = Number(current || 0);
-  const b = Number(previous || 0);
-  if (!b) return { text: a ? 'Building history' : '0%', tone: 'neutral' };
+  if (current === null || current === undefined || previous === null || previous === undefined) return { text: 'No comparison', tone: 'neutral' };
+  const a = Number(current);
+  const b = Number(previous);
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return { text: 'No comparison', tone: 'neutral' };
+  if (!b) return { text: a ? 'Building history' : 'No change', tone: 'neutral' };
   const pct = ((a - b) / b) * 100;
   const improved = lowerIsBetter ? pct < 0 : pct > 0;
   return {
@@ -96,9 +100,9 @@ function renderMetrics() {
   const current = summaryFor('current');
   const previous = summaryFor('previous');
   $('metricGrid').innerHTML = [
-    metricCard({ label: 'Sessions', current: current.sessions, previous: previous.sessions, note: 'GA4 sessions' }),
-    metricCard({ label: 'Active users', current: current.activeUsers, previous: previous.activeUsers, note: 'GA4 active users' }),
-    metricCard({ label: 'Page views', current: current.pageViews, previous: previous.pageViews, note: 'Total pages viewed' }),
+    metricCard({ label: 'Sessions · GA4', current: current.sessions, previous: previous.sessions, note: 'GA4 sessions (comparison)' }),
+    metricCard({ label: 'Active users · GA4', current: current.activeUsers, previous: previous.activeUsers, note: 'GA4 active users (comparison, consented measurement)' }),
+    metricCard({ label: 'Page views · GA4', current: current.pageViews, previous: previous.pageViews, note: 'GA4 page views (comparison)' }),
     metricCard({ label: 'Bounce rate', current: current.bounceRate, previous: previous.bounceRate, format: fmtPct, note: 'Lower is generally healthier', lowerIsBetter: true }),
     metricCard({ label: 'Avg session', current: current.averageSessionDuration, previous: previous.averageSessionDuration, format: fmtDuration, note: 'Average GA4 session duration' }),
     metricCard({ label: 'Pages / session', current: current.pagesPerSession, previous: previous.pagesPerSession, format: (value) => Number(value || 0).toFixed(1), note: 'Depth of visit' }),
@@ -294,7 +298,7 @@ async function loadAnalytics() {
   const button = $('refreshButton');
   button.disabled = true;
   $('statusDot').className = 'status-dot loading';
-  $('statusText').textContent = 'Loading GA4 Analytics...';
+  $('statusText').textContent = 'Loading GA4 comparison...';
 
   try {
     const [ga4, supplemental] = await Promise.all([
@@ -308,18 +312,18 @@ async function loadAnalytics() {
     const failed = (ga4.sites || []).filter((site) => !site.configured);
     $('statusDot').className = failed.length && sites.length ? 'status-dot loading' : sites.length ? 'status-dot ready' : 'status-dot error';
     $('statusText').textContent = sites.length === 2
-      ? 'GA4 connected · Van Finance + Rent2Buy'
+      ? 'GA4 comparison connected · Van Finance + Rent2Buy · primary traffic: Vercel (above)'
       : sites.length === 1
-        ? `GA4 connected · ${sites[0].label} · other property unavailable`
-        : 'GA4 unavailable';
+        ? `GA4 comparison connected · ${sites[0].label} · other property unavailable`
+        : 'GA4 comparison unavailable · Vercel traffic above is unaffected';
     $('settledLabel').textContent = ga4.settledThrough ? `Settled through ${ga4.settledThrough}` : '';
     renderAll();
   } catch (error) {
     ga4Data = null;
     $('statusDot').className = 'status-dot error';
-    $('statusText').textContent = `GA4 analytics unavailable: ${error.message}`;
+    $('statusText').textContent = `GA4 comparison unavailable: ${error.message}`;
     $('settledLabel').textContent = '';
-    $('metricGrid').innerHTML = '<div class="empty">Could not load GA4 website analytics.</div>';
+    $('metricGrid').innerHTML = '<div class="empty">Could not load the GA4 comparison. Figures are unavailable, not zero.</div>';
   } finally {
     button.disabled = false;
   }

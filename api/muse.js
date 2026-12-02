@@ -7,9 +7,10 @@ import { loadJasminMarketingSnapshot } from "./jasmin-readonly.js";
 import { handleMarketingAssistantAnalyticsRequest } from "./marketing-ai-assistant-analytics.js";
 import websiteAnalyticsSummary from "./website-analytics-summary.js";
 import financeApplicationFunnel from "./finance-application-funnel.js";
+import { loadWebsiteTraffic } from "../lib/websiteTraffic.js";
 import {
   RESOURCES, MUSE_KEY_HEADER, museAuthorised, rateLimited, scrubForMuse, containsPii, clampInt,
-  buildStock, buildConversationVolumes, buildOpportunities, buildCampaigns, searchGapThemes, pickWebsiteAnalytics,
+  buildStock, buildConversationVolumes, buildOpportunities, buildCampaigns, searchGapThemes, pickWebsiteAnalytics, pickVercelTraffic,
 } from "../lib/museConnector.js";
 import { classifyLearningIntent } from "../lib/knowledgeLearningEngine.js";
 
@@ -62,8 +63,12 @@ const loaders = {
   },
 
   async "website-analytics"() {
-    const [traffic, funnel] = await Promise.all([callHandler(websiteAnalyticsSummary), callHandler(financeApplicationFunnel)]);
-    return pickWebsiteAnalytics(traffic, funnel);
+    const [traffic, funnel, vercel] = await Promise.all([
+      callHandler(websiteAnalyticsSummary),
+      callHandler(financeApplicationFunnel),
+      loadWebsiteTraffic({ periods: ["today", "yesterday", "sevenDays"] }).catch(() => null),
+    ]);
+    return { ...pickWebsiteAnalytics(traffic, funnel), vercel_traffic: pickVercelTraffic(vercel || {}) };
   },
 
   async "ask-me"({ supabase, query, environment }) {

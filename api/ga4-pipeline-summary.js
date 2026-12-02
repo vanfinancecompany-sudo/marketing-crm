@@ -2,6 +2,35 @@ import { loadGa4PipelineSummary } from './_ga4-data-api.js';
 import { loadLiveApplicationCompletions } from './_live-application-completions.js';
 import { loadCrmApplicationOpportunities } from './_crm-application-opportunities.js';
 import { loadWebsiteBusinessReport } from './_website-business-report.js';
+import { loadWebsiteTraffic } from '../lib/websiteTraffic.js';
+import { getSupabaseServiceAdmin } from './_vansco-cache-utils.js';
+
+// Central traffic contract (lib/websiteTraffic.js). A failure here never breaks GA4 or application
+// reporting: consumers receive an explicit unavailable block instead of zeros.
+async function websiteTrafficBlock(periods){
+ try{
+  let supabase=null;
+  try{supabase=getSupabaseServiceAdmin();}catch{supabase=null;}
+  return await loadWebsiteTraffic({supabase,...(periods?{periods}:{})});
+ }catch(error){
+  console.error('[website-traffic] unavailable:',error?.message||error);
+  return {ok:false,version:'website-traffic-v1',configured:false,message:'Website traffic reporting is temporarily unavailable. Figures are unavailable, not zero.',sites:{}};
+ }
+}
+
+// Adds Vercel figures to each business-report period without changing its first-party columns.
+export function withBusinessReportTraffic(report,traffic){
+ if(!report?.sites)return report;
+ const sites=Object.fromEntries(Object.entries(report.sites).map(([key,site])=>{
+  const trafficSite=traffic?.sites?.[key];
+  const periods=Object.fromEntries(Object.entries(site.periods||{}).map(([period,values])=>{
+   const vercel=trafficSite?.periods?.[period];
+   return [period,{...values,vercelEstimatedVisitors:vercel?.estimatedVisitors||null,vercelPageViews:vercel?.pageViews||null}];
+  }));
+  return [key,{...site,periods,primaryTrafficSource:trafficSite?.primarySource||'vercel',trafficCoverageStart:trafficSite?.coverageStart||null}];
+ }));
+ return {...report,sites,trafficVersion:traffic?.version||null,trafficConfigured:Boolean(traffic?.configured),trafficMessage:traffic?.message||''};
+}
 
 function clean(value,limit=500){return String(value||'').trim().slice(0,limit);}
 function number(value){const parsed=Number(value);return Number.isFinite(parsed)?parsed:0;}
@@ -71,20 +100,27 @@ export function withCrmApplicationOpportunities(summary, applicationStats) {
 export default async function handler(request,response){
  if(request.method!=='GET')return response.status(405).json({ok:false,message:'Method not allowed.'});
  response.setHeader('Cache-Control','no-store');
+ if (request.query?.traffic === '1') {
+  return response.status(200).json({ok:true,websiteTraffic:await websiteTrafficBlock()});
+ }
  if (request.query?.businessReport === '1') {
-  try { return response.status(200).json({ok:true,businessReport:await loadWebsiteBusinessReport()}); }
+  try {
+   const [report,traffic]=await Promise.all([loadWebsiteBusinessReport(),websiteTrafficBlock(['today','sevenDays','previousSevenDays','twentyEightDays','previousTwentyEightDays'])]);
+   return response.status(200).json({ok:true,businessReport:withBusinessReportTraffic(report,traffic)});
+  }
   catch { return response.status(503).json({ok:false,message:'Business reporting temporarily unavailable.'}); }
  }
  try{
-  const [summary,live,confirmed]=await Promise.all([
+  const [summary,live,confirmed,traffic]=await Promise.all([
    loadGa4PipelineSummary(),
    loadLiveApplicationCompletions().catch(()=>null),
    loadCrmApplicationOpportunities().catch((error)=> {
     console.error('[application-statistics] CRM verified counts unavailable:', error?.message || error);
     return null;
    }),
+   websiteTrafficBlock(['today','yesterday','sevenDays']),
   ]);
-  return response.status(200).json(withCrmApplicationOpportunities(withLiveApplicationCompletions(summary,live),confirmed));
+  return response.status(200).json({...withCrmApplicationOpportunities(withLiveApplicationCompletions(summary,live),confirmed),websiteTraffic:traffic});
  }catch(error){
   return response.status(error.status||500).json({ok:false,source:'ga4',message:clean(error?.message||'GA4 pipeline summary failed.')});
  }

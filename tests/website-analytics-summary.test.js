@@ -140,14 +140,16 @@ describe('Website Analytics fresh data', () => {
     assert.equal(result.sites[0].effectiveConversionRate, 0.25);
   });
 
-  it('uses GA4 as the Website Analytics source while retaining only supplemental journey details', () => {
+  it('uses Vercel as the primary traffic source, keeps GA4 as a labelled comparison and only supplemental journey details', () => {
     const source = fs.readFileSync(new URL('../public/website-analytics/app.js', import.meta.url), 'utf8');
     const html = fs.readFileSync(new URL('../public/website-analytics/index.html', import.meta.url), 'utf8');
     assert.match(source, /GA4_ENDPOINT = '\/api\/ga4-website-analytics'/);
     assert.match(source, /SUPPLEMENTAL_DETAILS_ENDPOINT = '\/api\/website-analytics-details'/);
     assert.doesNotMatch(source, /SUMMARY_ENDPOINT = '\/api\/website-analytics-summary'/);
-    assert.match(source, /GA4 connected · Van Finance \+ Rent2Buy/);
-    assert.match(html, /GA4 is the source of truth for settled website reporting/);
+    assert.match(source, /GA4 comparison connected · Van Finance \+ Rent2Buy/);
+    assert.match(html, /Vercel Web Analytics is the primary source for aggregate website traffic/);
+    assert.match(html, /GA4 is kept as a labelled comparison/);
+    assert.match(html, /\/website-analytics\/website-traffic\.js/);
     assert.match(html, /Highest bounce landing pages/);
     assert.match(html, /GA4 application activity/);
   });

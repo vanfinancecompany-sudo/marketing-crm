@@ -98,7 +98,7 @@ test('daily journey panel is visible and GA4 headline reporting stays intact', (
   assert.match(html, /data-journey-period="yesterday"/);
   assert.match(html, /data-journey-period="7d"/);
   assert.match(html, /\/website-analytics\/customer-journeys\.js/);
-  assert.match(html, /GA4 is the source of truth/);
+  assert.match(html, /GA4 is kept as a labelled comparison/);
   assert.match(js, /api\/website-customer-journeys/);
   assert.match(js, /journeyQuality/);
   assert.match(old, /GA4_ENDPOINT = '\/api\/ga4-website-analytics'/);
@@ -172,5 +172,5 @@ test('mobile stock dashboard uses existing first-party events and keeps GA4 benc
   assert.match(html, /data-journey-period="previous7d"/);
   assert.match(dashboard, /renderMobileStock/);
   assert.match(dashboard, /same-session observations/i);
-  assert.match(html, /GA4 is the source of truth/);
+  assert.match(html, /GA4 is kept as a labelled comparison/);
 });
