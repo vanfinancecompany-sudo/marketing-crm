@@ -41,7 +41,9 @@ Every metric carries `metricId`, `siteKey`, `provider`, `unit`, `definitionVersi
 
 | Variable (Marketing CRM, Production) | Purpose |
 |---|---|
-| `VERCEL_WEB_ANALYTICS_TOKEN` | **Required, owner action.** A Vercel access token scoped to the team with read access to Web Analytics. Without it every Vercel figure shows "Unavailable · Vercel reporting not configured", never zero. |
+| `VERCEL_WEB_ANALYTICS_VFC_TOKEN` | Project-scoped token for van-finance-company-vfc (read Web Analytics). Used only for Van Finance Company requests. |
+| `VERCEL_WEB_ANALYTICS_R2B_TOKEN` | Project-scoped token for rent2buy-vans (read Web Analytics). Used only for Rent2Buy Vans requests. |
+| `VERCEL_WEB_ANALYTICS_TOKEN` | Optional shared fallback, used only for a website whose own token is absent. A website with no token shows "Unavailable · Vercel reporting not configured", never zero. Token values are never returned; the payload reports only the variable name in use. |
 | `VERCEL_WEB_ANALYTICS_TEAM_ID` | Optional; defaults to the team `team_ksTUIV4nIPrPWebC9HWE2vND`. |
 | `WEBSITE_TRAFFIC_PRIMARY_SOURCE` | Optional; `vercel` (default), `ga4`, or per site `vanFinance=vercel,rent2buy=ga4`. |
 

@@ -113,6 +113,7 @@ test("without the Vercel token every figure is unavailable with a reason, never 
   const traffic = await loadWebsiteTraffic({ now: NOW, env: {}, fetchImpl: impl });
   assert.equal(traffic.configured, false);
   assert.match(traffic.message, /unavailable, not zero/);
+  assert.match(traffic.message, /VERCEL_WEB_ANALYTICS_VFC_TOKEN/);
   assert.equal(calls.length, 0);
   const today = traffic.sites.rent2buy.periods.today.estimatedVisitors;
   assert.equal(today.value, null);
@@ -212,4 +213,33 @@ test("pages render the contract without arithmetic: no visitor sums across sites
   assert.match(panel, /'Outside coverage':'Unavailable'/);
   const report = fs.readFileSync(new URL("../public/website-analytics/business-report.js", import.meta.url), "utf8");
   assert.match(report, /Outside coverage/);
+});
+
+test("each website uses its own project-scoped token; values never leave the server", async () => {
+  clearTrafficCache();
+  const { impl, calls } = fakeVercel({ counts: { [`${VFC}|2026-12-02|2026-12-03`]: { visitors: 5, pageviews: 9 } } });
+  const env = { VERCEL_WEB_ANALYTICS_VFC_TOKEN: "vfc-secret", VERCEL_WEB_ANALYTICS_R2B_TOKEN: "r2b-secret" };
+  const traffic = await loadWebsiteTraffic({ now: NOW, env, fetchImpl: impl });
+  for (const call of calls) {
+    const project = new URL(call.url).searchParams.get("projectId");
+    assert.equal(call.auth, project === VFC ? "Bearer vfc-secret" : "Bearer r2b-secret", project);
+  }
+  assert.equal(traffic.configured, true);
+  assert.equal(traffic.sites.vanFinance.tokenVariable, "VERCEL_WEB_ANALYTICS_VFC_TOKEN");
+  assert.equal(traffic.sites.rent2buy.tokenVariable, "VERCEL_WEB_ANALYTICS_R2B_TOKEN");
+  const serialised = JSON.stringify(traffic);
+  assert.doesNotMatch(serialised, /vfc-secret|r2b-secret/);
+});
+
+test("a missing token affects only its own website, named by variable, unavailable not zero", async () => {
+  clearTrafficCache();
+  const { impl, calls } = fakeVercel({ counts: { [`${VFC}|2026-12-02|2026-12-03`]: { visitors: 5, pageviews: 9 } } });
+  const traffic = await loadWebsiteTraffic({ now: NOW, env: { VERCEL_WEB_ANALYTICS_VFC_TOKEN: "vfc-secret" }, fetchImpl: impl });
+  assert.ok(calls.every((call) => new URL(call.url).searchParams.get("projectId") === VFC), "no Rent2Buy request without its token");
+  assert.equal(traffic.sites.vanFinance.periods.today.estimatedVisitors.value, 5);
+  assert.equal(traffic.sites.rent2buy.configured, false);
+  assert.equal(traffic.sites.rent2buy.periods.today.estimatedVisitors.value, null);
+  assert.equal(traffic.sites.rent2buy.periods.today.estimatedVisitors.reason, "SOURCE_NOT_CONFIGURED");
+  assert.match(traffic.message, /Rent2Buy Vans \(VERCEL_WEB_ANALYTICS_R2B_TOKEN\)/);
+  assert.doesNotMatch(traffic.message, /Van Finance Company/);
 });
