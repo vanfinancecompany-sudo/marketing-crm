@@ -161,7 +161,8 @@ describe('Website Analytics fresh data', () => {
     assert.match(html, /\/website-analytics\/live-status\.js/);
     assert.match(liveStatus, /MarketingCrmSidebarRenderer\.render/);
     assert.match(liveStatus, /Today · CRM applications received/);
-    assert.match(liveStatus, /settled seven-day GA4 counters above intentionally stop at yesterday/);
+    assert.match(liveStatus, /settled seven-day GA4 comparison ends yesterday/);
+    assert.match(html, /Technical diagnostics[\s\S]*id="liveCompletionStatus"/);
   });
 
   it('keeps the concise GA4 panel in Content Operations with unique-session application metrics', () => {

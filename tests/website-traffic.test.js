@@ -204,15 +204,16 @@ test("Muse receives numbers and fixed codes only, with null for unavailable", ()
   assert.equal(out.sites.vanFinance.last_7_days.page_views.status, "unavailable");
 });
 
-test("pages render the contract without arithmetic: no visitor sums across sites and no zero substitution", () => {
+test("pages display the traffic contract without summing visitors or substituting zero", () => {
   const page = fs.readFileSync(new URL("../public/website-analytics/website-traffic.js", import.meta.url), "utf8");
   assert.doesNotMatch(page, /reduce\(|\+= *[a-z]*\.value/);
-  assert.match(page, /'Outside coverage' : 'Unavailable'/);
+  assert.match(page, /outside_coverage: 'Outside coverage'/);
+  assert.match(page, /shown\(metric\) \? nf\.format\(metric\.value\) : label/);
   const panel = fs.readFileSync(new URL("../components/Ga4PipelinePanel.jsx", import.meta.url), "utf8");
   assert.match(panel, /Estimated visitors today · Vercel/);
   assert.match(panel, /'Outside coverage':'Unavailable'/);
   const report = fs.readFileSync(new URL("../public/website-analytics/business-report.js", import.meta.url), "utf8");
-  assert.match(report, /Outside coverage/);
+  assert.doesNotMatch(report, /vercelEstimatedVisitors/);
 });
 
 test("each website uses its own project-scoped token; values never leave the server", async () => {
