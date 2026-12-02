@@ -98,7 +98,7 @@
     },
     {
       "path": "/api/rent2buy-contact-recovery",
-      "schedule": "21 8 * * *"
+      "schedule": "6,21,36,51 8-23 * * *"
     }
   ],
   "functions": {
