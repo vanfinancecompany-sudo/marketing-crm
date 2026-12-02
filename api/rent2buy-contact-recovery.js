@@ -21,17 +21,38 @@ async function handler(request, response) {
     if (scheduled) {
       const recipient = cleanEmail(process.env.RENT2BUY_RECOVERY_SUMMARY_EMAIL);
       if (!recipient || !process.env.SENDGRID_API_KEY) throw new Error("The internal recovery summary recipient or sender is missing.");
-      await syncRecoveryContacts(supabase);
-      const today = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/London", dateStyle: "short" }).format(new Date());
-      const count = recoveryData(await supabase.rpc("claim_rent2buy_recovery_digest", { p_day: today }));
-      if (!count) return response.status(200).json({ sent: false });
-      const text = count + " new Rent2Buy contacts are awaiting email verification. Open Customer Database → Rent2Buy Contact Recovery to download the CSV.";
-      const result = await sendSendGridEmail({ apiKey: process.env.SENDGRID_API_KEY, to: recipient,
-        subject: "Rent2Buy Contact Recovery daily summary", text, html: "<p>" + text + "</p>",
-        categories: ["rent2buy-recovery-summary"], customArgs: { rent2buy_summary_day: today } });
+      const now = new Date();
+      if (now.getUTCHours() * 60 + now.getUTCMinutes() < 8 * 60 + 21) {
+        return response.status(200).json({ sent: false });
+      }
+      const today = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/London", dateStyle: "short" }).format(now);
+      const existing = recoveryData(await supabase.from("marketing_rent2buy_recovery_digests")
+        .select("delivery_state").eq("summary_day", today).maybeSingle());
+      if (existing && existing.delivery_state !== "retry") return response.status(200).json({ sent: false });
+      await syncRecoveryContacts(supabase, { freshOnly: true });
+      const rows = recoveryData(await supabase.rpc("claim_rent2buy_verifalia_csv", { p_day: today }));
+      if (!rows.length) return response.status(200).json({ sent: false });
+      const { batch_id: batchId, batch_day: batchDay } = rows[0];
+      const filename = "rent2buy-verifalia-" + batchId + ".csv";
+      const text = rows.length + " newly discovered Rent2Buy contacts are attached for manual Verifalia cleaning.";
+      let result;
+      try {
+        result = await sendSendGridEmail({ apiKey: process.env.SENDGRID_API_KEY, to: recipient,
+          subject: "Rent2Buy Business Finder daily CSV", text, html: "<p>" + text + "</p>",
+          attachments: [{ content: Buffer.from(recoveryCsv(rows), "utf8").toString("base64"), filename,
+            type: "text/csv", disposition: "attachment" }],
+          categories: ["rent2buy-recovery-summary"],
+          customArgs: { rent2buy_summary_day: batchDay, rent2buy_export_id: batchId } });
+      } catch (error) {
+        if (error.providerStatusCode === 429 && !error.ambiguous) {
+          recoveryData(await supabase.from("marketing_rent2buy_recovery_digests")
+            .update({ delivery_state: "retry" }).eq("export_id", batchId).eq("delivery_state", "sending"));
+        }
+        throw error;
+      }
       recoveryData(await supabase.from("marketing_rent2buy_recovery_digests")
-        .update({ provider_message_id: result.messageId }).eq("summary_day", today));
-      return response.status(200).json({ sent: true, count });
+        .update({ provider_message_id: result.messageId, delivery_state: "accepted" }).eq("export_id", batchId));
+      return response.status(200).json({ sent: true, count: rows.length });
     }
     const { action, rows, confirmEligibility, expectedReady } = request.body || {};
     if (action === "status") {
