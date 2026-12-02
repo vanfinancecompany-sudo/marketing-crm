@@ -120,8 +120,8 @@ describe('Website Analytics fresh data', () => {
     assert.equal(result.sites[0].effectiveConversionRate, 0.6);
   });
 
-  it('falls back to GA4 when first-party application activity is quiet', () => {
-    const result = withLiveApplicationCompletions({
+  it('keeps a loaded first-party zero and falls back to GA4 only when first-party data is unavailable', () => {
+    const summary = {
       ok: true,
       sites: [{
         key: 'vanFinance',
@@ -129,15 +129,24 @@ describe('Website Analytics fresh data', () => {
         applicationCompletionsToday: 1,
         conversionRate: 0.25,
       }],
-    }, {
+    };
+    const quiet = withLiveApplicationCompletions(summary, {
       date: '2026-09-10',
       sites: { vanFinance: { starts: 0, explicitStarts: 0, completions: 0 } },
     });
-    assert.equal(result.sites[0].applicationStartsToday, 4);
-    assert.equal(result.sites[0].applicationCompletionsToday, 1);
-    assert.equal(result.sites[0].applicationStartSource, 'ga4');
-    assert.equal(result.sites[0].applicationCompletionSource, 'ga4');
-    assert.equal(result.sites[0].effectiveConversionRate, 0.25);
+    assert.equal(quiet.sites[0].applicationStartsToday, 0);
+    assert.equal(quiet.sites[0].applicationCompletionsToday, 0);
+    assert.equal(quiet.sites[0].applicationStartSource, 'first_party_live');
+    assert.equal(quiet.sites[0].applicationCompletionSource, 'first_party_live');
+    assert.equal(quiet.sites[0].ga4ApplicationStartsToday, 4, 'GA4 stays available as a labelled comparison');
+    assert.equal(quiet.sites[0].ga4ApplicationCompletionsToday, 1);
+
+    const unavailable = withLiveApplicationCompletions(summary, { date: '2026-09-10', sites: {} });
+    assert.equal(unavailable.sites[0].applicationStartsToday, 4);
+    assert.equal(unavailable.sites[0].applicationCompletionsToday, 1);
+    assert.equal(unavailable.sites[0].applicationStartSource, 'ga4');
+    assert.equal(unavailable.sites[0].applicationCompletionSource, 'ga4');
+    assert.equal(unavailable.sites[0].effectiveConversionRate, 0.25);
   });
 
   it('uses Vercel as the primary traffic source, keeps GA4 as a labelled comparison and only supplemental journey details', () => {
