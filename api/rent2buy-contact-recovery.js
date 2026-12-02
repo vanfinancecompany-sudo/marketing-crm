@@ -2,7 +2,7 @@ import { withCronHealth } from "../lib/cronHealthTelemetry.js";
 import { createClient } from "@supabase/supabase-js";
 import { sendSendGridEmail } from "../lib/emailProviders/sendgrid.js";
 import { cleanEmail } from "../lib/marketingCustomerUpsert.js";
-import { parseRecoveryOutcomes, recoveryCsv, recoveryData, syncRecoveryContacts } from "../lib/rent2buyContactRecovery.js";
+import { MAX_VERIFICATION_ROWS, downloadAllOutstanding, parseRecoveryOutcomes, recoveryCsv, recoveryData, syncRecoveryContacts } from "../lib/rent2buyContactRecovery.js";
 
 async function handler(request, response) {
   response.setHeader("Cache-Control", "no-store");
@@ -39,6 +39,14 @@ async function handler(request, response) {
       const [counts] = recoveryData(await supabase.rpc("rent2buy_recovery_counts"));
       return response.status(200).json({ counts });
     }
+    if (action === "download_all") {
+      const outstanding = await downloadAllOutstanding(supabase);
+      const [counts] = recoveryData(await supabase.rpc("rent2buy_recovery_counts"));
+      if (!outstanding.length) return response.status(200).json({ count: 0, counts });
+      const day = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/London", dateStyle: "short" }).format(new Date());
+      return response.status(200).json({ csv: recoveryCsv(outstanding), count: outstanding.length, counts,
+        filename: "rent2buy-verification-" + day + ".csv" });
+    }
     if (action === "download" || action === "redownload") {
       const exported = recoveryData(await supabase.rpc("export_rent2buy_recovery", { p_previous: action === "redownload" }));
       if (!exported.length) return response.status(200).json({ count: 0 });
@@ -47,7 +55,7 @@ async function handler(request, response) {
     }
     if (action === "upload") {
       const outcomes = parseRecoveryOutcomes(rows);
-      if (!outcomes) return response.status(400).json({ message: "Use a Verifalia results CSV with unique email addresses and classifications, up to 500 rows." });
+      if (!outcomes) return response.status(400).json({ message: "Use a Verifalia results CSV with unique email addresses and classifications, up to " + MAX_VERIFICATION_ROWS + " rows." });
       const result = await supabase.rpc("record_rent2buy_recovery_results", { p_outcomes: outcomes });
       if (result.error?.code === "P0001") return response.status(409).json({ message: result.error.message });
       return response.status(200).json({ recorded: recoveryData(result) });

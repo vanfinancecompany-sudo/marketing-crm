@@ -8,7 +8,7 @@ async function request(action, payload = {}) {
     headers: buildMarketingAccessHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify({ action, ...payload }),
   });
-  return parseMarketingJsonResponse(response, "Rent2Buy Contact Recovery is unavailable.");
+  return parseMarketingJsonResponse(response, "Rent2Buy Contact Verification is unavailable.");
 }
 
 function downloadFile(filename, csv) {
@@ -46,9 +46,9 @@ export default function Rent2BuyContactRecovery() {
     setMessage("");
     try {
       const result = await request(action, payload);
-      if (action === "download" || action === "redownload") {
+      if (action === "download_all") {
         if (result.count) downloadFile(result.filename, result.csv);
-        setMessage(result.count ? "Downloaded " + result.count + " contacts for verification." : "No contacts are available for that download.");
+        setMessage(result.count ? "Downloaded " + result.count + " outstanding contacts. Upload the Verifalia results when cleaning is complete." : "No contacts are awaiting verification.");
       } else if (action === "upload") {
         setMessage("Recorded " + result.recorded + " verification results.");
       } else if (action === "import") {
@@ -84,18 +84,17 @@ export default function Rent2BuyContactRecovery() {
   return <section className="panel" style={{ padding: 16 }} aria-labelledby="rent2buy-recovery-title">
     <div className="panel__header">
       <div>
-        <h3 id="rent2buy-recovery-title">Rent2Buy Contact Recovery</h3>
-        <p>Download new contacts for Verifalia, then upload the results. Deliverable contacts stay here until you confirm marketing eligibility.</p>
+        <h3 id="rent2buy-recovery-title">Rent2Buy Contact Verification</h3>
+        <p>Each week, download all outstanding contacts for Verifalia, then upload the results. Contacts stay outstanding until their results are uploaded, and deliverable contacts stay here until you confirm marketing eligibility.</p>
       </div>
     </div>
     {counts && <dl className="field-grid">
-      <div><dt>Pending verification</dt><dd>{counts.pending}</dd></div>
+      <div><dt>Awaiting verification</dt><dd>{counts.pending}</dd></div>
       <div><dt>Verified deliverable</dt><dd>{counts.verified}</dd></div>
       <div><dt>Imported to Rent2Buy</dt><dd>{counts.imported}</dd></div>
     </dl>}
     <div className="card-actions">
-      <button className="button button--primary" type="button" disabled={busy || !counts?.pending} onClick={() => run("download")}>Download new CSV</button>
-      <button className="button button--ghost" type="button" disabled={busy || !counts?.pending} onClick={() => run("redownload")}>Recover pending CSV</button>
+      <button className="button button--primary" type="button" disabled={busy || !counts?.pending} onClick={() => run("download_all")}>Download all outstanding contacts</button>
       <button className="button button--ghost" type="button" disabled={busy} onClick={() => run("status", { sync: true })}>Refresh contacts</button>
     </div>
     <label className="field" style={{ marginTop: 12 }}>
