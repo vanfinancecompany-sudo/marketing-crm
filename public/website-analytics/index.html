@@ -22,134 +22,148 @@
       <main class="analytics-main">
         <header class="analytics-hero">
           <div>
-            <div class="eyebrow">CONVERSION INTELLIGENCE</div>
             <h1>Website Analytics</h1>
-            <p>Vercel Web Analytics is the primary source for aggregate website traffic (page views and estimated visitors on covered public pages) across Van Finance Company and Rent2Buy Vans. GA4 is kept as a labelled comparison. CRM applications and first-party recorded sessions are separate business measures.</p>
+            <p>Website traffic, customer journeys and applications for Van Finance Company and Rent2Buy Vans.</p>
           </div>
           <button class="refresh-button" id="refreshButton" type="button">Refresh analytics</button>
         </header>
 
-        <section class="status-panel" aria-live="polite">
-          <span class="status-dot" id="statusDot"></span>
-          <strong id="statusText">Loading GA4 Analytics...</strong>
-          <span class="settled-label" id="settledLabel"></span>
-        </section>
-
         <section class="site-tabs" id="siteTabs" aria-label="Website filter">
-          <button type="button" class="site-tab is-active" data-site="all">All websites</button>
-          <button type="button" class="site-tab" data-site="vanFinance">Van Finance</button>
-          <button type="button" class="site-tab" data-site="rent2buy">Rent2Buy</button>
+          <button type="button" class="site-tab is-active" data-site="all" aria-pressed="true">All websites</button>
+          <button type="button" class="site-tab" data-site="vanFinance" aria-pressed="false">Van Finance</button>
+          <button type="button" class="site-tab" data-site="rent2buy" aria-pressed="false">Rent2Buy</button>
         </section>
 
         <section class="panel website-traffic-panel" id="websiteTraffic" aria-labelledby="websiteTrafficTitle">
-          <div class="section-head"><div><div class="eyebrow">WEBSITE TRAFFIC · VERCEL WEB ANALYTICS · PRIMARY</div><h2 id="websiteTrafficTitle">Page views and estimated visitors</h2></div></div>
+          <div class="section-head">
+            <div><div class="eyebrow">Vercel Web Analytics</div><h2 id="websiteTrafficTitle">Website traffic</h2></div>
+          </div>
           <p id="websiteTrafficStatus" class="quiet-note" role="status">Loading website traffic…</p>
           <div id="websiteTrafficSites" class="website-traffic-sites"></div>
-          <p class="quiet-note">Estimated visitors are Vercel's estimates for covered public pages, not unique people, and are never added across websites or periods. Bot requests and zero-signal sessions are separate measures, never subtracted from or added to visitors. Unavailable figures are shown as unavailable, never as zero.</p>
+          <p class="quiet-note">Vercel Web Analytics is the primary source for aggregate website traffic. Visitor estimates cover public pages and are reported separately for each website and period.</p>
         </section>
 
         <section class="panel" id="businessPerformance" aria-labelledby="businessPerformanceTitle">
-          <div class="section-head"><div><div class="eyebrow">BUSINESS PERFORMANCE</div><h2 id="businessPerformanceTitle">CRM applications and recorded visits</h2></div></div>
-          <p class="quiet-note">CRM applications are deduplicated using the existing 60-minute applicant rule. Today is partial; 7- and 28-day comparisons exclude today. Recorded sessions are first-party observations, not verified people. Source-labelled sessions are a subset, not proof of consent. GA4 below measures a separate, consent-dependent population.</p>
-          <p id="businessReportStatus" class="quiet-note" role="status">Loading business performance…</p>
-          <div class="table-wrap"><table><thead><tr><th>Website</th><th>Period</th><th>Estimated visitors · Vercel</th><th>Recorded sessions · first-party</th><th>Source-labelled sessions</th><th>CRM applications</th></tr></thead><tbody id="businessReportRows"></tbody></table></div>
-          <div id="businessReportWarnings" aria-live="polite"></div>
-          <p class="quiet-note">Van Finance includes finance and Rent2Buy applications received through the Van Finance Company website; standalone Rent2Buy is separate. VanFinance.co and manual leads are excluded. Missing data is shown as unavailable, not zero.</p>
+          <div class="section-head"><h2 id="businessPerformanceTitle">Confirmed applications</h2></div>
+          <p id="businessReportStatus" class="quiet-note" role="status">Loading confirmed applications…</p>
+          <div class="table-wrap"><table><thead><tr><th>Website</th><th>Period</th><th>CRM applications</th></tr></thead><tbody id="businessReportRows"></tbody></table></div>
+          <p class="quiet-note">CRM totals use the 60-minute duplicate rule. Van Finance includes finance and Rent2Buy applications received on the Van Finance Company website. Standalone Rent2Buy Vans is shown separately.</p>
         </section>
 
         <section class="insight-card journey-panel" id="dailyJourneys" aria-labelledby="journeyTitle">
           <div class="section-head journey-title-row">
             <div>
-              <div class="eyebrow">DAILY WEBSITE INTELLIGENCE</div>
-              <h2 id="journeyTitle">Customer journeys</h2>
-              <p class="journey-intro">Where visitors arrive, which pages and vans they explore, and where applications begin or finish. Van Finance and Rent2Buy stay separate.</p>
+              <h2 id="journeyTitle">Customer journeys and application starts</h2>
+              <p class="journey-intro">First-party activity shows routes through the site and where customers reach or start an application.</p>
             </div>
             <div class="journey-periods" role="group" aria-label="Customer journey reporting period">
-              <button type="button" class="journey-period" data-journey-period="today">Today · live</button>
+              <button type="button" class="journey-period" data-journey-period="today" aria-pressed="false">Today · live</button>
               <button type="button" class="journey-period is-active" data-journey-period="yesterday" aria-pressed="true">Yesterday</button>
-              <button type="button" class="journey-period" data-journey-period="7d">Last 7 days</button>
-              <button type="button" class="journey-period" data-journey-period="previous7d">Prior 7 days</button>
+              <button type="button" class="journey-period" data-journey-period="7d" aria-pressed="false">Last 7 days</button>
+              <button type="button" class="journey-period" data-journey-period="previous7d" aria-pressed="false">Prior 7 days</button>
             </div>
           </div>
           <p class="journey-status" id="journeyStatus" role="status" aria-live="polite">Loading first-party journey data…</p>
-          <div class="journey-stat-grid" id="journeySummary"></div>
-          <div id="journeyQuality" class="journey-quality"></div>
-          <div class="journey-mobile-funnel" aria-labelledby="mobileFunnelTitle">
-            <h3 id="mobileFunnelTitle">Mobile homepage → stock → application</h3>
-            <p class="quiet-note">Observed journeys for mobile sessions landing on the homepage, using actual page and application events. These are not verified button clicks or completed CRM deals. Use Last 7 days and Prior 7 days for a like-for-like date window.</p>
-            <div id="journeyMobileStock" class="journey-mobile-grid"></div>
-          </div>
+          <div class="journey-stat-grid journey-signals" id="journeySummary"></div>
+          <div class="live-finance-funnel" id="liveFinanceFunnel" aria-live="polite" hidden></div>
           <div class="journey-detail-grid">
             <div><h3>Most common journeys</h3><div id="journeyRoutes" class="journey-list"></div></div>
             <div><h3>Entry pages and popular vans</h3><div id="journeyPopular" class="journey-list"></div></div>
-            <div><h3>Where visits come from</h3><div id="journeySources" class="journey-list"></div></div>
           </div>
-          <p class="quiet-note">Supplemental, aggregate-only first-party data. A session is not a verified person; incomplete page-event coverage is shown explicitly. GA4 above/below remains the benchmark for settled traffic and confirmed CRM applications are reported separately.</p>
-        </section>
-
-        <div class="section-head ga4-comparison-head"><div><div class="eyebrow">GA4 · COMPARISON</div><h2>GA4 settled traffic (consented measurement)</h2></div></div>
-        <section class="metric-grid" id="metricGrid"></section>
-        <p class="quiet-note combined-note" id="combinedNote"></p>
-
-        <section class="insight-card">
-          <div class="section-head">
-            <div>
-              <div class="eyebrow">APPLICATION FUNNEL</div>
-              <h2>GA4 application start and completion events</h2>
+          <details class="analytics-subsection">
+            <summary>Mobile homepage to application</summary>
+            <div class="journey-mobile-funnel">
+              <p class="quiet-note">The funnel shows observed same-session activity on mobile. Last 7 days and Prior 7 days cover equal windows.</p>
+              <div id="journeyMobileStock" class="journey-mobile-grid"></div>
             </div>
-          </div>
-          <div class="funnel-grid" id="applicationFunnel"></div>
-          <p class="quiet-note">Application funnel counts come from the GA4 <code>application_start</code> and <code>application_complete</code> events on each website. The two sites keep their own definitions and are reported separately.</p>
+          </details>
+          <details class="analytics-subsection">
+            <summary>First-party traffic sources</summary>
+            <div id="journeySources" class="journey-list"></div>
+          </details>
         </section>
 
-        <section class="insight-card">
-          <div class="section-head">
-            <div>
-              <div class="eyebrow">WHERE TO LOOK FIRST</div>
-              <h2>Conversion watchlist</h2>
-            </div>
-          </div>
-          <div class="watchlist" id="watchlist"></div>
-        </section>
+        <details class="panel analytics-disclosure">
+          <summary><h2>GA4 comparisons</h2></summary>
+          <p class="quiet-note">GA4 is kept as a labelled comparison for consented traffic and application events across completed periods.</p>
+          <section class="status-panel" aria-live="polite">
+            <span class="status-dot" id="statusDot"></span>
+            <strong id="statusText">Loading GA4 Analytics...</strong>
+            <span class="settled-label" id="settledLabel"></span>
+          </section>
+          <section class="metric-grid" id="metricGrid"></section>
+          <p class="quiet-note combined-note" id="combinedNote"></p>
 
-        <section class="two-col">
-          <article class="panel">
-            <div class="section-head"><div><div class="eyebrow">ENTRY</div><h2>Top landing pages</h2></div></div>
-            <div class="table-wrap"><table><thead><tr><th>Site</th><th>Page</th><th>Sessions</th><th>Bounce</th></tr></thead><tbody id="landingRows"></tbody></table></div>
-          </article>
-          <article class="panel">
-            <div class="section-head"><div><div class="eyebrow">LEAKS</div><h2>Highest bounce landing pages</h2></div></div>
-            <div class="table-wrap"><table><thead><tr><th>Site</th><th>Page</th><th>Sessions</th><th>Bounce</th></tr></thead><tbody id="exitRows"></tbody></table></div>
-          </article>
-        </section>
+          <section class="insight-card">
+            <div class="section-head"><h2>Application funnel</h2></div>
+            <div class="funnel-grid" id="applicationFunnel"></div>
+            <p class="quiet-note">Application funnel counts come from the GA4 <code>application_start</code> and <code>application_complete</code> events on each website. The two sites keep their own definitions and are reported separately.</p>
+          </section>
 
-        <section class="panel">
-          <div class="section-head"><div><div class="eyebrow">CONTENT & STOCK</div><h2>Most viewed pages</h2></div></div>
-          <div class="table-wrap"><table><thead><tr><th>Site</th><th>Page</th><th>Views</th><th>Users</th><th>Avg engaged</th></tr></thead><tbody id="pageRows"></tbody></table></div>
-        </section>
+          <section class="insight-card">
+            <div class="section-head"><h2>Conversion watchlist</h2></div>
+            <div class="watchlist" id="watchlist"></div>
+          </section>
 
-        <section class="two-col">
-          <article class="panel">
-            <div class="section-head"><div><div class="eyebrow">ACQUISITION</div><h2>Traffic sources</h2></div></div>
-            <div class="table-wrap"><table><thead><tr><th>Site</th><th>Source</th><th>Sessions</th><th>Bounce</th></tr></thead><tbody id="sourceRows"></tbody></table></div>
-          </article>
-          <article class="panel">
-            <div class="section-head"><div><div class="eyebrow">EXPERIENCE</div><h2>Device split</h2></div></div>
-            <div class="table-wrap"><table><thead><tr><th>Site</th><th>Device</th><th>Sessions</th><th>Users</th><th>Bounce</th></tr></thead><tbody id="deviceRows"></tbody></table></div>
-          </article>
-        </section>
+          <section class="two-col">
+            <article class="panel">
+              <div class="section-head"><div><h2>Top landing pages</h2></div></div>
+              <div class="table-wrap"><table><thead><tr><th>Site</th><th>Page</th><th>Sessions</th><th>Bounce</th></tr></thead><tbody id="landingRows"></tbody></table></div>
+            </article>
+            <article class="panel">
+              <div class="section-head"><div><h2>Highest bounce landing pages</h2></div></div>
+              <div class="table-wrap"><table><thead><tr><th>Site</th><th>Page</th><th>Sessions</th><th>Bounce</th></tr></thead><tbody id="exitRows"></tbody></table></div>
+            </article>
+          </section>
 
-        <section class="panel">
-          <div class="section-head"><div><div class="eyebrow">JOURNEYS</div><h2>Legacy VFC-only visitor flows</h2></div></div>
+          <section class="panel">
+            <div class="section-head"><div><h2>Most viewed pages</h2></div></div>
+            <div class="table-wrap"><table><thead><tr><th>Site</th><th>Page</th><th>Views</th><th>Users</th><th>Avg engaged</th></tr></thead><tbody id="pageRows"></tbody></table></div>
+          </section>
+
+          <section class="two-col">
+            <article class="panel">
+              <div class="section-head"><div><h2>Traffic sources in GA4</h2></div></div>
+              <div class="table-wrap"><table><thead><tr><th>Site</th><th>Source</th><th>Sessions</th><th>Bounce</th></tr></thead><tbody id="sourceRows"></tbody></table></div>
+            </article>
+            <article class="panel">
+              <div class="section-head"><div><h2>Device split</h2></div></div>
+              <div class="table-wrap"><table><thead><tr><th>Site</th><th>Device</th><th>Sessions</th><th>Users</th><th>Bounce</th></tr></thead><tbody id="deviceRows"></tbody></table></div>
+            </article>
+          </section>
+          <section class="panel">
+            <div class="section-head"><h2>GA4 application activity</h2></div>
+            <div class="table-wrap"><table><thead><tr><th>Site</th><th>Lead events</th><th>Proofs received</th></tr></thead><tbody id="formRows"></tbody></table></div>
+            <p class="quiet-note">Lead and proofs received events for the same settled seven-day window as the funnel.</p>
+          </section>
+        </details>
+
+        <details class="panel analytics-disclosure">
+          <summary><h2>Legacy statistics</h2></summary>
+          <h3>Van Finance visitor flows</h3>
           <div class="flow-list" id="flowRows"></div>
-          <p class="quiet-note">Historical supplemental routes currently cover Van Finance only. Use the daily Customer journeys panel above for separate Van Finance and Rent2Buy reporting, tracking coverage and application signals.</p>
-        </section>
+          <p class="quiet-note">Historical first-party routes cover Van Finance only. Select All websites to view this dataset.</p>
+        </details>
 
-        <section class="panel">
-          <div class="section-head"><div><div class="eyebrow">APPLICATION SIGNAL</div><h2>GA4 application activity</h2></div></div>
-          <div class="table-wrap"><table><thead><tr><th>Site</th><th>Starts</th><th>Completed</th><th>Lead events</th><th>Proofs received</th><th>Completion</th></tr></thead><tbody id="formRows"></tbody></table></div>
-          <p class="quiet-note">These are GA4 application events from the live Van Finance Company and Rent2Buy Vans properties. A zero means GA4 has not recorded that event in the selected settled seven-day window.</p>
-        </section>
+        <details class="panel analytics-disclosure">
+          <summary><h2>Technical diagnostics</h2></summary>
+          <section aria-labelledby="recordedSessionsTitle">
+            <h3 id="recordedSessionsTitle">Recorded sessions</h3>
+            <p class="quiet-note">Source-labelled sessions are a subset of first-party sessions.</p>
+            <div class="table-wrap"><table><thead><tr><th>Website</th><th>Period</th><th>Recorded sessions</th><th>Source-labelled sessions</th></tr></thead><tbody id="recordedSessionRows"></tbody></table></div>
+            <div id="businessReportWarnings" aria-live="polite"></div>
+            <div class="live-completion-status" id="liveCompletionStatus" aria-live="polite"></div>
+          </section>
+          <section aria-labelledby="journeyCoverageTitle">
+            <h3 id="journeyCoverageTitle">Customer journey tracking coverage</h3>
+            <div class="journey-stat-grid" id="journeyCoverage"></div>
+            <div id="journeyQuality" class="journey-quality"></div>
+          </section>
+          <section aria-labelledby="automationTitle">
+            <h3 id="automationTitle">Automated traffic</h3>
+            <div id="websiteTrafficDiagnostics" class="website-traffic-sites"></div>
+          </section>
+        </details>
       </main>
     </div>
     <script type="module" src="/website-analytics/app.js"></script>

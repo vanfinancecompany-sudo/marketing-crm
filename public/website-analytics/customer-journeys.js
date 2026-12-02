@@ -1,4 +1,4 @@
-// Supplemental daily journeys. Website traffic baselines stay with GA4.
+// Supplemental first-party customer journeys.
 (() => {
   const ENDPOINT = '/api/website-customer-journeys';
   const LABELS = { vanFinance: 'Van Finance', rent2buy: 'Rent2Buy' };
@@ -71,6 +71,7 @@
     const available = availableSites();
     if (!available.length) {
       el('journeySummary').innerHTML = sectionEmpty('First-party journey data is unavailable for the selected website.');
+      el('journeyCoverage').innerHTML = '';
       el('journeyQuality').innerHTML = '';
       el('journeyMobileStock').innerHTML = '';
       el('journeyRoutes').innerHTML = sectionEmpty('No verified route coverage available.');
@@ -84,12 +85,14 @@
     const withPages = sum('sessionsWithPageEvent');
     const gap = sum('sessionsMissingPageEvent');
     const coverage = totalSessions ? (100 * withPages / totalSessions).toFixed(1) + '%' : '—';
-    el('journeySummary').innerHTML = [
+    el('journeyCoverage').innerHTML = [
       card('Captured sessions', num(totalSessions), 'First-party signals; unverified human traffic'),
       card('Sessions with page events', num(withPages), coverage + ' of captured sessions'),
-      card('Page events', num(sum('recordedPageEvents')), 'Not equivalent to GA4 page views'),
+      card('Page events', num(sum('recordedPageEvents')), 'Recorded by first-party tracking'),
+    ].join('');
+    el('journeySummary').innerHTML = [
       card('Application entry signals', num(sum('applicationStartSessions')), 'VFC page reached · Rent2Buy form opened'),
-      card('Completion signals', num(sum('applicationCompletionEvents')), 'Tracking events, not confirmed CRM deals'),
+      card('Completion signals', num(sum('applicationCompletionEvents')), 'Tracking events. See Confirmed applications for CRM totals.'),
     ].join('');
 
     const quality = [];
@@ -167,8 +170,9 @@
       render();
     } catch {
       snapshot = null;
-      el('journeyStatus').textContent = 'Daily customer journeys are temporarily unavailable. GA4 reports above remain separate.';
-      el('journeySummary').innerHTML = sectionEmpty('Could not load the first-party journey feed.');
+      el('journeyStatus').textContent = 'Daily customer journeys are temporarily unavailable.';
+      el('journeySummary').innerHTML = '';
+      el('journeyCoverage').innerHTML = '';
       el('journeyQuality').innerHTML = '';
       el('journeyMobileStock').innerHTML = '';
       el('journeyRoutes').innerHTML = '';

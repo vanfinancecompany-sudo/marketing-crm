@@ -18,16 +18,7 @@
   }
 
   function statusElement() {
-    const funnel = document.getElementById('applicationFunnel');
-    if (!funnel) return null;
-    let element = document.getElementById('liveCompletionStatus');
-    if (element) return element;
-    element = document.createElement('div');
-    element.id = 'liveCompletionStatus';
-    element.className = 'live-completion-status';
-    element.setAttribute('aria-live', 'polite');
-    funnel.insertAdjacentElement('afterend', element);
-    return element;
+    return document.getElementById('liveCompletionStatus');
   }
 
   function selectedSite() {
@@ -63,7 +54,7 @@
     element.appendChild(summary);
 
     const note = document.createElement('small');
-    note.textContent = 'These are CRM-verified opportunities, not GA4 or browser completion events. The settled seven-day GA4 counters above intentionally stop at yesterday.';
+    note.textContent = 'CRM-verified opportunities for today. The settled seven-day GA4 comparison ends yesterday.';
     element.appendChild(note);
     element.classList.remove('is-live-ahead');
   }
@@ -82,7 +73,7 @@
         const strong = document.createElement('strong');
         strong.textContent = 'Today · CRM applications received';
         const note = document.createElement('small');
-        note.textContent = 'Live confirmation is temporarily unavailable. Settled GA4 reporting above is unaffected.';
+        note.textContent = 'Live CRM confirmation is temporarily unavailable.';
         element.append(strong, note);
       }
     }
