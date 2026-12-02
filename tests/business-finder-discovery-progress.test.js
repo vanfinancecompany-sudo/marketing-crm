@@ -36,7 +36,8 @@ test("API serves progress behind the existing recovery access check", () => {
 test("collapsible section shows the required progress and persistent exhaustion notices", () => {
   const panel = fs.readFileSync(new URL("../components/BusinessFinderDiscoveryProgress.jsx", import.meta.url), "utf8");
   assert.match(panel, /^  return <details className="panel"/m);
-  for (const label of ["Enabled industries", "Awaiting discovery", "In progress", "Exhausted", "Remaining searches", "Last successful activity", "Failed runs (7 days)"]) {
+  assert.ok(panel.includes('item.state === "exhausted" && item.searchesFailed ? " (" + item.searchesFailed + " searches failed permanently)"'));
+  for (const label of ["Searches completed", "Searches failed permanently", "Enabled industries", "Awaiting discovery", "In progress", "Exhausted", "Remaining searches", "Last successful activity", "Failed runs (7 days)"]) {
     assert.match(panel, new RegExp("<dt>" + label.replace(/[()]/g, "\\$&") + "</dt>"));
   }
   assert.match(panel, /programme_exhausted[\s\S]+National expansion is your decision; nothing has been expanded/);

@@ -54,18 +54,21 @@ export default function BusinessFinderDiscoveryProgress() {
         <div><dt>Exhausted</dt><dd>{progress.exhausted}</dd></div>
         <div><dt>Remaining searches</dt><dd>{progress.remainingSearches}{progress.remainingMeasuredIndustries < progress.enabled ? " (" + progress.remainingMeasuredIndustries + " of " + progress.enabled + " industries measured)" : ""}</dd></div>
         <div><dt>Last successful activity</dt><dd>{when(progress.lastSuccessfulAt)}</dd></div>
+        <div><dt>Searches completed</dt><dd>{progress.searchesCompleted ?? 0}</dd></div>
+        <div><dt>Searches failed permanently</dt><dd>{progress.searchesFailed ?? 0}</dd></div>
         <div><dt>Failed runs (7 days)</dt><dd>{progress.failedRuns7d}</dd></div>
         {progress.paused > 0 && <div><dt>Paused</dt><dd>{progress.paused}</dd></div>}
         {progress.budgetLimited > 0 && <div><dt>Budget limited</dt><dd>{progress.budgetLimited}</dd></div>}
       </dl>
       {progress.lastFailure && <p className="notice notice--error">Last automation failure: {progress.lastFailure.industry}, {when(progress.lastFailure.at)}{progress.lastFailure.message ? " — " + progress.lastFailure.message : ""}</p>}
       <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13, marginTop: 8 }}>
-        <thead><tr>{["Industry", "Status", "Remaining searches", "Websites", "Contacts", "Last success"].map(heading =>
+        <thead><tr>{["Industry", "Status", "Remaining searches", "Completed / failed searches", "Websites", "Contacts", "Last success"].map(heading =>
           <th key={heading} style={{ textAlign: "left", padding: "6px", borderBottom: "1px solid #dbe2ea", color: "#475569" }}>{heading}</th>)}</tr></thead>
         <tbody>{progress.industries.map(item => <tr key={item.slug}>
           <td style={{ padding: "6px", borderBottom: "1px solid #eef2f7" }}>{item.industry}</td>
-          <td style={{ padding: "6px", borderBottom: "1px solid #eef2f7" }}>{STATE_LABELS[item.state] || item.state}{item.blocker ? " — " + BLOCKER_LABELS[item.blocker] : ""}</td>
+          <td style={{ padding: "6px", borderBottom: "1px solid #eef2f7" }}>{STATE_LABELS[item.state] || item.state}{item.blocker ? " — " + BLOCKER_LABELS[item.blocker] : ""}{item.state === "exhausted" && item.searchesFailed ? " (" + item.searchesFailed + " searches failed permanently)" : ""}</td>
           <td style={{ padding: "6px", borderBottom: "1px solid #eef2f7" }}>{item.remainingSearches === null ? "Not yet measured" : item.remainingSearches + (item.totalSearches ? " of " + item.totalSearches : "")}</td>
+          <td style={{ padding: "6px", borderBottom: "1px solid #eef2f7" }}>{(item.searchesCompleted ?? 0) + " / " + (item.searchesFailed ?? 0)}</td>
           <td style={{ padding: "6px", borderBottom: "1px solid #eef2f7" }}>{item.websitesProcessed}</td>
           <td style={{ padding: "6px", borderBottom: "1px solid #eef2f7" }}>{item.contactsFound}</td>
           <td style={{ padding: "6px", borderBottom: "1px solid #eef2f7" }}>{when(item.lastSuccessfulAt)}</td>
