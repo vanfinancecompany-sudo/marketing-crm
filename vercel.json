@@ -99,6 +99,10 @@
     {
       "path": "/api/rent2buy-contact-recovery",
       "schedule": "21 8 * * *"
+    },
+    {
+      "path": "/api/rent2buy-verifalia-csv",
+      "schedule": "21 8-23 * * *"
     }
   ],
   "functions": {
@@ -211,6 +215,9 @@
       "maxDuration": 120
     },
     "api/rent2buy-contact-recovery.js": {
+      "maxDuration": 60
+    },
+    "api/rent2buy-verifalia-csv.js": {
       "maxDuration": 60
     }
   },
