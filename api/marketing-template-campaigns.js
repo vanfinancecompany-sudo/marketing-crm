@@ -1,5 +1,5 @@
 import { createClient } from "@supabase/supabase-js";
-import { applyAudiencePipeline } from "../lib/marketingAudiencePipeline.js";
+import { applyAudiencePipeline, CAMPAIGN_AUDIENCE_PIPELINES } from "../lib/marketingAudiencePipeline.js";
 import {
   CampaignValidationError,
   buildTemplateSnapshotFromTemplate,
@@ -30,7 +30,6 @@ const CAMPAIGN_COLUMNS = "id,name,description,channel,objective,status,tags,meta
 const TEMPLATE_COLUMNS = "id,name,description,category,default_subject,preview_text,header_logo,hero_heading,intro_text,main_body,cta_text,cta_url,footer,brand_colour,company_name,secondary_colour,social_links,master_layout,content_blocks,status,created_by,created_at,updated_at,archived_at";
 const CAMPAIGN_TYPES = new Set(["new_stock", "finance_offer", "rent2buy", "newsletter", "custom"]);
 const STATUSES = new Set(["draft", "ready", "archived"]);
-const PIPELINES = new Set(["all", "finance", "rent2buy", "both"]);
 const AUDIENCE_MODES = new Set(["standard", "never_emailed", "recently_imported", "manual_customer_ids", "custom_search"]);
 const PAGE_SIZE = 1000;
 
@@ -120,7 +119,7 @@ function normalizeAudienceRules(values = {}) {
     ? values.manual_customer_ids.map(normalizeCustomerId).filter(Boolean)
     : String(values.manual_customer_ids || "").split(/[\s,;]+/).map(normalizeCustomerId).filter(Boolean);
 
-  if (!PIPELINES.has(pipeline)) throw new CampaignValidationError("Unsupported audience pipeline.");
+  if (!CAMPAIGN_AUDIENCE_PIPELINES.has(pipeline)) throw new CampaignValidationError("Unsupported audience pipeline.");
   if (!AUDIENCE_MODES.has(mode)) throw new CampaignValidationError("Unsupported audience option.");
   if (search && /[%{}"\\]/.test(search)) throw new CampaignValidationError("Search contains unsupported characters.");
   if (manualCustomerIds.length > 500) throw new CampaignValidationError("Manual customer ID audiences can contain a maximum of 500 IDs.");
@@ -367,7 +366,8 @@ async function countAudienceByScan(supabase, campaignId, rules, exportedEmailIds
   const eligibilityState = createCurrentSendEligibilityState(processed);
   while (true) {
     const result = await applyAudienceFilters(
-      supabase.from("marketing_contacts").select("id,customer_id,email,email_normalized,email_ready,marketing_status,lifecycle_status,suppression"),
+      supabase.from("marketing_contacts").select("id,customer_id,email,email_normalized,email_ready,marketing_status,lifecycle_status,suppression")
+        .order("customer_id", { ascending: true }).order("id", { ascending: true }),
       rules
     ).range(from, from + PAGE_SIZE - 1);
     assertSupabase(result, "Could not count campaign audience.");
@@ -555,20 +555,42 @@ async function updateCampaign(supabase, body = {}) {
   if (!next.subject_line) throw new CampaignValidationError("Subject line is required.");
   const candidate = { ...existing, ...next, template_snapshot: existing.template_snapshot, selected_vehicle_count: existing.selected_vehicle_count };
   candidate.readiness = readinessForCampaign(candidate);
-  if (next.status === "ready" && !candidate.readiness.transition_ready) {
+  if (!sendLocked && next.status === "ready" && !candidate.readiness.transition_ready) {
     throw new CampaignValidationError("Campaign cannot be marked Ready until every substantive readiness check passes.");
   }
+  return writeCampaignChanges(supabase, existing, next);
+}
+
+async function writeCampaignChanges(supabase, existing, values) {
   const { data } = assertSupabase(
-    await supabase
-      .from("marketing_campaigns")
-      .update(next)
+    await supabase.from("marketing_campaigns")
+      .update(values)
       .eq("id", existing.id)
       .eq("metadata->>source", TEMPLATE_CAMPAIGN_SOURCE)
+      .eq("updated_at", existing.updated_at)
       .select(CAMPAIGN_COLUMNS)
-      .single(),
+      .maybeSingle(),
     "Could not update template campaign."
   );
+  if (!data) throw new CampaignValidationError("This campaign changed while saving. Refresh it and try again.");
   return { campaign: normalizeCampaign(data) };
+}
+
+async function saveAudience(supabase, body = {}) {
+  const campaign = await loadOwnedTemplateCampaign(supabase, body.id);
+  if (campaign.status === "archived") throw new CampaignValidationError("Archived campaigns are read only.");
+  if (!isPlainObject(body.rules)) throw new CampaignValidationError("Audience rules must be an object.");
+  const audience = await buildAudienceSnapshot(supabase, campaign.id, body.rules);
+  const active = await supabase.from("marketing_email_sends")
+    .select("id", { count: "exact", head: true })
+    .eq("campaign_id", campaign.id)
+    .eq("send_type", "production")
+    .or("status.eq.sending,and(status.eq.preparing,confirmation_token_hash.is.null)");
+  if (active.error && !["42P01", "PGRST205"].includes(active.error.code)) {
+    assertSupabase(active, "Could not check whether a production batch is running.");
+  }
+  if (active.count > 0) throw new CampaignValidationError("A production batch is in progress. Apply the new audience after it finishes.");
+  return writeCampaignChanges(supabase, campaign, { audience_snapshot: audience });
 }
 
 async function duplicateCampaign(supabase, body = {}) {
@@ -648,6 +670,7 @@ export default async function handler(request, response) {
     else if (action === "get") result = await getCampaign(supabase, body);
     else if (action === "create") result = await createCampaign(supabase, body);
     else if (action === "update") result = await updateCampaign(supabase, body);
+    else if (action === "saveAudience") result = await saveAudience(supabase, body);
     else if (action === "duplicate") result = await duplicateCampaign(supabase, body);
     else if (action === "archive") result = await archiveCampaign(supabase, body);
     else if (action === "preview") result = await previewCampaign(supabase, body);

@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
-import { applyAudiencePipeline } from "../lib/marketingAudiencePipeline.js";
+import { isDeepStrictEqual } from "node:util";
+import { applyAudiencePipeline, CAMPAIGN_AUDIENCE_PIPELINES } from "../lib/marketingAudiencePipeline.js";
 import { buildCampaignProgress, loadRecipientStatusCounts } from "../lib/marketingCampaignProgress.js";
 import {
   createCurrentSendEligibilityState,
@@ -42,7 +43,6 @@ const TEMPLATE_CAMPAIGN_SOURCE = "template_campaign_foundation";
 const CAMPAIGN_COLUMNS = "id,name,description,channel,objective,status,tags,metadata,created_by,created_at,updated_at,archived_at,campaign_type,template_id,template_name,template_snapshot,subject_line,preview_text,audience_snapshot";
 const SEND_COLUMNS = "id,campaign_id,send_type,status,provider,requested_count,eligible_count,suppressed_count,sent_count,failed_count,skipped_duplicate_count,created_by,created_at,updated_at,started_at,completed_at,confirmation_token_hash,frozen_subject,frozen_preview_text,frozen_html_hash,metadata,error_summary";
 const RECIPIENT_COLUMNS = "id,send_id,campaign_id,send_type,customer_id,email,status,provider_message_id,provider_event_id,failure_reason,first_sent_at,last_event_at,created_at,updated_at,metadata";
-const PIPELINES = new Set(["all", "finance", "rent2buy", "both"]);
 const AUDIENCE_MODES = new Set(["standard", "never_emailed", "recently_imported", "manual_customer_ids", "custom_search"]);
 const EMAIL_SUPPRESSION_TYPES = ["email_unsubscribed", "email_bounced", "manual_suppression", "global_do_not_contact"];
 const PAGE_SIZE = 1000;
@@ -189,7 +189,7 @@ function normalizeAudienceRules(values = {}) {
     ? values.manual_customer_ids.map(normalizeCustomerId).filter(Boolean)
     : String(values.manual_customer_ids || "").split(/[\s,;]+/).map(normalizeCustomerId).filter(Boolean);
 
-  if (!PIPELINES.has(pipeline)) throw new ApiError(400, "Unsupported audience pipeline.");
+  if (!CAMPAIGN_AUDIENCE_PIPELINES.has(pipeline)) throw new ApiError(400, "Unsupported audience pipeline.");
   if (!AUDIENCE_MODES.has(mode)) throw new ApiError(400, "Unsupported audience option.");
   if (search && /[%{}"\\]/.test(search)) throw new ApiError(400, "Search contains unsupported characters.");
   if (manualCustomerIds.length > 500) throw new ApiError(400, "Manual customer ID audiences can contain a maximum of 500 IDs.");
@@ -231,7 +231,7 @@ async function loadOwnedTemplateCampaign(supabase, id) {
   return result.data;
 }
 
-function campaignAudienceRules(campaign = {}) {
+export function campaignAudienceRules(campaign = {}) {
   const rules = campaign.audience_snapshot?.rules;
   if (!rules) throw new ApiError(400, "Campaign does not have saved audience rules.");
   return normalizeAudienceRules(rules);
@@ -984,6 +984,9 @@ async function confirmProductionSend(supabase, body = {}) {
   if (campaign.status !== "ready") throw new ApiError(400, "Campaign must still be Ready before sending.");
 
   const fullRecount = await resolveRecipients(supabase, campaign);
+  if (send.metadata?.audience_rules && !isDeepStrictEqual(send.metadata.audience_rules, fullRecount.rules)) {
+    throw new ApiError(409, "The saved audience changed. Prepare the send again.");
+  }
   const finalCount = Math.min(requestedLimit, fullRecount.counts.final_eligible_count, MAX_PRODUCTION_BATCH_SIZE);
   if (finalCount <= 0) throw new ApiError(400, "No eligible recipients remain for this campaign.");
   if (phrase !== `SEND ${finalCount}`) throw new ApiError(409, `Type SEND ${finalCount} to confirm this production batch.`);

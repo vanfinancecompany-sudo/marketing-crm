@@ -32,6 +32,11 @@ test("Rent2Buy and Finance audiences each include Both; All Pipelines applies no
   const finance = recordingQuery();
   applyAudiencePipeline(finance, "finance");
   assert.deepEqual(finance.calls, [["in", "pipeline", ["finance", "both"]]]);
+  for (const [option, storedPipeline] of [["finance_only", "finance"], ["rent2buy_only", "rent2buy"], ["both", "both"]]) {
+    const exact = recordingQuery();
+    applyAudiencePipeline(exact, option);
+    assert.deepEqual(exact.calls, [["eq", "pipeline", storedPipeline]]);
+  }
 });
 
 test("preview, prepare, legacy and live queue paths all use the shared pipeline filter", () => {
@@ -51,10 +56,13 @@ test("an unapplied audience selection never shows stale counts and blocks sendin
   const page = source("public/campaigns/index.html");
   assert.match(page, /function hasUnappliedAudienceChanges\(\)/);
   assert.match(page, /Selection changed but not applied\./);
-  assert.match(page, /window\.CampaignAudienceState = \{ hasUnappliedChanges: hasUnappliedAudienceChanges \}/);
+  assert.match(page, /hasUnappliedChanges: \(\) => state\.audienceSaving \|\| hasUnappliedAudienceChanges\(\)/);
   assert.doesNotMatch(page, /renderAudienceCounts\(state\.selectedCampaign\?\.audience_snapshot \|\| null, true\)/);
   assert.match(page, /<option value="rent2buy">Rent2Buy \(includes Both\)<\/option>/);
-  assert.match(page, /<option value="all">All pipelines<\/option>/);
+  assert.match(page, /<option value="all">All Pipelines<\/option>/);
+  assert.match(page, /<option value="finance_only">Finance only<\/option>/);
+  assert.match(page, /<option value="rent2buy_only">Rent2Buy only<\/option>/);
+  assert.match(page, /<option value="both">Both only<\/option>/);
   const foundation = source("public/campaigns/sending-foundation.js");
   assert.match(foundation, /async function prepareSend\(\) \{\n    assertAudienceApplied\(\);/);
   assert.match(foundation, /throw new Error\("Prepare the send first\."\);\n    assertAudienceApplied\(\);/);

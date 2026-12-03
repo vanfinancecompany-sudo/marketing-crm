@@ -1,6 +1,8 @@
 import crypto from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { createClient } from "@supabase/supabase-js";
 import hardenedCampaignSendHandler from "./marketing-template-campaign-sends-hardened.js";
+import { campaignAudienceRules } from "./marketing-template-campaign-sends.js";
 import {
   createCurrentSendEligibilityState,
   evaluateCurrentSendEligibility,
@@ -197,6 +199,9 @@ export async function queueFast(supabase, body = {}) {
   const campaignResult = ok(await supabase.from("marketing_campaigns").select(CAMPAIGN_COLUMNS).eq("id", send.campaign_id).maybeSingle(), "Could not load campaign snapshot.");
   const campaign = campaignResult.data;
   if (!campaign || campaign.status !== "ready") throw new ApiError(400, "Campaign must still be Ready before sending.");
+  if (send.metadata?.audience_rules && !isDeepStrictEqual(send.metadata.audience_rules, campaignAudienceRules(campaign))) {
+    throw new ApiError(409, "The saved audience changed. Prepare the send again.");
+  }
 
   const recipients = await firstEligibleRecipients(supabase, send, campaign, requested);
   if (recipients.length !== requested) {

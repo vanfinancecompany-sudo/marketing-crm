@@ -265,10 +265,12 @@
                 <div class="form-grid" style="margin-top: 14px;">
                   <label>Pipeline
                     <select id="audiencePipeline">
-                      <option value="all">All pipelines</option>
+                      <option value="all">All Pipelines</option>
+                      <option value="finance_only">Finance only</option>
+                      <option value="rent2buy_only">Rent2Buy only</option>
+                      <option value="both">Both only</option>
                       <option value="finance">Finance (includes Both)</option>
                       <option value="rent2buy">Rent2Buy (includes Both)</option>
-                      <option value="both">Both</option>
                     </select>
                   </label>
                   <label>Audience option
@@ -303,6 +305,7 @@
                 <div class="toolbar" style="margin-top: 14px;">
                   <button id="previewAudienceButton" class="primary">Apply &amp; Save Audience</button>
                 </div>
+                <p id="audienceSaveStatus" class="hint" role="status" aria-live="polite"></p>
                 <div id="audienceCounts" class="audience-counts" style="margin-top: 12px;"></div>
                 <p id="audienceCalculated" class="hint"></p>
               </section>
@@ -404,7 +407,7 @@
         templates: [],
         selectedCampaign: null,
         previewMode: "desktop",
-        pendingAudience: null,
+        audienceSaving: false,
       };
 
       const $ = (id) => document.getElementById(id);
@@ -517,7 +520,6 @@
         state.campaigns = [];
         state.templates = [];
         state.selectedCampaign = null;
-        state.pendingAudience = null;
         showAccess("locked");
       }
 
@@ -534,7 +536,7 @@
         renderStats();
         renderCampaignRows();
         renderTemplateOptions();
-        renderExcludedCampaignOptions();
+        renderExcludedCampaignOptions(getAudienceFormRules().exclude_campaign_ids);
       }
 
       function filteredCampaigns() {
@@ -612,7 +614,7 @@
         const selected = new Set(selectedIds);
         const currentId = state.selectedCampaign?.id || "";
         const available = state.exclusionCampaigns.filter((campaign) => campaign.id !== currentId);
-        const selectedCampaigns = available.filter((campaign) => selected.has(campaign.id));
+        const selectedCampaigns = [...selected].map((id) => available.find((campaign) => campaign.id === id) || { id, name: id, status: "Unavailable" });
         const recentCampaigns = available.filter((campaign) => !selected.has(campaign.id));
         const options = [...selectedCampaigns, ...recentCampaigns].slice(0, 4);
         $("audienceExcludedCampaigns").innerHTML = options.length
@@ -633,7 +635,7 @@
 
       function audienceLabel(audience) {
         if (!audience?.rules) return "Not selected";
-        const pipeline = audience.rules.pipeline === "all" ? "All pipelines" : CAMPAIGN_TYPES[audience.rules.pipeline] || audience.rules.pipeline;
+        const pipeline = Array.from($("audiencePipeline").options).find((option) => option.value === audience.rules.pipeline)?.textContent || audience.rules.pipeline;
         return `${AUDIENCE_MODES[audience.rules.mode] || "Email Audience"} · ${pipeline}`;
       }
 
@@ -655,13 +657,12 @@
         if (!campaign || campaign.status === "archived") return false;
         return audienceRulesKey(getAudienceFormRules()) !== audienceRulesKey(campaign.audience_snapshot?.rules || {});
       }
-      window.CampaignAudienceState = { hasUnappliedChanges: hasUnappliedAudienceChanges };
+      window.CampaignAudienceState = { hasUnappliedChanges: () => state.audienceSaving || hasUnappliedAudienceChanges() };
 
       function renderAudienceModeControls() {
         const mode = $("audienceMode").value;
         $("audienceSearchWrap").classList.toggle("hidden", mode !== "custom_search");
         $("manualIdsWrap").classList.toggle("hidden", mode !== "manual_customer_ids");
-        state.pendingAudience = null;
         const saved = state.selectedCampaign?.audience_snapshot || null;
         if (!hasUnappliedAudienceChanges()) {
           renderAudienceCounts(saved);
@@ -700,7 +701,7 @@
       }
 
       function renderSummary(campaign) {
-        const audience = state.pendingAudience || campaign?.audience_snapshot || null;
+        const audience = campaign?.audience_snapshot || null;
         $("summaryGrid").innerHTML = [
           ["Campaign name", campaign?.name || "-"],
           ["Campaign type", CAMPAIGN_TYPES[campaign?.campaign_type] || campaign?.campaign_type || "-"],
@@ -733,6 +734,7 @@
         renderReadiness(campaign);
         renderSummary(campaign);
         ["campaignName", "campaignType", "campaignStatus", "subjectLine", "previewText", "saveCampaignButton", "previewAudienceButton", "audiencePipeline", "audienceMode", "audienceSearch", "manualCustomerIds", "audienceRecentContactDays", "audienceExcludedCampaigns"].forEach((id) => { $(id).disabled = archived; });
+        $("previewAudienceButton").disabled = archived || state.audienceSaving;
         $("audienceExcludedCampaigns").querySelectorAll("input").forEach((input) => { input.disabled = archived; });
         $("archiveCampaignButton").disabled = archived;
         const snapshot = campaign.template_snapshot || {};
@@ -749,22 +751,43 @@
       async function openCampaign(id) {
         const result = await api("get", { id });
         state.selectedCampaign = result.campaign;
-        state.pendingAudience = null;
+        $("audienceSaveStatus").textContent = "";
         renderCampaignRows();
         renderDetail();
         await previewCampaign();
       }
 
-      async function previewAudience() {
-        if (!state.selectedCampaign) return;
-        const result = await api("audiencePreview", { id: state.selectedCampaign.id, rules: getAudienceFormRules() });
-        const saved = await api("update", { id: state.selectedCampaign.id, values: { audience_snapshot: result.audience } });
-        state.selectedCampaign = saved.campaign;
-        state.pendingAudience = null;
-        await loadAll();
-        renderDetail();
-        window.dispatchEvent(new CustomEvent("marketing:campaign-audience-saved", { detail: { campaignId: saved.campaign.id } }));
-        showMessage("Audience rules saved and Campaign Progress refreshed.");
+      async function saveAudience() {
+        const campaign = state.selectedCampaign;
+        if (!campaign || state.audienceSaving) return;
+        const rules = getAudienceFormRules();
+        const status = $("audienceSaveStatus");
+        state.audienceSaving = true;
+        $("previewAudienceButton").disabled = true;
+        status.textContent = "Calculating and saving audience…";
+        try {
+          const { campaign: saved } = await api("saveAudience", { id: campaign.id, rules });
+          state.campaigns = state.campaigns.map((row) => row.id === saved.id ? {
+            ...row,
+            audience_snapshot: saved.audience_snapshot,
+            readiness: saved.readiness,
+            updated_at: saved.updated_at,
+          } : row);
+          if (state.selectedCampaign?.id !== campaign.id) return;
+          state.selectedCampaign = saved;
+          renderCampaignRows();
+          if (audienceRulesKey(getAudienceFormRules()) === audienceRulesKey(rules)) applyAudienceToForm(saved.audience_snapshot);
+          else renderAudienceModeControls();
+          renderReadiness(saved);
+          renderSummary(saved);
+          window.dispatchEvent(new CustomEvent("marketing:campaign-audience-saved", { detail: { campaignId: saved.id } }));
+          status.textContent = "Audience saved.";
+        } catch (error) {
+          if (state.selectedCampaign?.id === campaign.id) status.textContent = `Could not save audience. ${error.message}`;
+        } finally {
+          state.audienceSaving = false;
+          $("previewAudienceButton").disabled = state.selectedCampaign?.status === "archived";
+        }
       }
 
       async function saveCampaign() {
@@ -776,10 +799,8 @@
           subject_line: $("subjectLine").value,
           preview_text: $("previewText").value,
         };
-        if (state.pendingAudience) values.audience_snapshot = state.pendingAudience;
         const result = await api("update", { id: state.selectedCampaign.id, values });
         state.selectedCampaign = result.campaign;
-        state.pendingAudience = null;
         await loadAll();
         renderDetail();
         await previewCampaign();
@@ -797,7 +818,6 @@
         if (!confirm("Archive this campaign? Archived campaigns stay previewable but cannot be edited.")) return;
         const result = await api("archive", { id });
         state.selectedCampaign = result.campaign;
-        state.pendingAudience = null;
         await loadAll();
         renderDetail();
         showMessage("Campaign archived.");
@@ -851,13 +871,23 @@
       $("unlockButton").addEventListener("click", unlock);
       $("accessKeyInput").addEventListener("keydown", (event) => { if (event.key === "Enter") unlock(); });
       $("lockButton").addEventListener("click", lock);
-      $("refreshButton").addEventListener("click", loadAll);
+      $("refreshButton").addEventListener("click", async () => {
+        try {
+          await loadAll();
+          if (state.selectedCampaign) {
+            await openCampaign(state.selectedCampaign.id);
+            window.dispatchEvent(new CustomEvent("marketing:campaign-audience-saved", { detail: { campaignId: state.selectedCampaign.id } }));
+          }
+        } catch (error) {
+          showMessage(error.message, true);
+        }
+      });
       $("newCampaignButton").addEventListener("click", () => $("createDialog").showModal());
       $("cancelCreateButton").addEventListener("click", () => $("createDialog").close());
       $("createForm").addEventListener("submit", createCampaign);
       $("saveCampaignButton").addEventListener("click", () => saveCampaign().catch((error) => showMessage(error.message, true)));
       $("previewCampaignButton").addEventListener("click", () => previewCampaign().catch((error) => showMessage(error.message, true)));
-      $("previewAudienceButton").addEventListener("click", () => previewAudience().catch((error) => showMessage(error.message, true)));
+      $("previewAudienceButton").addEventListener("click", saveAudience);
       $("duplicateCampaignButton").addEventListener("click", () => state.selectedCampaign && duplicateCampaign(state.selectedCampaign.id).catch((error) => showMessage(error.message, true)));
       $("archiveCampaignButton").addEventListener("click", () => state.selectedCampaign && archiveCampaign(state.selectedCampaign.id).catch((error) => showMessage(error.message, true)));
       $("desktopPreview").addEventListener("click", () => setPreviewMode("desktop"));
@@ -882,7 +912,7 @@
     </script>
     <script src="/campaigns/sendgrid-test-control.js"></script>
     <script src="/campaigns/campaign-send-payload.js?v=20261203-audience-applied"></script>
-    <script src="/campaigns/sending-foundation.js?v=20261203-audience-applied"></script>
+    <script src="/campaigns/sending-foundation.js?v=20261203-audience-saving"></script>
     <script src="/campaigns/reporting-foundation.js"></script>
     <script src="/campaigns/ui-preview-polish-v2.js?v=20260717-no-preview-injector"></script>
   </body>
