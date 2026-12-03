@@ -1,4 +1,6 @@
 import crypto from "node:crypto";
+import { applyAudiencePipeline } from "../lib/marketingAudiencePipeline.js";
+import { buildCampaignProgress, loadRecipientStatusCounts } from "../lib/marketingCampaignProgress.js";
 import {
   createCurrentSendEligibilityState,
   evaluateCurrentSendEligibility,
@@ -206,7 +208,7 @@ function recentlyImportedIso() {
 }
 
 function applyAudienceFilters(query, rules) {
-  if (rules.pipeline !== "all") query = query.eq("pipeline", rules.pipeline);
+  query = applyAudiencePipeline(query, rules.pipeline);
   if (rules.mode === "recently_imported") query = query.gte("created_at", recentlyImportedIso());
   if (rules.mode === "manual_customer_ids") query = query.in("customer_id", rules.manual_customer_ids);
   if (rules.mode === "custom_search") {
@@ -541,6 +543,10 @@ async function resolveRecipients(supabase, campaign, options = {}) {
   let eligibleBeforeRecentContact = 0;
   let minimumFrequencyLockExcluded = 0;
   let additionalRecentContactExcluded = 0;
+  // Reporting only: distinct saved-audience contacts this campaign already processed.
+  const audienceProcessedIds = new Set();
+  const audienceProcessedEmails = new Set();
+  let audienceProcessed = 0;
   let from = 0;
   while (true) {
     const result = await applyAudienceFilters(
@@ -561,6 +567,12 @@ async function resolveRecipients(supabase, campaign, options = {}) {
       const customerId = normalizeCustomerId(row.customer_id);
       if (rules.mode === "never_emailed" && exportedEmailIds.has(customerId)) continue;
       totalMatching += 1;
+      const rowEmail = normalizeCurrentSendEmail(row.email_normalized || row.email);
+      if ((customerId && alreadySent.customerIds.has(customerId)) || (rowEmail && alreadySent.emails.has(rowEmail))) {
+        if (!(customerId && audienceProcessedIds.has(customerId)) && !(rowEmail && audienceProcessedEmails.has(rowEmail))) audienceProcessed += 1;
+        if (customerId) audienceProcessedIds.add(customerId);
+        if (rowEmail) audienceProcessedEmails.add(rowEmail);
+      }
       const decision = evaluateCurrentSendEligibility(row, { state: eligibilityState, permanentlySuppressedEmails: permanentlySuppressed });
       const email = decision.email;
       if (!decision.eligible) {
@@ -610,6 +622,7 @@ async function resolveRecipients(supabase, campaign, options = {}) {
       recent_contact_excluded_count: minimumFrequencyLockExcluded + additionalRecentContactExcluded,
       invalid_email_count: invalidEmail,
       final_eligible_count: Math.max(0, eligibleBeforeRecentContact - minimumFrequencyLockExcluded - additionalRecentContactExcluded),
+      audience_processed_count: audienceProcessed,
       resolved_count: recipients.length,
     },
   };
@@ -668,39 +681,19 @@ export async function providerStatus(environment = process.env, fetchImpl = glob
 
 async function getCampaignProgress(supabase, campaign, sends = []) {
   const resolved = await resolveRecipients(supabase, campaign);
-  const alreadyProcessed = resolved.processed.uniqueRecipientCount;
-  const eligibleRemaining = resolved.counts.final_eligible_count;
-  const totalAudience = alreadyProcessed + eligibleRemaining;
   const lastBatch = sends.find((send) => send.send_type === "production" && ["sending", "completed", "partially_failed", "failed"].includes(send.status)) || null;
-  let lastBatchSummary = null;
-
-  if (lastBatch) {
-    const recipientResult = assertSupabase(
-      await supabase
-        .from("marketing_email_send_recipients")
-        .select("status")
-        .eq("send_id", lastBatch.id)
-        .eq("send_type", "production"),
-      "Could not load the latest campaign batch summary."
-    );
-    const recipientRows = recipientResult.data || [];
-    const acceptedStatuses = new Set(["accepted", "sent", "delivered", "opened", "clicked"]);
-    lastBatchSummary = {
-      sent: recipientRows.length,
-      accepted: recipientRows.filter((recipient) => acceptedStatuses.has(recipient.status)).length,
-      failed: Number(lastBatch.failed_count || 0),
-      suppressed: recipientRows.filter((recipient) => recipient.status === "skipped_suppressed").length,
-      completed_at: lastBatch.completed_at || "",
-    };
-  }
-
-  return {
-    total_audience: totalAudience,
-    already_processed: alreadyProcessed,
-    eligible_remaining: eligibleRemaining,
-    progress_percent: totalAudience > 0 ? Math.min(100, Math.round((alreadyProcessed / totalAudience) * 100)) : 0,
-    last_batch: lastBatchSummary,
-  };
+  const [history, lastBatchStatuses] = await Promise.all([
+    loadRecipientStatusCounts(supabase, (query) => query.eq("campaign_id", campaign.id).eq("send_type", "production"), assertSupabase),
+    lastBatch ? loadRecipientStatusCounts(supabase, (query) => query.eq("send_id", lastBatch.id).eq("send_type", "production"), assertSupabase) : null,
+  ]);
+  return buildCampaignProgress({
+    counts: resolved.counts,
+    campaignUniqueRecipients: resolved.processed.uniqueRecipientCount,
+    history,
+    lastBatch,
+    lastBatchStatuses,
+    rules: resolved.rules,
+  });
 }
 
 async function listSendHistory(supabase, body = {}) {

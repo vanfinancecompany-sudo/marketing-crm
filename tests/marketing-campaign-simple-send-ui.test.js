@@ -70,7 +70,8 @@ test("live recipient states advance the progress bar before the parent row refre
 test("campaign contact exclusion pagination uses immutable recipient ordering", () => {
   const controls = source("lib/marketingCampaignContactControls.js");
   const orderedPages = controls.match(/\.order\("id", \{ ascending: true \}\)\s*\.range\(from, from \+ 999\)/g) || [];
-  assert.equal(orderedPages.length, 2);
+  assert.equal(orderedPages.length, 1, "previous-campaign pages stay ordered by the immutable id");
+  assert.match(controls, /if \(afterId\) query = query\.gt\("id", afterId\);\s+const result = assertResult\(\s+await query\.order\("id", \{ ascending: true \}\)\.range\(0, 999\)/, "recent-contact history is keyset-paged on the immutable id");
 });
 
 test("one-click send automatically prepares then confirms the same batch", () => {
@@ -95,7 +96,7 @@ test("one-click production send calls the resilient dispatcher directly", () => 
 test("campaign page loader enables the simple send experience after the legacy foundation loads", () => {
   const loader = source("public/campaigns/campaign-send-payload.js");
   assert.match(loader, /simple-send-flow\.js/);
-  assert.match(loader, /20261201-campaign-audience/);
+  assert.match(loader, /20261203-audience-applied/);
   assert.match(loader, /DOMContentLoaded/);
 });
 

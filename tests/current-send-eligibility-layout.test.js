@@ -69,9 +69,10 @@ test("processed recipient rows are deduplicated for Campaign Progress", async ()
   const processed = await loadCurrentSendProcessedIdentities(supabase, "campaign-1");
   assert.equal(processed.uniqueRecipientCount, 2);
   const sendSource = fs.readFileSync(new URL("../api/marketing-template-campaign-sends.js", import.meta.url), "utf8");
-  assert.match(sendSource, /const alreadyProcessed = resolved\.processed\.uniqueRecipientCount/);
+  assert.match(sendSource, /campaignUniqueRecipients: resolved\.processed\.uniqueRecipientCount/);
   assert.doesNotMatch(sendSource, /processedResult\.count/);
-  assert.match(sendSource, /const totalAudience = alreadyProcessed \+ eligibleRemaining/);
+  const progressSource = fs.readFileSync(new URL("../lib/marketingCampaignProgress.js", import.meta.url), "utf8");
+  assert.match(progressSource, /const totalAudience = processedInAudience \+ eligibleRemaining \+ waiting;/);
 });
 
 test("preview, progress, prepare and confirm use the shared current-send resolver", () => {

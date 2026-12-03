@@ -270,6 +270,11 @@
       return;
     }
 
+    if (window.CampaignAudienceState?.hasUnappliedChanges?.()) {
+      setMessage("The audience selection has changed but is not applied. Click Apply & Save Audience (or restore the saved selection) before sending.", true);
+      return;
+    }
+
     const oldPrepare = $("prepareSendButton");
     if (oldPrepare?.disabled) {
       const reason = $("productionDisabledReason")?.textContent?.trim();

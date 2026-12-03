@@ -267,7 +267,7 @@
                     <select id="audiencePipeline">
                       <option value="all">All pipelines</option>
                       <option value="finance">Finance</option>
-                      <option value="rent2buy">Rent2Buy</option>
+                      <option value="rent2buy">Rent2Buy (includes Both)</option>
                       <option value="both">Both</option>
                     </select>
                   </label>
@@ -637,12 +637,39 @@
         return `${AUDIENCE_MODES[audience.rules.mode] || "Email Audience"} · ${pipeline}`;
       }
 
+      // Compares the rules that decide who is emailed, normalised as the server stores them.
+      function audienceRulesKey(rules = {}) {
+        const mode = String(rules.mode || "standard").toLowerCase();
+        return JSON.stringify([
+          String(rules.pipeline || "all").toLowerCase(),
+          mode,
+          mode === "custom_search" ? String(rules.search || "").trim() : "",
+          mode === "manual_customer_ids" ? (rules.manual_customer_ids || []).map((id) => String(id).trim().toUpperCase()).filter(Boolean) : [],
+          Math.max(7, Number(rules.recent_contact_days || 7)),
+          [...new Set((rules.exclude_campaign_ids || []).map((id) => String(id).trim().toLowerCase()).filter(Boolean))].sort(),
+        ]);
+      }
+
+      function hasUnappliedAudienceChanges() {
+        const campaign = state.selectedCampaign;
+        if (!campaign || campaign.status === "archived") return false;
+        return audienceRulesKey(getAudienceFormRules()) !== audienceRulesKey(campaign.audience_snapshot?.rules || {});
+      }
+      window.CampaignAudienceState = { hasUnappliedChanges: hasUnappliedAudienceChanges };
+
       function renderAudienceModeControls() {
         const mode = $("audienceMode").value;
         $("audienceSearchWrap").classList.toggle("hidden", mode !== "custom_search");
         $("manualIdsWrap").classList.toggle("hidden", mode !== "manual_customer_ids");
         state.pendingAudience = null;
-        renderAudienceCounts(state.selectedCampaign?.audience_snapshot || null, true);
+        const saved = state.selectedCampaign?.audience_snapshot || null;
+        if (!hasUnappliedAudienceChanges()) {
+          renderAudienceCounts(saved);
+          return;
+        }
+        // Never show the saved audience's counts against a different, unapplied selection.
+        $("audienceCounts").innerHTML = `<div class="empty span-2" role="status" id="audienceUnappliedNotice"><strong>Selection changed but not applied.</strong> Counts, Campaign Progress and production sends still use the saved audience (${escapeHtml(saved?.rules ? audienceLabel(saved) : "none saved")}). Click Apply &amp; Save Audience to calculate and save this selection.</div>`;
+        $("audienceCalculated").textContent = "";
       }
 
       function renderAudienceCounts(audience, stale = false) {
@@ -854,8 +881,8 @@
       validateStoredAccess();
     </script>
     <script src="/campaigns/sendgrid-test-control.js"></script>
-    <script src="/campaigns/campaign-send-payload.js?v=20261201-campaign-audience"></script>
-    <script src="/campaigns/sending-foundation.js?v=20261201-campaign-audience"></script>
+    <script src="/campaigns/campaign-send-payload.js?v=20261203-audience-applied"></script>
+    <script src="/campaigns/sending-foundation.js?v=20261203-audience-applied"></script>
     <script src="/campaigns/reporting-foundation.js"></script>
     <script src="/campaigns/ui-preview-polish-v2.js?v=20260717-no-preview-injector"></script>
   </body>

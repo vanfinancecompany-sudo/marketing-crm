@@ -16,6 +16,7 @@ import {
 } from "../lib/marketingCampaignContactControls.js";
 import { cleanText } from "../lib/marketingEmailTemplateRenderer.js";
 import { activeEmailProvider, emailProviderConfig } from "../lib/emailProviders/marketingProvider.js";
+import { applyAudiencePipeline } from "../lib/marketingAudiencePipeline.js";
 
 const API_KEY_HEADER = "x-marketing-customer-database-key";
 const CAMPAIGN_COLUMNS = "id,name,description,channel,objective,status,tags,metadata,created_by,created_at,updated_at,archived_at,campaign_type,template_id,template_name,template_snapshot,subject_line,preview_text,audience_snapshot";
@@ -73,7 +74,7 @@ function requireConfig(provider) {
   if (missing.length) throw new ApiError(400, `Production sending is not configured. Missing: ${missing.join(", ")}.`);
 }
 function applyRules(query, rules) {
-  if (rules.pipeline && rules.pipeline !== "all") query = query.eq("pipeline", rules.pipeline);
+  query = applyAudiencePipeline(query, rules.pipeline);
   if (rules.mode === "recently_imported") query = query.gte("created_at", new Date(Date.now() - 7 * 86400000).toISOString());
   if (rules.mode === "manual_customer_ids") query = query.in("customer_id", rules.manual_customer_ids || []);
   if (rules.mode === "custom_search" && rules.search) {

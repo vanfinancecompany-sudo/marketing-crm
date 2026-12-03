@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { applyAudiencePipeline } from "../lib/marketingAudiencePipeline.js";
 import { createClient } from "@supabase/supabase-js";
 import legacyCampaignSendHandler from "./marketing-template-campaign-sends.js";
 import {
@@ -108,7 +109,7 @@ function normalizeAudienceRules(values = {}) {
 }
 
 function applyAudienceFilters(query, rules) {
-  if (rules.pipeline !== "all") query = query.eq("pipeline", rules.pipeline);
+  query = applyAudiencePipeline(query, rules.pipeline);
   if (rules.mode === "recently_imported") query = query.gte("created_at", recentlyImportedIso());
   if (rules.mode === "manual_customer_ids") query = query.in("customer_id", rules.manual_customer_ids);
   if (rules.mode === "custom_search") {

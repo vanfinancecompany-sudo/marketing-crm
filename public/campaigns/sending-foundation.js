@@ -168,33 +168,41 @@
     const totalAudience = Number(progress.total_audience || 0);
     const alreadyProcessed = Number(progress.already_processed || 0);
     const eligibleRemaining = Math.max(0, Number(progress.eligible_remaining || 0));
-    const nextBatchSize = $("productionAllEligible")?.checked ? eligibleRemaining : Math.max(1, Number($("productionBatchSize")?.value || 25));
+    const waiting = Math.max(0, Number(progress.waiting_recent_contact || 0));
+    const outsideAudience = Math.max(0, Number(progress.processed_outside_audience || 0));
+    const requestedBatch = $("productionAllEligible")?.checked ? eligibleRemaining : Math.max(1, Number($("productionBatchSize")?.value || 25));
+    const nextBatchSize = Math.min(eligibleRemaining, requestedBatch);
     const remainingAfterBatch = Math.max(0, eligibleRemaining - nextBatchSize);
     const progressPercent = Math.max(0, Math.min(100, Number(progress.progress_percent || 0)));
     const items = [
       ["Total Audience", totalAudience],
       ["Already Processed", alreadyProcessed],
       ["Eligible Remaining", eligibleRemaining],
+      ["Waiting (recent-contact rule)", waiting],
       ["Next Batch Size", nextBatchSize],
       ["Remaining After This Batch", remainingAfterBatch],
     ];
     $("campaignProgressGrid").innerHTML = items.map(([label, value]) => `<div class="campaign-progress-item"><strong>${escapeHtml(label)}</strong><b>${fmt.format(value)}</b></div>`).join("");
     $("campaignProgressFill").style.width = `${progressPercent}%`;
     $("campaignProgressFill").parentElement.setAttribute("aria-valuenow", String(progressPercent));
-    $("campaignProgressPercent").textContent = `${progressPercent}%`;
+    const pipelineLabel = { all: "All pipelines", finance: "Finance", rent2buy: "Rent2Buy (includes Both)", both: "Both" }[progress.audience_pipeline] || progress.audience_pipeline || "";
+    $("campaignProgressPercent").textContent = `${progressPercent}%${pipelineLabel ? ` · Saved audience: ${pipelineLabel}` : ""}`;
+    const history = progress.history;
+    const historyNote = history ? `<p class="hint">Campaign history: ${fmt.format(history.processed)} production recipient records · ${fmt.format(history.accepted)} accepted by the provider (${fmt.format(history.delivered)} delivered, ${fmt.format(history.bounced)} bounced, ${fmt.format(history.unsubscribed)} unsubscribed or complained) · ${fmt.format(history.failed)} failed · ${fmt.format(history.suppressed)} suppressed${history.pending ? ` · ${fmt.format(history.pending)} pending or unknown` : ""}.${outsideAudience ? ` ${fmt.format(outsideAudience)} recipients were processed under an earlier audience selection and are outside the saved audience.` : ""}</p>` : "";
     const lastBatch = progress.last_batch;
     $("campaignLastBatch").innerHTML = lastBatch ? `
       <h4>Last Batch</h4>
       <div class="campaign-progress-grid">
         ${[
-          ["Processed", lastBatch.sent || 0],
+          ["Processed", lastBatch.processed ?? lastBatch.sent ?? 0],
           ["Accepted", lastBatch.accepted || 0],
           ["Failed", lastBatch.failed || 0],
           ["Suppressed", lastBatch.suppressed || 0],
           ["Completed", formatDate(lastBatch.completed_at)],
         ].map(([label, value]) => `<div class="campaign-progress-item"><strong>${escapeHtml(label)}</strong><b>${escapeHtml(value)}</b></div>`).join("")}
       </div>
-    ` : `<h4>Last Batch</h4><p class="hint">No production batches created yet.</p>`;
+      ${historyNote}
+    ` : `<h4>Last Batch</h4><p class="hint">No production batches created yet.</p>${historyNote}`;
   }
   function ensurePanel() {
     installStyles();
@@ -416,7 +424,13 @@
     setMessage(`Test email accepted by ${state.brevo?.provider || "the email provider"}${result.provider_message_id ? ` (${result.provider_message_id})` : ""}.`);
     await refreshSending();
   }
+  function assertAudienceApplied() {
+    if (window.CampaignAudienceState?.hasUnappliedChanges?.()) {
+      throw new Error("The audience selection has changed but is not applied. Click Apply & Save Audience (or restore the saved selection) before sending.");
+    }
+  }
   async function prepareSend() {
+    assertAudienceApplied();
     const reason = sendBlockReason("production");
     if (reason) throw new Error(reason);
     const id = currentCampaignId();
@@ -432,6 +446,7 @@
   async function confirmSend() {
     const prep = state.preparation;
     if (!prep) throw new Error("Prepare the send first.");
+    assertAudienceApplied();
     const phrase = $("productionConfirmationPhrase").value.trim();
     const batchSize = Number(prep.proposed_batch_size);
     const result = await sendApi("confirmProductionSend", {
