@@ -17,10 +17,10 @@ function recordingQuery() {
   return query;
 }
 
-test("Rent2Buy audiences include Rent2Buy and Both; All Pipelines applies no pipeline filter", () => {
+test("Rent2Buy and Finance audiences each include Both; All Pipelines applies no pipeline filter", () => {
   assert.deepEqual(audiencePipelineMembers("rent2buy"), ["rent2buy", "both"]);
   assert.equal(audiencePipelineMembers("all"), null);
-  assert.deepEqual(audiencePipelineMembers("finance"), ["finance"]);
+  assert.deepEqual(audiencePipelineMembers("finance"), ["finance", "both"]);
   assert.deepEqual(audiencePipelineMembers("both"), ["both"]);
 
   const rent2buy = recordingQuery();
@@ -31,7 +31,7 @@ test("Rent2Buy audiences include Rent2Buy and Both; All Pipelines applies no pip
   assert.deepEqual(all.calls, []);
   const finance = recordingQuery();
   applyAudiencePipeline(finance, "finance");
-  assert.deepEqual(finance.calls, [["eq", "pipeline", "finance"]]);
+  assert.deepEqual(finance.calls, [["in", "pipeline", ["finance", "both"]]]);
 });
 
 test("preview, prepare, legacy and live queue paths all use the shared pipeline filter", () => {

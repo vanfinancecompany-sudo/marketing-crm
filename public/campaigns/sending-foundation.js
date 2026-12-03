@@ -185,7 +185,7 @@
     $("campaignProgressGrid").innerHTML = items.map(([label, value]) => `<div class="campaign-progress-item"><strong>${escapeHtml(label)}</strong><b>${fmt.format(value)}</b></div>`).join("");
     $("campaignProgressFill").style.width = `${progressPercent}%`;
     $("campaignProgressFill").parentElement.setAttribute("aria-valuenow", String(progressPercent));
-    const pipelineLabel = { all: "All pipelines", finance: "Finance", rent2buy: "Rent2Buy (includes Both)", both: "Both" }[progress.audience_pipeline] || progress.audience_pipeline || "";
+    const pipelineLabel = { all: "All pipelines", finance: "Finance (includes Both)", rent2buy: "Rent2Buy (includes Both)", both: "Both" }[progress.audience_pipeline] || progress.audience_pipeline || "";
     $("campaignProgressPercent").textContent = `${progressPercent}%${pipelineLabel ? ` · Saved audience: ${pipelineLabel}` : ""}`;
     const history = progress.history;
     const historyNote = history ? `<p class="hint">Campaign history: ${fmt.format(history.processed)} production recipient records · ${fmt.format(history.accepted)} accepted by the provider (${fmt.format(history.delivered)} delivered, ${fmt.format(history.bounced)} bounced, ${fmt.format(history.unsubscribed)} unsubscribed or complained) · ${fmt.format(history.failed)} failed · ${fmt.format(history.suppressed)} suppressed${history.pending ? ` · ${fmt.format(history.pending)} pending or unknown` : ""}.${outsideAudience ? ` ${fmt.format(outsideAudience)} recipients were processed under an earlier audience selection and are outside the saved audience.` : ""}</p>` : "";
