@@ -88,3 +88,19 @@ test("publish endpoints approve identity before rebuilding state, and the UI rou
   const identity = fs.readFileSync(new URL("../api/_dealerkit-review-identity.js", import.meta.url), "utf8");
   assert.doesNotMatch(identity, /\.(?:update\(\{|delete\(|upsert\()/, "reviews and media are never changed");
 });
+
+test("every Submit stage uses the approval-gated review identity, with no separate duplicate rejection", () => {
+  for (const file of [
+    "api/dealerkit-wix-manual-media.js", "api/dealerkit-wix-prepare-media.js",
+    "api/dealerkit-wix-publish-preview.js", "api/dealerkit-wix-publish.js",
+  ]) {
+    const code = fs.readFileSync(new URL("../" + file, import.meta.url), "utf8");
+    assert.match(code, /import \{ loadDealerKitReviewDecision as loadReviewByRegistration \} from "\.\/_dealerkit-review-identity\.js";/, file);
+    assert.match(code, /return await loadReviewByRegistration\(supabase, registration, \{ fetchSnapshot: fetchDealerKitStockSnapshot, normalize: normalizeFinanceRegistration \}\);/, file);
+    assert.match(code, /throw new ApiError\(error\?\.status \|\| 502, error\?\.message \|\| "DealerKit review state read failed\.", error\?\.details \|\| \{\}\);/, file);
+  }
+  const api = fs.readdirSync(new URL("../api/", import.meta.url)).filter(name => name.endsWith(".js"))
+    .map(name => fs.readFileSync(new URL("../api/" + name, import.meta.url), "utf8")).join("\n");
+  assert.doesNotMatch(api, /More than one DealerKit review record exists/);
+  assert.doesNotMatch(api, /DealerKit review identity for \$\{registration\} is ambiguous/);
+});

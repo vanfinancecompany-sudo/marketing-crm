@@ -1,6 +1,7 @@
 import { blockDealerKitPreviewWrite } from "./_dealerkit-publish-safety.js";
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
-import { fetchDealerKitStockDetail } from "./_dealerkit-stock-adapter.js";
+import { fetchDealerKitStockDetail, fetchDealerKitStockSnapshot } from "./_dealerkit-stock-adapter.js";
+import { loadDealerKitReviewDecision as loadReviewByRegistration } from "./_dealerkit-review-identity.js";
 import {
   DEALERKIT_REVIEW_TABLE,
   rowToDealerKitReviewDecision,
@@ -37,16 +38,17 @@ function authorised(request, environment = process.env) {
   return Boolean(expected && (header === expected || bearer === expected));
 }
 
+// Same approval-gated review identity as the controlled publish flow: a re-listed vehicle's
+// historical reviews are kept, and the current review is used once staff have approved it.
 async function loadDecisionByRegistration(supabase, registration) {
-  const { data, error } = await supabase
-    .from(DEALERKIT_REVIEW_TABLE)
-    .select("*")
-    .eq("registration", registration)
-    .limit(2);
-  if (error) throw new ApiError(502, `DealerKit review state read failed: ${error.message || error}`);
-  if (!data?.length) throw new ApiError(409, `Save the DealerKit review for ${registration} before uploading Wix media.`);
-  if (data.length > 1) throw new ApiError(409, `More than one DealerKit review record exists for ${registration}. Media upload is blocked until that is reconciled.`);
-  return rowToDealerKitReviewDecision(data[0]);
+  const rows = await supabase.from(DEALERKIT_REVIEW_TABLE).select("id").eq("registration", registration).limit(1);
+  if (rows.error) throw new ApiError(502, `DealerKit review state read failed: ${rows.error.message || rows.error}`);
+  if (!rows.data?.length) throw new ApiError(409, `Save the DealerKit review for ${registration} before uploading Wix media.`);
+  try {
+    return await loadReviewByRegistration(supabase, registration, { fetchSnapshot: fetchDealerKitStockSnapshot, normalize: normalizeFinanceRegistration });
+  } catch (error) {
+    throw new ApiError(error?.status || 502, error?.message || "DealerKit review state read failed.", error?.details || {});
+  }
 }
 
 async function loadFreshVehicle(decision, registration) {

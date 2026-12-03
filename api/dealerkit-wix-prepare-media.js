@@ -2,7 +2,8 @@ import { acquireDealerKitPublishLease, blockDealerKitPreviewWrite } from "./_dea
 import { controlledWixRequest } from "./_dealerkit-controlled-publish-state.js";
 import { retryTemporaryPublishOperation } from "../lib/dealerKitPublishRecovery.js";
 import { controlledCarWixConfiguration } from "./_dealerkit-car-controlled-publish-state.js";
-import { fetchDealerKitStockDetail } from "./_dealerkit-stock-adapter.js";
+import { fetchDealerKitStockDetail, fetchDealerKitStockSnapshot } from "./_dealerkit-stock-adapter.js";
+import { loadDealerKitReviewDecision as loadReviewByRegistration } from "./_dealerkit-review-identity.js";
 import { DEALERKIT_REVIEW_TABLE, rowToDealerKitReviewDecision } from "./_dealerkit-review-decisions.js";
 import { getSupabaseServiceAdmin } from "./_vansco-cache-utils.js";
 import { buildDealerKitWixMediaPlan } from "../lib/dealerKitWixMediaPlan.js";
@@ -40,12 +41,17 @@ function wixConfiguration(environment = process.env) {
   return { apiKey, siteId, apiBaseUrl: clean(environment.WIX_API_BASE_URL, 1000) || "https://www.wixapis.com" };
 }
 
+// Same approval-gated review identity as the controlled publish flow: a re-listed vehicle's
+// historical reviews are kept, and the current review is used once staff have approved it.
 async function loadDecision(supabase, registration) {
-  const { data, error } = await supabase.from(DEALERKIT_REVIEW_TABLE).select("*").eq("registration", registration).limit(2);
-  if (error) throw new ApiError(502, `DealerKit review read failed: ${error.message || error}`);
-  if (!data?.length) throw new ApiError(409, `Save the DealerKit review for ${registration} first.`);
-  if (data.length !== 1) throw new ApiError(409, `DealerKit review identity for ${registration} is ambiguous.`);
-  return rowToDealerKitReviewDecision(data[0]);
+  const rows = await supabase.from(DEALERKIT_REVIEW_TABLE).select("id").eq("registration", registration).limit(1);
+  if (rows.error) throw new ApiError(502, `DealerKit review state read failed: ${rows.error.message || rows.error}`);
+  if (!rows.data?.length) throw new ApiError(409, `Save the DealerKit review for ${registration} first.`);
+  try {
+    return await loadReviewByRegistration(supabase, registration, { fetchSnapshot: fetchDealerKitStockSnapshot, normalize: normalizeFinanceRegistration });
+  } catch (error) {
+    throw new ApiError(error?.status || 502, error?.message || "DealerKit review state read failed.", error?.details || {});
+  }
 }
 
 async function loadMappings(supabase, supplierStockId, wixSiteId) {
