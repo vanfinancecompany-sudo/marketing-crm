@@ -6,6 +6,7 @@ import { normalizeFinanceRegistration } from "../lib/vanscoWixPrice.js";
 import { controlledPublishConfirmationMatches, wixItemPublishStatus } from "../lib/dealerKitControlledPublishPlan.js";
 import {
   ControlledPublishError,
+  approveVanReviewIdentity,
   buildFreshControlledPublishState,
   controlledWixCreateId,
   controlledWixRequest,
@@ -545,6 +546,12 @@ export default async function handler(request, response) {
     const productMode = ["finance", "rent2buy", "both"].includes(clean(request.body?.productMode, 30)) ? clean(request.body.productMode, 30) : undefined;
     releaseLease = await acquireDealerKitPublishLease(registration);
     const refresh = () => buildFreshControlledPublishState(registration, process.env, { productMode });
+    if (action === "approve_recovery" && request.body?.recoveryKind === "review_identity") {
+      // Approves which saved review is the current DealerKit identity. Audit rows only; no Wix writes.
+      const result = await approveVanReviewIdentity(registration, productMode, request.body?.recoveryApproval);
+      await releaseLease();
+      return response.status(200).json({ ok: true, ...result });
+    }
     state = await refresh();
     if (action === "approve_recovery") {
       if (!["finance", "rent2buy"].includes(productMode)) throw new ControlledPublishError(400, "Choose one website for the Wix repair.");

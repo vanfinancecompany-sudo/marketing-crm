@@ -1,4 +1,5 @@
-import { fetchDealerKitStockDetail } from "./_dealerkit-stock-adapter.js";
+import { fetchDealerKitStockDetail, fetchDealerKitStockSnapshot } from "./_dealerkit-stock-adapter.js";
+import { approveDealerKitReviewIdentity, loadDealerKitReviewDecision } from "./_dealerkit-review-identity.js";
 import { DEALERKIT_REVIEW_TABLE, rowToDealerKitReviewDecision } from "./_dealerkit-review-decisions.js";
 import { getSupabaseServiceAdmin } from "./_vansco-cache-utils.js";
 import { ControlledPublishError, controlledWixRequest, queryControlledRegistrationItems, assertDealerKitRegistrationUnambiguous } from "./_dealerkit-controlled-publish-state.js";
@@ -23,11 +24,15 @@ export function controlledCarWixConfiguration(environment = process.env) {
 }
 
 async function loadDecision(supabase, registration) {
-  const { data, error } = await supabase.from(DEALERKIT_REVIEW_TABLE).select("*").eq("registration", registration).limit(2);
-  if (error) throw new ControlledPublishError(502, `DealerKit Cars review read failed: ${error.message || error}`);
-  if (!data?.length) throw new ControlledPublishError(409, `Save the Cars review for ${registration} first.`);
-  if (data.length !== 1) throw new ControlledPublishError(409, `DealerKit review identity for ${registration} is ambiguous.`);
-  return rowToDealerKitReviewDecision(data[0]);
+  return loadDealerKitReviewDecision(supabase, registration, {
+    label: "Cars review", fetchSnapshot: fetchDealerKitStockSnapshot, normalize: normalizeFinanceRegistration,
+  });
+}
+
+export function approveCarReviewIdentity(registration, approval) {
+  return approveDealerKitReviewIdentity(getSupabaseServiceAdmin(), normalizeFinanceRegistration(registration || ""), "cars", approval, {
+    label: "Cars review", fetchSnapshot: fetchDealerKitStockSnapshot, normalize: normalizeFinanceRegistration,
+  });
 }
 
 async function queryRegistration(configuration, collectionId, registration) {

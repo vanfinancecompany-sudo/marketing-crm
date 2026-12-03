@@ -488,7 +488,11 @@ function addSubmit(root, registration, product) {
         read: () => retryTemporaryPublishOperation(
           () => publishingRequest(endpoint + "-preview" + query + "&product=" + encodeURIComponent(product)),
           { retry: error => error instanceof TypeError, delays: [600] },
-        ),
+        ).catch(error => {
+          // A superseded review identity becomes an explained fix for approval instead of a Retry.
+          if (error.details?.recovery?.kind === "review_identity") return { recovery: error.details.recovery };
+          throw error;
+        }),
         prepare: () => publishingRequest("/api/dealerkit-wix-prepare-media", request),
         publish: plan => {
           const pricingText = pricingApprovalText(plan);
@@ -504,7 +508,7 @@ function addSubmit(root, registration, product) {
           });
         },
         approve,
-        repair: recovery => publishingRequest(endpoint, { ...request, action: "approve_recovery", recoveryApproval: recovery.approval }),
+        repair: recovery => publishingRequest(endpoint, { ...request, action: "approve_recovery", recoveryApproval: recovery.approval, ...(recovery.kind ? { recoveryKind: recovery.kind } : {}) }),
         status: message => { feedback.textContent = message + "…"; },
         isCurrent,
       });

@@ -5,7 +5,7 @@ import { carPublishConfirmationMatches } from "../lib/dealerKitCarWixPlan.js";
 import { wixItemPublishStatus } from "../lib/dealerKitControlledPublishPlan.js";
 import { ControlledPublishError, controlledWixCreateId, controlledWixRequest, queryControlledRegistrationItems } from "./_dealerkit-controlled-publish-state.js";
 import { reconcileRecoverableTargets, setTargetPublishStatus } from "./dealerkit-controlled-publish.js";
-import { buildFreshCarControlledPublishState } from "./_dealerkit-car-controlled-publish-state.js";
+import { approveCarReviewIdentity, buildFreshCarControlledPublishState } from "./_dealerkit-car-controlled-publish-state.js";
 
 const API_KEY_HEADER = "x-marketing-customer-database-key";
 const clean = (value, limit = 10000) => String(value ?? "").trim().slice(0, limit);
@@ -178,6 +178,11 @@ export default async function handler(request, response) {
   try {
     releaseLease = await acquireDealerKitPublishLease(registration);
     const refresh = () => buildFreshCarControlledPublishState(registration);
+    if (action === "approve_recovery" && request.body?.recoveryKind === "review_identity") {
+      const result = await approveCarReviewIdentity(registration, request.body?.recoveryApproval);
+      await releaseLease();
+      return response.status(200).json({ ok: true, ...result });
+    }
     state = await refresh();
     if (action === "approve_recovery") {
       const result = await approveDealerKitRecovery(state, "cars", request.body?.recoveryApproval, { refresh });
