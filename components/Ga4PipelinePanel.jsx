@@ -28,7 +28,7 @@ function SiteCard({site,traffic}){
   :'Browser activity and CRM submissions are separate';
  return <article className="ga4-pipeline-card">
   <div className="ga4-pipeline-card__head">
-   <div><span>{site?.label||'Website'}</span><strong>{vercelPrimary?'Vercel traffic · GA4 comparison':configured?'GA4 reporting':'GA4 setup needed'}</strong></div>
+   <div><span>{site?.label||'Website'}</span><strong>{vercelPrimary?'UK traffic · Vercel · GA4 comparison':configured?'GA4 reporting':'GA4 setup needed'}</strong></div>
    <b>{vercelPrimary?'Vercel primary':liveApplication?'GA4 + first-party':site?.source||'ga4'}</b>
   </div>
   {vercelPrimary? <div className="ga4-pipeline-metrics ga4-pipeline-metrics--vercel">

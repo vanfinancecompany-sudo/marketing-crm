@@ -39,6 +39,15 @@ function fakeVercel({ counts = {}, fail = false, status = 200 } = {}) {
         { referrerHostname: "l.facebook.com", visitors: 1, pageviews: 2 },
       ] }) };
     }
+    if (u.searchParams.get("by") === "deviceType") {
+      return { ok: true, json: async () => ({ version: 1, data: [{ deviceType: "mobile", visitors: 4, pageviews: 8 }] }) };
+    }
+    if (u.searchParams.get("by") === "requestPath") {
+      return { ok: true, json: async () => ({ version: 1, data: [
+        { requestPath: "Others", visitors: 9, pageviews: 19 },
+        { requestPath: "/vans", visitors: 3, pageviews: 7 },
+      ] }) };
+    }
     return { ok: false, status: 404, json: async () => ({}) };
   };
   return { impl, calls };
@@ -46,6 +55,34 @@ function fakeVercel({ counts = {}, fail = false, status = 200 } = {}) {
 
 const VFC = TRAFFIC_SITES.vanFinance.vercelProjectId;
 const R2B = TRAFFIC_SITES.rent2buy.vercelProjectId;
+
+test("both sites request and cache UK totals and every breakdown at the source", async () => {
+  clearTrafficCache();
+  const now = new Date("2027-02-05T12:00:00Z");
+  const { impl, calls } = fakeVercel();
+  const first = await loadWebsiteTraffic({ now, env: ENV, fetchImpl: impl });
+  assert.equal(first.countryCode, "GB");
+  const queries = calls.map(({ url }) => new URL(url).searchParams);
+  for (const project of [VFC, R2B]) {
+    const scoped = queries.filter((query) => query.get("projectId") === project);
+    assert.equal(scoped.length, 10);
+    assert.ok(scoped.every((query) => query.get("filter") === "country eq 'GB'"));
+    assert.deepEqual(scoped.filter((query) => !query.has("by")).map((query) => [query.get("since"), query.get("until")]),
+      Object.values(trafficWindows(now)).map(({ windowStart, windowEndExclusive }) => [windowStart, windowEndExclusive]));
+    assert.deepEqual(scoped.map((query) => query.get("by")).filter(Boolean), ["day", "referrerHostname", "deviceType", "requestPath"]);
+  }
+  const providerDown = fakeVercel({ fail: true });
+  const cached = await loadWebsiteTraffic({ now, env: ENV, fetchImpl: providerDown.impl });
+  assert.equal(providerDown.calls.length, 0);
+  assert.deepEqual(cached.sites, first.sites);
+  const stale = await loadWebsiteTraffic({ now: new Date(now.getTime() + 6 * 60 * 1000), env: ENV, fetchImpl: providerDown.impl });
+  for (const site of Object.values(stale.sites)) {
+    assert.equal(site.periods.today.pageViews.status, "stale");
+    assert.equal(site.devices.status, "stale");
+    assert.deepEqual(site.devices.rows, [{ deviceType: "mobile", pageViews: 8, estimatedVisitors: 4 }]);
+    assert.deepEqual(site.popularPages.rows, [{ path: "/vans", pageViews: 7, estimatedVisitors: 3 }]);
+  }
+});
 
 test("windows are whole UTC days keyed by London date; London alignment is reported", () => {
   const w = trafficWindows(NOW);
@@ -151,7 +188,7 @@ test("the Vercel credential stays server-side and requests are bounded to known 
     const u = new URL(call.url);
     assert.equal(u.origin, "https://api.vercel.com");
     assert.ok([VFC, R2B].includes(u.searchParams.get("projectId")));
-    assert.ok(!u.searchParams.has("filter"));
+    assert.equal(u.searchParams.get("filter"), "country eq 'GB'");
   }
 });
 

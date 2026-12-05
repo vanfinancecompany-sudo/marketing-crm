@@ -2,7 +2,7 @@ import { loadGa4PipelineSummary } from './_ga4-data-api.js';
 import { loadLiveApplicationCompletions } from './_live-application-completions.js';
 import { loadCrmApplicationOpportunities } from './_crm-application-opportunities.js';
 import { loadWebsiteBusinessReport } from './_website-business-report.js';
-import { loadWebsiteTraffic } from '../lib/websiteTraffic.js';
+import { loadWebsiteTraffic, TRAFFIC_COUNTRY_CODE, TRAFFIC_DEFINITION_VERSION } from '../lib/websiteTraffic.js';
 import { getSupabaseServiceAdmin } from './_vansco-cache-utils.js';
 
 // Central traffic contract (lib/websiteTraffic.js). A failure here never breaks GA4 or application
@@ -14,7 +14,7 @@ async function websiteTrafficBlock(periods){
   return await loadWebsiteTraffic({supabase,...(periods?{periods}:{})});
  }catch(error){
   console.error('[website-traffic] unavailable:',error?.message||error);
-  return {ok:false,version:'website-traffic-v1',configured:false,message:'Website traffic reporting is temporarily unavailable. Figures are unavailable, not zero.',sites:{}};
+  return {ok:false,version:TRAFFIC_DEFINITION_VERSION,countryCode:TRAFFIC_COUNTRY_CODE,configured:false,message:'UK website traffic reporting is temporarily unavailable.',sites:{}};
  }
 }
 

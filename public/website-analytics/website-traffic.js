@@ -127,6 +127,26 @@ function dailyTrend(daily) {
   return trend;
 }
 
+function breakdownList(title, breakdown, label) {
+  const section = el('section', 'wt-list');
+  section.append(el('h4', '', title));
+  if (breakdown?.rows?.length) {
+    for (const row of breakdown.rows) {
+      const line = el('p');
+      line.append(el('span', '', label(row)), el('b', '', nf.format(row.pageViews)));
+      section.append(line);
+    }
+    section.append(el('small', '', `${STATUS_LABEL[breakdown.status]} · since ${time(breakdown.windowStart)}`));
+  } else {
+    const reason = breakdown?.reason;
+    const message = breakdown?.status === 'unavailable'
+      ? `Unavailable · ${REASON_TEXT[reason] || reason}`
+      : 'No rows in the covered period yet';
+    section.append(el('small', '', message));
+  }
+  return section;
+}
+
 function siteCard(site) {
   const card = el('article', 'wt-site');
   card.append(el('h3', '', site.label));
@@ -143,20 +163,13 @@ function siteCard(site) {
   }
   card.append(table, dailyTrend(site.daily));
 
-  const ref = el('section', 'wt-list');
-  ref.append(el('h4', '', 'Traffic sources by page views'));
-  const referrals = site.referrals || {};
-  if (referrals.rows?.length) {
-    for (const row of referrals.rows) {
-      const line = el('p');
-      line.append(el('span', '', row.referrerHost || 'No referrer (direct, app or privacy)'), el('b', '', nf.format(row.pageViews)));
-      ref.append(line);
-    }
-    ref.append(el('small', '', `${STATUS_LABEL[referrals.status] || referrals.status} · since ${time(referrals.windowStart)} · a hostname alone does not establish paid or organic traffic`));
-  } else {
-    ref.append(el('small', '', referrals.status === 'unavailable' ? `Unavailable · ${REASON_TEXT[referrals.reason] || referrals.reason}` : 'No referral rows in the covered period yet'));
-  }
-  card.append(ref);
+  const ref = breakdownList('Referrers by UK page views', site.referrals, (row) => row.referrerHost || 'No referrer (direct, app or privacy)');
+  if (site.referrals?.rows?.length) ref.append(el('small', '', 'A hostname alone does not establish paid or organic traffic.'));
+  card.append(
+    ref,
+    breakdownList('Devices by UK page views', site.devices, (row) => row.deviceType || 'Unknown device'),
+    breakdownList('Popular pages by UK page views', site.popularPages, (row) => row.path || 'Unknown page'),
+  );
   return card;
 }
 
@@ -197,7 +210,7 @@ async function load() {
   try {
     const response = await fetch('/api/ga4-pipeline-summary?traffic=1', { cache: 'no-store', headers: { Accept: 'application/json' } });
     const payload = await response.json();
-    if (!response.ok || payload.ok !== true || !payload.websiteTraffic) throw new Error('unavailable');
+    if (!response.ok || payload.ok !== true || payload.websiteTraffic?.countryCode !== 'GB') throw new Error('unavailable');
     if (token !== generation) return;
     traffic = payload.websiteTraffic;
     render();
