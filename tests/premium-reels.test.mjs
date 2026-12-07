@@ -164,7 +164,8 @@ test("ledger: retention keeps the newest videos per brand", async () => {
 test("ledger: preview and production jobs are fully separate (history, locks, retention)", async () => {
   assert.equal(premiumReelsEnvironment("production"), "production");
   assert.equal(premiumReelsEnvironment("preview"), "preview");
-  assert.equal(premiumReelsEnvironment(undefined), "development");
+  assert.equal(premiumReelsEnvironment(""), "development");
+  assert.equal(premiumReelsEnvironment("staging"), "development");
   assert.equal(namespaceFor("production"), "premium-reels/production/");
   assert.throws(() => namespaceFor("staging"));
   const store = fakeStore();
