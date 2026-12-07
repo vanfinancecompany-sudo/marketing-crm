@@ -56,6 +56,10 @@ export default async function handler(request, response) {
       response.status(400).json({ ok: false, error: "Enabling live automation requires explicit confirmation." });
       return;
     }
+    if (next.rent2buyPremiumApproved && !current.rent2buyPremiumApproved && body.confirmPremiumApproval !== "APPROVE_RENT2BUY_PREMIUM_REELS") {
+      response.status(400).json({ ok: false, error: "Approving Rent2Buy Premium Reel publishing requires explicit confirmation." });
+      return;
+    }
     const config = await saveBufferAutomationConfig(next);
     response.status(200).json({ ok: true, config });
   } catch (error) {

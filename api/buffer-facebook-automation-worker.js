@@ -54,6 +54,7 @@ import {
 } from "../lib/youtubeDailyBatch.js";
 import { loadRent2BuyPhotoProvenanceMap } from "../lib/rent2BuyPhotoProvenance.js";
 import { loadReviewedFacebookSecondaryImages } from "../lib/facebookApprovedImageFallback.js";
+import { premiumAutomationGate } from "../lib/premiumReels/automation.js";
 
 export const config = { maxDuration: 300 };
 
@@ -166,6 +167,15 @@ async function bufferGraphql(query, variables = undefined) {
     variables,
   });
 }
+
+const BUFFER_DELETE_POST_MUTATION = `
+  mutation PremiumReelWithdrawPost($input: DeletePostInput!) {
+    deletePost(input: $input) {
+      ... on DeletePostSuccess { id }
+      ... on MutationError { message }
+    }
+  }
+`;
 
 async function loadBufferPosts() {
   return parseBufferAutomationPostsPayload(await bufferGraphql(BUFFER_AUTOMATION_POSTS_QUERY));
@@ -699,7 +709,7 @@ function internalBaseUrl(request) {
   return `${host.includes("localhost") ? "http" : "https"}://${host}`;
 }
 
-async function internalJson(request, path, body, authenticated = true) {
+async function internalJson(request, path, body, authenticated = true, timeoutMs = 0) {
   const headers = { "Content-Type": "application/json", Accept: "application/json" };
   if (authenticated) {
     const key = String(process.env.MARKETING_CUSTOMER_DATABASE_API_KEY || "").trim();
@@ -710,6 +720,7 @@ async function internalJson(request, path, body, authenticated = true) {
     method: "POST",
     headers,
     body: JSON.stringify(body),
+    ...(timeoutMs ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
   });
   const payload = await response.json().catch(() => ({}));
   if (!response.ok || payload?.ok === false) {
@@ -782,7 +793,111 @@ async function generateOneReel(request, productKey, dateKey, packIndex, excluded
   };
 }
 
-async function createNextReel({ request, supabase, posts, automationConfig, productKey, dateKey, now, freshRenderBudget }) {
+async function premiumCandidates(request, advertised) {
+  const feed = await internalJson(request, "/api/youtube-daily-batch", { action: "candidates" });
+  return (Array.isArray(feed?.rent2buy) ? feed.rent2buy : [])
+    .map((item) => normalizeReg(item?.registration))
+    .filter((registration) => registration && advertised(registration));
+}
+
+async function createPremiumReel({ request, posts, productKey, slotInfo, excluded, stillAdvertised, supabase, premiumBudget }) {
+  const candidates = await premiumCandidates(request, stillAdvertised);
+  const allowRender = Boolean(premiumBudget && premiumBudget.remaining > 0);
+  if (allowRender) premiumBudget.remaining -= 1;
+  const result = await internalJson(request, "/api/premium-reels", {
+    action: "automation-reel",
+    candidates,
+    excluded,
+    dueAt: slotInfo.slot.dueAt,
+    allowRender,
+  });
+  if (!result?.reel) return { skipped: result?.skipped || "no_candidate", attempts: result?.attempts || [], renderer: "premium", ...slotInfo };
+  const reel = result.reel;
+  let captionVehicle = null;
+  try {
+    captionVehicle = findVehicleByRegistration(await loadVehicles(supabase, productKey), reel.registration);
+  } catch {
+    captionVehicle = null;
+  }
+  const text = buildAutomatedReelCaption({
+    productKey,
+    vehicle: captionVehicle,
+    registration: reel.registration,
+    title: reel.title,
+    slotIndex: slotInfo.existing,
+  });
+  let post;
+  try {
+    post = await createBufferScheduledPost({
+      destination: bufferDestinationForProduct(productKey),
+      text,
+      mediaUrl: `${internalBaseUrl(request)}${reel.mediaPath}`,
+      mediaKind: "video",
+      dueAt: slotInfo.slot.dueAt,
+    });
+  } catch (error) {
+    await internalJson(request, "/api/premium-reels", { action: "automation-release", jobId: reel.jobId, error: errorText(error) }).catch(() => {});
+    throw error;
+  }
+  posts.unshift(post);
+  await internalJson(request, "/api/premium-reels", {
+    action: "automation-handoff",
+    jobId: reel.jobId,
+    bufferPostId: post.id,
+    dueAt: post.dueAt || slotInfo.slot.dueAt,
+    channelId: BUFFER_FACEBOOK_CHANNELS["Rent2Buy Facebook"],
+  }).catch((error) => console.error("[buffer-facebook-automation] premium handoff record failed", { message: errorText(error) }));
+  return {
+    created: true,
+    mediaKind: "video",
+    renderer: "premium",
+    premiumSource: result.source,
+    registration: reel.registration,
+    jobId: reel.jobId,
+    bufferPostId: post.id,
+    dueAt: post.dueAt || slotInfo.slot.dueAt,
+    localTime: slotInfo.slot.localTime,
+  };
+}
+
+/**
+ * Premium Reel upkeep each run: reconcile handed-off Reels with Buffer, withdraw any due soon whose
+ * van has sold or been repriced, and ask the engine to render the next Reels ahead of the schedule.
+ */
+async function maintainPremiumReels({ request, supabase, posts, dateKey, now }) {
+  const channelId = BUFFER_FACEBOOK_CHANNELS["Rent2Buy Facebook"];
+  const rent2buyPosts = posts
+    .filter((post) => post?.channelId === channelId && bufferPostMediaKind(post) === "video")
+    .map((post) => ({ id: post.id, status: post.status, dueAt: post.dueAt, sentAt: post.sentAt || null, error: errorText(post.error, "") }));
+  const sync = await internalJson(request, "/api/premium-reels", { action: "automation-sync", posts: rent2buyPosts });
+  const withdrawn = [];
+  for (const item of sync?.withdraw || []) {
+    try {
+      await bufferGraphql(BUFFER_DELETE_POST_MUTATION, { input: { id: item.bufferPostId } });
+      await internalJson(request, "/api/premium-reels", { action: "automation-withdrawn", jobId: item.jobId });
+      withdrawn.push(item.registration);
+    } catch (error) {
+      console.error("[buffer-facebook-automation] premium withdrawal failed", { jobId: item.jobId, message: errorText(error) });
+    }
+  }
+  // Render ahead in the engine's own invocation; this run does not wait for it to finish.
+  const activeStock = await loadVehicles(supabase, "rent2buy").catch(() => null);
+  const advertised = (registration) => !activeStock || Boolean(findVehicleByRegistration(activeStock, registration));
+  const candidates = await premiumCandidates(request, advertised).catch(() => []);
+  const excluded = [...new Set([
+    ...reservedRegistrations(posts, "rent2buy", dateKey),
+    ...recentBufferReelRegistrations(posts, "rent2buy", now),
+  ])];
+  let prepare = "no_candidates";
+  if (candidates.length) {
+    prepare = await internalJson(request, "/api/premium-reels", { action: "automation-prepare", candidates, excluded }, true, 2500)
+      .then(() => "completed")
+      .catch((error) => (["TimeoutError", "AbortError"].includes(error?.name) ? "started" : `failed: ${errorText(error)}`));
+  }
+  return { ...sync, withdrawn, prepare };
+}
+
+async function createNextReel({ request, supabase, posts, automationConfig, productKey, dateKey, now, freshRenderBudget, premiumBudget }) {
   if (queuedCount(posts, productKey) >= CHANNEL_QUEUE_LIMIT) {
     return { skipped: "buffer_queue_full" };
   }
@@ -805,6 +920,16 @@ async function createNextReel({ request, supabase, posts, automationConfig, prod
     || Boolean(findVehicleByRegistration(activeRent2BuyStock, registration));
   // An already-rendered Reel may have a legacy opener. Render the designated
   // poor-credit slots fresh so the visible first frame always matches its caption.
+  // Rent2Buy with the Premium Reel Engine selected and approved: the engine supplies the video for
+  // this same slot, vehicle rotation and caption. An engine failure falls back to the legacy
+  // generator below, so the schedule is never left short.
+  if (productKey === "rent2buy" && premiumAutomationGate(automationConfig).premium) {
+    const premium = await safeStep("rent2buy premium Reel", () => createPremiumReel({
+      request, posts, productKey, slotInfo, excluded, stillAdvertised, supabase, premiumBudget,
+    }));
+    if (premium?.created || premium?.skipped === "no_ready_reel") return premium;
+    console.warn("[buffer-facebook-automation] premium Reel unavailable; using the legacy generator", { result: premium });
+  }
   const poorCreditSlot = isVanFinancePoorCreditReelSlot(productKey, slotInfo.existing);
   const ready = poorCreditSlot ? null : (await loadReadyReels(supabase, productKey, dateKey)).find(
     (reel) => reel.registration && !excludedSet.has(reel.registration) && stillAdvertised(reel.registration),
@@ -915,6 +1040,9 @@ export default async function handler(request, response) {
     // Limit expensive fallback rendering to one per cron run; daily-batch
     // videos can still fill all the other Reel slots.
     const freshRenderBudget = { remaining: 1 };
+    // The Premium Reel Engine renders in its own function: one fresh premium render per run, the
+    // rest come from Reels it rendered ahead of the schedule.
+    const premiumBudget = { remaining: 1 };
     const results = { vanFinance: {}, rent2buy: {}, googleBusiness: {} };
 
     // Alternate the first channel hourly so a shared one-render budget cannot
@@ -953,6 +1081,7 @@ export default async function handler(request, response) {
           productKey,
           dateKey,
           now,
+          premiumBudget,
           freshRenderBudget,
         }),
       );
@@ -966,10 +1095,16 @@ export default async function handler(request, response) {
             productKey,
             dateKey,
             now,
+            premiumBudget,
             freshRenderBudget,
           }),
         );
       }
+    }
+
+    if (premiumAutomationGate(automationConfig).premium) {
+      results.rent2buy.premiumUpkeep = await safeStep("rent2buy premium upkeep", () =>
+        maintainPremiumReels({ request, supabase, posts, dateKey, now }));
     }
 
     results.googleBusiness = await safeStep("Google Business vehicle posts", async () => {

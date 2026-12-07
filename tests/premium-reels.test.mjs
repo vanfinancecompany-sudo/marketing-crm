@@ -235,11 +235,15 @@ test("encoder settings stay matched to the master for the stream-copy join", () 
   }
 });
 
-test("isolation: premium engine never touches Buffer, publishing or the daily batch records", () => {
+test("isolation: only the automation bridge reads Buffer settings; the engine never posts or writes batch/activity records", () => {
+  // automationApi.js (renderer switch, channel check) and health.js (renderer state) read the Buffer
+  // automation settings; Buffer posts are created and withdrawn only by the existing worker.
+  const BRIDGE = new Set(["lib/premiumReels/automationApi.js", "lib/premiumReels/health.js"]);
   const files = [...readdirSync(path.join(ROOT, "lib/premiumReels")).map((f) => `lib/premiumReels/${f}`), "api/premium-reels.js", "pages/PremiumVehicleReelsPage.jsx"];
   for (const file of files) {
     const source = readFileSync(path.join(ROOT, file), "utf8");
-    assert.doesNotMatch(source, /buffer(Publishing|Automation|OAuth)|BUFFER_API|api\.buffer\.com|graph\.facebook|youtube_daily_batch|marketing_daily_activity_events/i, file);
+    assert.doesNotMatch(source, /graph\.facebook|youtube_daily_batch|marketing_daily_activity_events|BUFFER_CREATE_POST|createPost\(|deletePost\(/i, file);
+    if (!BRIDGE.has(file)) assert.doesNotMatch(source, /buffer(Publishing|Automation|OAuth)|BUFFER_API|api\.buffer\.com/i, file);
   }
   const vercel = JSON.parse(readFileSync(path.join(ROOT, "vercel.json"), "utf8"));
   assert.ok(!vercel.crons.some((cron) => /premium/i.test(cron.path)), "no premium cron");

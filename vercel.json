@@ -331,6 +331,10 @@
       "destination": "/api/muse?resource=:resource"
     },
     {
+      "source": "/api/premium-reels/media/:jobId/:exp/:sig/:file",
+      "destination": "/api/premium-reels?action=media&jobId=:jobId&exp=:exp&sig=:sig&handoff=1"
+    },
+    {
       "source": "/api/(.*)",
       "destination": "/api/$1"
     },

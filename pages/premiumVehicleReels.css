@@ -57,3 +57,7 @@
 .premium-reels__table th, .premium-reels__table td { text-align: left; padding: 0.5rem 0.6rem; border-bottom: 1px solid rgba(0, 0, 0, 0.08); vertical-align: top; }
 .premium-reels__row-actions { white-space: nowrap; }
 .premium-reels__row-actions .button { margin-right: 0.3rem; }
+.premium-reels__automation { margin-top: 1rem; padding: 0.8rem 1rem; border: 1px solid var(--border, #d9dee7); border-radius: 10px; display: grid; gap: 0.4rem; }
+.premium-reels__automation h3 { margin: 0; font-size: 1rem; }
+.premium-reels__automation p { margin: 0; }
+.premium-reels__automation .premium-reels__actions { display: flex; }
