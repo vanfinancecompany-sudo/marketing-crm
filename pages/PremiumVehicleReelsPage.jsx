@@ -47,7 +47,58 @@ const when = (iso) => {
   }
 };
 
-const STATUS_LABELS = { rendering: "Rendering", ready: "Ready", failed: "Failed", deleted: "Deleted" };
+const STATUS_LABELS = { rendering: "Rendering", ready: "Ready", failed: "Failed", deleted: "Deleted", scheduled: "Scheduled in Buffer", published: "Published", handoff_failed: "Buffer handoff failed", needs_review: "Photo needs review" };
+const APPROVAL_PHRASE = "APPROVE_RENT2BUY_PREMIUM_REELS";
+
+/** Rent2Buy automation: which renderer the Buffer worker uses, and what the automation has done. */
+function AutomationPanel() {
+  const [status, setStatus] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+  const load = useCallback(() => {
+    apiGet({ action: "automation-status" }).then(setStatus).catch((err) => setMessage(err.message));
+  }, []);
+  useEffect(load, [load]);
+  async function save(body) {
+    setBusy(true);
+    setMessage("");
+    try {
+      await apiPost({ action: "automation-config", ...body });
+      load();
+    } catch (err) {
+      setMessage(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  function approve() {
+    const typed = window.prompt(`Approve Rent2Buy Premium Reel publishing only after the £99 + VAT purchase-option wording has been confirmed against the contract. Type ${APPROVAL_PHRASE} to approve.`);
+    if (typed === APPROVAL_PHRASE) save({ renderer: status?.renderer, approve: true, confirm: typed });
+  }
+  if (!status) return message ? <p className="premium-reels__small">{message}</p> : null;
+  const s = status.stats || {};
+  const premium = status.renderer === "premium";
+  return (
+    <div className="premium-reels__automation">
+      <h3>Rent2Buy automation</h3>
+      <p>
+        Renderer: <strong>{premium ? "Premium Reel Engine" : "Legacy generator"}</strong>
+        {" · "}Publishing approval: <strong>{status.approved ? "approved" : "not approved"}</strong>
+        {" · "}{status.gate?.premium ? "Buffer receives premium Reels." : "Buffer receives legacy Reels."}
+      </p>
+      <p className="premium-reels__small">
+        {s.ready ?? 0} ready · {s.scheduled ?? 0} scheduled · {s.published24h ?? 0} published (24 h) · {s.rendered24h ?? 0} rendered, {s.failed24h ?? 0} failed (24 h) · {s.handoffFailures24h ?? 0} handoff problems · {s.validationFailures24h ?? 0} validation failures · {s.needsReview ?? 0} photos to review · average {s.averageRenderSeconds ?? "–"} s · {s.storedMegabytes ?? 0} MB stored
+      </p>
+      <div className="premium-reels__actions">
+        <button type="button" className="button button--ghost" disabled={busy || !premium} onClick={() => save({ renderer: "legacy" })}>Use legacy renderer</button>
+        <button type="button" className="button button--ghost" disabled={busy || premium} onClick={() => save({ renderer: "premium" })}>Use Premium Reel Engine</button>
+        {!status.approved && <button type="button" className="button button--ghost" disabled={busy} onClick={approve}>Record publishing approval…</button>}
+        {status.approved && <button type="button" className="button button--ghost" disabled={busy} onClick={() => save({ renderer: status.renderer, approve: false })}>Withdraw approval</button>}
+      </div>
+      {message && <p className="premium-reels__small" role="alert">{message}</p>}
+    </div>
+  );
+}
 
 function PremiumReelsWorkspace() {
   const [brand, setBrand] = useState("rent2buy");
@@ -119,8 +170,8 @@ function PremiumReelsWorkspace() {
     try {
       const data = await apiGet({ action: "vehicle", brand, registration });
       setVehicleCheck(data);
-      const firstGallery = (data.vehicle?.photos || []).find((photo) => photo.kind === "gallery");
-      setPhotoId(firstGallery?.id || "");
+      // The first listing photograph (banner included), as the website and legacy Reels use it.
+      setPhotoId(data.primary?.id || "");
       setDisplay({ make: data.vehicle.make, model: data.vehicle.model, derivative: data.vehicle.derivative, sizeLabel: data.vehicle.sizeLabel });
     } catch (err) {
       setError(err.message);
@@ -186,8 +237,9 @@ function PremiumReelsWorkspace() {
           </div>
         </div>
         <div className="notice-banner premium-reels__off">
-          <strong>Publishing is off.</strong> Premium Reels can be generated, previewed and downloaded for internal review only. Nothing here posts to Buffer, Facebook, Instagram or YouTube, and existing Reel schedules are unchanged.
+          <strong>Publishing is off.</strong> Reels made here are for internal review and download only. Rent2Buy automation sends premium Reels to Buffer only when the Premium Reel Engine is selected and publishing has been approved below; otherwise the legacy generator continues unchanged.
         </div>
+        {brand === "rent2buy" && <AutomationPanel />}
         <div className="premium-reels__brands" role="tablist" aria-label="Brand">
           {BRANDS.map((item) => (
             <button key={item.key} type="button" role="tab" aria-selected={brand === item.key} className={`button ${brand === item.key ? "button--primary" : "button--ghost"}`} onClick={() => setBrand(item.key)}>
@@ -281,20 +333,12 @@ function PremiumReelsWorkspace() {
               )}
 
               <h4>Photograph</h4>
-              <p className="premium-reels__small">Shown whole in the Reel (contain fit): never cropped, stretched or extended. Listing heroes carry a baked-in banner and cannot be used.</p>
+              <p className="premium-reels__small">Shown whole in the Reel (contain fit): never cropped, stretched or extended. The first listing photograph, banner included, is always used, as on the website and in legacy Reels.</p>
               <div className="premium-reels__photos">
-                {live.photos.map((photo, index) => (
-                  <button
-                    key={photo.id}
-                    type="button"
-                    className={`premium-reels__photo ${photoId === photo.id ? "is-selected" : ""}`}
-                    disabled={photo.kind !== "gallery" || rendering}
-                    onClick={() => setPhotoId(photo.id)}
-                    title={photo.kind === "gallery" ? `Gallery photo ${index + 1}` : "Listing hero (banner baked in)"}
-                  >
-                    <img src={photo.thumb} alt={photo.kind === "gallery" ? `Gallery photo ${index + 1}` : "Listing hero"} loading="lazy" />
-                    {photo.kind !== "gallery" && <span>Banner</span>}
-                  </button>
+                {live.photos.slice(0, 1).map((photo) => (
+                  <div key={photo.id} className="premium-reels__photo is-selected" title="First listing photograph (used for every Reel)">
+                    <img src={photo.thumb} alt="First listing photograph" loading="lazy" />
+                  </div>
                 ))}
               </div>
 

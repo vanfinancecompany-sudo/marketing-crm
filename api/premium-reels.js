@@ -9,7 +9,7 @@
 //                                                live vehicle facts, gallery and render checks
 //   GET  ?action=jobs&brand=rent2buy             history (newest first)
 //   GET  ?action=health                          renderer readiness (no secrets)
-//   POST {action:"render", brand, registration, photoId, expectedFingerprint, display?, force?}
+//   POST {action:"render", brand, registration, expectedFingerprint, display?, force?}  (first listing photo only)
 //   POST {action:"delete", jobId}
 //   GET  ?action=media&jobId=…&exp=…&sig=…[&download=1]
 //                                                streams a stored video; needs a signed link that
@@ -25,6 +25,8 @@ import { checkTempCleanup, startResourceProbe } from "../lib/premiumReels/resour
 import { blobConfigured, createLedger, dedupeKey, newJobId } from "../lib/premiumReels/ledger.js";
 import { brandTemplate, PREMIUM_REEL_SOURCE, renderableTemplate, templateSummaries } from "../lib/premiumReels/templates.js";
 import { fetchRent2BuyVehicle, isActiveInCrm, isAllowedPhotoUrl, listBrandStock, normaliseRegistration, priceFingerprint } from "../lib/premiumReels/stock.js";
+import { automationHandlers } from "../lib/premiumReels/automationApi.js";
+import { HANDOFF_LINK_GRACE_MS, HANDOFF_LINK_MAX_MS } from "../lib/premiumReels/automation.js";
 
 export const config = { maxDuration: 300 };
 
@@ -82,11 +84,16 @@ function displayOverrides(display, live) {
 // The Van Finance Company source is added with its approved template.
 const LIVE_CHECKS = Object.freeze({ "rent2buy-website": rent2buyLiveCheck });
 
-async function liveVehicleCheck(supabase, brand, registration) {
+async function liveVehicleCheck(supabase, brand, registration, options = {}) {
   const entry = brandTemplate(brand);
   const check = LIVE_CHECKS[entry.current?.liveSource];
   if (!check) throw new ApiError(409, `${entry.label} vehicles cannot be rendered until its template is approved.`, "template_not_ready");
-  return check(supabase, registration);
+  return check(supabase, registration, options);
+}
+
+/** The Reel's photograph: the first listing photograph, for every brand (website and legacy Reel rule). */
+export function primaryPhoto(photos) {
+  return Array.isArray(photos) && photos.length ? photos[0] : null;
 }
 
 async function rent2buyLiveCheck(supabase, registration) {
@@ -96,8 +103,8 @@ async function rent2buyLiveCheck(supabase, registration) {
   if (!vehicle.available) problems.push(`The Rent2Buy website shows ${vehicle.registration} as "${vehicle.stockStatus || "unknown"}", not available.`);
   if (!activeInCrm) problems.push(`${vehicle.registration} is not active in the CRM's Rent2Buy stock.`);
   if (!(vehicle.monthlyExVat > 0) || !(vehicle.initialExVat > 0) || !(vehicle.termMonths > 0)) problems.push("The website does not show a complete monthly rental, initial rental and term.");
-  if (!vehicle.photos.some((photo) => photo.kind === "gallery")) problems.push("No clean gallery photograph was found on the van page.");
-  return { vehicle, activeInCrm, problems, renderable: problems.length === 0, fingerprint: priceFingerprint(vehicle) };
+  if (!vehicle.photos.length) problems.push("No listing photograph was found on the van page.");
+  return { vehicle, activeInCrm, problems, renderable: problems.length === 0, fingerprint: priceFingerprint(vehicle), primary: primaryPhoto(vehicle.photos) };
 }
 
 async function downloadPhoto(url) {
@@ -111,7 +118,7 @@ async function downloadPhoto(url) {
   return buffer;
 }
 
-async function render(body, ledger, supabase) {
+async function render(body, ledger, supabase, { origin = "manual", handoffDueAt = null } = {}) {
   const brand = clean(body.brand, 20);
   const template = renderableTemplate(brand);
   const registration = normaliseRegistration(body.registration);
@@ -124,14 +131,16 @@ async function render(body, ledger, supabase) {
     throw new ApiError(409, "The price or availability changed since this vehicle was loaded. Reload it and check the new figures before rendering.", "price_changed");
   }
   const live = check.vehicle;
-  const photo = live.photos.find((item) => item.id === clean(body.photoId, 120)) || live.photos.find((item) => item.kind === "gallery");
-  if (!photo) throw new ApiError(422, "Choose a photograph from the vehicle's gallery.", "photo_missing");
-  if (photo.kind !== "gallery") throw new ApiError(422, "Listing heroes carry a baked-in banner; choose a clean gallery photograph.", "photo_listing_hero");
+  // The FIRST listing photograph, banner included, exactly as the website and legacy Reels show it.
+  // No other photograph can be chosen, manually or automatically.
+  const photo = check.primary;
+  if (!photo) throw new ApiError(422, "The listing has no photograph.", "photo_missing");
+  const photoMethod = "first_listing_photo";
 
   // 2. duplicates: the same vehicle, photo, prices and template is made once
-  const key = dedupeKey({ brand, templateId: template.id, registration, photoId: photo.id, fingerprint: check.fingerprint });
+  const key = dedupeKey({ brand, templateId: template.id, registration, photoId: photo.id, fingerprint: check.fingerprint + (origin === "manual" ? "" : `|${origin}`) });
   if (!body.force) {
-    const existing = (await ledger.listJobs({ brand, limit: 200 })).find((job) => job.dedupeKey === key && job.status === "ready" && job.output?.blobUrl);
+    const existing = (await ledger.listJobs({ brand, limit: 200 })).find((job) => job.dedupeKey === key && job.status === "ready" && job.output?.blobUrl && (job.origin || "manual") === origin);
     if (existing) return { duplicate: true, job: existing };
   }
   const jobId = newJobId(registration);
@@ -158,7 +167,9 @@ async function render(body, ledger, supabase) {
     priceFingerprint: check.fingerprint,
     checkedAt: live.checkedAt,
     sourceUrl: live.sourceUrl,
-    photo: { id: photo.id, url: photo.url },
+    photo: { id: photo.id, url: photo.url, method: photoMethod },
+    origin,
+    handoffDueAt,
     publishing: { enabled: false, published: false, blockers: template.publishBlockers },
     startedAt: new Date().toISOString(),
   };
@@ -232,7 +243,35 @@ export function signedMediaPath(jobId, { download = false, now = Date.now() } = 
   return `/api/premium-reels?${params}`;
 }
 
+// Buffer handoff links: issued only to the automation worker for a Reel it is scheduling, valid until
+// a few days after the slot (Buffer fetches the file when the post is created and again if it
+// retries). Path-style so the URL ends in .mp4; signed with a different message so a workspace link
+// can never be turned into a long-lived one.
+function handoffSignature(jobId, exp) {
+  return createHmac("sha256", mediaSigningKey()).update(`handoff|${jobId}|${exp}`).digest("base64url");
+}
+
+export function signedHandoffPath(jobId, dueAt, { now = Date.now() } = {}) {
+  const due = new Date(dueAt).getTime();
+  const expMs = Math.min((Number.isFinite(due) ? due : now) + HANDOFF_LINK_GRACE_MS, now + HANDOFF_LINK_MAX_MS);
+  const exp = Math.floor(expMs / 1000);
+  return `/api/premium-reels/media/${jobId}/${exp}/${handoffSignature(jobId, exp)}/reel.mp4`;
+}
+
+export function verifyHandoffLink(query, now = Date.now()) {
+  const jobId = clean(query.jobId, 80);
+  const exp = Number(query.exp);
+  const sig = String(query.sig || "");
+  if (!jobId || !Number.isFinite(exp) || !sig) return null;
+  if (exp * 1000 < now || exp * 1000 > now + HANDOFF_LINK_MAX_MS + 60000) return null;
+  const expected = Buffer.from(handoffSignature(jobId, exp));
+  const given = Buffer.from(sig);
+  if (expected.length !== given.length || !timingSafeEqual(expected, given)) return null;
+  return { jobId, download: false, handoff: true };
+}
+
 export function verifyMediaLink(query, now = Date.now()) {
+  if (query.handoff === "1") return verifyHandoffLink(query, now);
   const jobId = clean(query.jobId, 80);
   const exp = Number(query.exp);
   const download = query.download === "1";
@@ -261,13 +300,15 @@ async function streamMedia(request, response) {
   if (!link) return response.status(403).json({ ok: false, message: "This video link is invalid or has expired." });
   const ledger = createLedger();
   const job = await ledger.getJob(link.jobId);
-  if (!job || job.source !== PREMIUM_REEL_SOURCE || job.status !== "ready") return response.status(404).json({ ok: false, message: "Video not found." });
+  const servable = link.handoff ? ["ready", "scheduled", "published"].includes(job?.status) && job?.origin === "automation" : job?.status === "ready";
+  if (!job || job.source !== PREMIUM_REEL_SOURCE || !servable) return response.status(404).json({ ok: false, message: "Video not found." });
   const media = await ledger.openRender(job);
   if (!media) return response.status(404).json({ ok: false, message: "Video not found." });
   response.status(200);
   response.setHeader("Content-Type", "video/mp4");
   if (media.blob?.size) response.setHeader("Content-Length", String(media.blob.size));
   response.setHeader("Cache-Control", "private, no-store, max-age=0");
+  if (media.blob?.size) response.setHeader("Accept-Ranges", "none");
   response.setHeader("X-Content-Type-Options", "nosniff");
   response.setHeader("X-Robots-Tag", "noindex");
   response.setHeader("Content-Disposition", `${link.download ? "attachment" : "inline"}; filename="${job.registration}-premium-reel-${job.templateId}.mp4"`);
@@ -328,6 +369,12 @@ export default async function handler(request, response) {
       if (job.status === "rendering") throw new ApiError(409, "This job is still rendering.");
       await ledger.deleteRender(job);
       return response.status(200).json({ ok: true, jobId: job.jobId });
+    }
+    if (action.startsWith("automation-")) {
+      const handlers = automationHandlers({ render, liveVehicleCheck, ApiError, getSupabase, signedHandoffPath, ledger });
+      const run = handlers[`${request.method} ${action}`];
+      if (!run) throw new ApiError(400, "Unknown premium Reel automation action.");
+      return response.status(200).json({ ok: true, ...(await run(body, query)) });
     }
     if (action === "publish") throw new ApiError(403, "Premium Reel publishing is disabled during development and internal testing.", "publishing_disabled");
     throw new ApiError(400, "Unknown premium Reel action.");
