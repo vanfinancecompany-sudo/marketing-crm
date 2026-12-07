@@ -225,7 +225,7 @@ test("templates: both brands renderable, neither publishable", () => {
   const vfc = templateSummaries().find((t) => t.brand === "vanfinance");
   assert.equal(vfc.ready, true);
   assert.equal(vfc.copy.apr, "9.9% Representative APR.", "approved commercial wording only");
-  assert.ok(vfc.publishBlockers.some((item) => /representative APR/i.test(item)));
+  assert.ok(!vfc.publishBlockers.some((item) => /representative APR/i.test(item)), "9.9% APR confirmed by the owner");
   const t = PREMIUM_REEL_BRANDS.vanfinance.current;
   assert.equal(t.introFrames + t.masterFrames, t.totalFrames);
   assert.equal(t.totalFrames / t.fps, t.durationSeconds);

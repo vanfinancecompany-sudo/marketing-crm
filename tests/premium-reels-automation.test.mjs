@@ -10,7 +10,10 @@ import {
   READY_MAX_AGE_MS,
   usableReadyJobs,
 } from "../lib/premiumReels/automation.js";
-import { DEFAULT_BUFFER_AUTOMATION_CONFIG, normalizeBufferAutomationConfig } from "../lib/bufferAutomation.js";
+import { DEFAULT_BUFFER_AUTOMATION_CONFIG, extractBufferRegistration, normalizeBufferAutomationConfig } from "../lib/bufferAutomation.js";
+import { buildPremiumVanFinanceReelCaption, VFC_PREMIUM_REEL_APR, VFC_PREMIUM_REEL_SMALL_PRINT_TAIL } from "../lib/facebookAutomationContent.js";
+import { buildInstagramMirrorCaption } from "../lib/bufferInstagramMirror.js";
+import { PREMIUM_REEL_BRANDS } from "../lib/premiumReels/templates.js";
 
 process.env.MARKETING_CUSTOMER_DATABASE_API_KEY ||= "test-access-key";
 const { primaryPhoto, signedHandoffPath, signedMediaPath, verifyMediaLink } = await import("../api/premium-reels.js");
@@ -106,6 +109,39 @@ test("Buffer handoff links: path-style .mp4, valid until after the slot, not for
   assert.equal(verifyMediaLink({ jobId: m[1], exp: ws.get("exp"), sig: ws.get("sig"), handoff: "1" }, now), null);
   // and a handoff signature cannot be used as a workspace link
   assert.equal(verifyMediaLink({ jobId: m[1], exp: m[2], sig: m[3] }, now), null);
+});
+
+test("VFC: every Reel slot uses the engine when approved; legacy is the emergency fallback only", () => {
+  const worker = readFileSync(new URL("../api/buffer-facebook-automation-worker.js", import.meta.url), "utf8");
+  const start = worker.indexOf("async function createNextReel(");
+  const body = worker.slice(start, worker.indexOf("\nasync function ", start + 10));
+  const gate = body.indexOf("premiumAutomationGate(automationConfig, premiumBrand).premium");
+  const fallback = body.indexOf("using the legacy generator");
+  assert.ok(gate > 0 && fallback > gate, "premium first, legacy after an engine failure");
+  // no slot parity rule decides the renderer any more (the poor-credit check below the gate is the legacy fallback's own)
+  assert.doesNotMatch(body.slice(0, gate), /isVanFinancePoorCreditReelSlot|premiumSlot/);
+  assert.match(worker, /brand === "vanfinance"\s*\? buildPremiumVanFinanceReelCaption\(/);
+});
+
+test("VFC premium caption repeats the video's figures and disclosures; Buffer and Instagram still read it", () => {
+  const premiumVehicle = { make: "Ford", model: "Transit Custom", derivative: "2.0 300 EcoBlue Limited Panel Van L2 H1", year: "2024/74", mileage: "45,000 miles", transmission: "Manual", fuel: "Diesel", retail: "£19,495", vat: "plus", monthly: "£410", example: { termMonths: 60, deposit: "£3,899", totalPayable: "£28,451.90" } };
+  const caption = buildPremiumVanFinanceReelCaption({ premiumVehicle, registration: "CK74 XVB", title: "Ford Transit Custom" });
+  assert.match(caption, /^DEPOSITS FROM £99 \| FREE UK DELIVERY\n/);
+  assert.match(caption, /RETAIL PRICE: £19,495 \+ VAT\nFINANCE FROM: £410\/mo/);
+  // the opening's own small print, word for word
+  const t = PREMIUM_REEL_BRANDS.vanfinance.current;
+  assert.equal(VFC_PREMIUM_REEL_APR, t.copy.apr);
+  assert.equal(VFC_PREMIUM_REEL_SMALL_PRINT_TAIL, t.copy.smallPrintTail);
+  assert.ok(caption.includes(`${t.copy.apr} Example: HP over 60 months, £3,899 deposit, total payable £28,451.90. ${t.copy.smallPrintTail}`));
+  assert.match(caption, /FRN 673442/);
+  assert.doesNotMatch(caption, /GOOD OR POOR CREDIT|declined elsewhere|200\+ vans|Finance the VAT/i, "no legacy hooks the video does not make");
+  assert.ok(caption.endsWith("https://www.vanfinancecompany.co.uk/vans/ck74xvb"));
+  assert.equal(extractBufferRegistration(caption), "CK74XVB", "rotation and mirror keys still find the van");
+  const mirror = buildInstagramMirrorCaption(caption);
+  assert.doesNotMatch(mirror, /https?:\/\//);
+  assert.match(mirror, /VIEW THIS VAN & APPLY: VANFINANCECOMPANY\.CO\.UK$/);
+  const noVat = buildPremiumVanFinanceReelCaption({ premiumVehicle: { ...premiumVehicle, retail: "£23,995", vat: "none" }, registration: "WP72PUV" });
+  assert.match(noVat, /RETAIL PRICE: £23,995 \(No VAT\)/);
 });
 
 test("vercel.json routes handoff links to the engine before the API catch-all; crons unchanged", () => {

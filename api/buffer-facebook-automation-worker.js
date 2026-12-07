@@ -43,6 +43,7 @@ import {
   buildAutomatedFacebookCaption,
   buildAutomatedReelCaption,
   buildGoogleBusinessCaption,
+  buildPremiumVanFinanceReelCaption,
 } from "../lib/facebookAutomationContent.js";
 import {
   mapFinanceVehicleRow,
@@ -825,13 +826,16 @@ async function createPremiumReel({ request, posts, productKey, slotInfo, exclude
   } catch {
     captionVehicle = null;
   }
-  const text = buildAutomatedReelCaption({
-    productKey,
-    vehicle: captionVehicle,
-    registration: reel.registration,
-    title: reel.title,
-    slotIndex: slotInfo.existing,
-  });
+  // VFC premium Reels: the caption repeats the video's own figures and disclosures (no legacy hooks).
+  const text = brand === "vanfinance"
+    ? buildPremiumVanFinanceReelCaption({ premiumVehicle: reel.vehicle, registration: reel.registration, title: reel.title })
+    : buildAutomatedReelCaption({
+      productKey,
+      vehicle: captionVehicle,
+      registration: reel.registration,
+      title: reel.title,
+      slotIndex: slotInfo.existing,
+    });
   let post;
   try {
     post = await createBufferScheduledPost({
@@ -928,15 +932,11 @@ async function createNextReel({ request, supabase, posts, automationConfig, prod
     || Boolean(findVehicleByRegistration(activeRent2BuyStock, registration));
   // An already-rendered Reel may have a legacy opener. Render the designated
   // poor-credit slots fresh so the visible first frame always matches its caption.
-  // Rent2Buy with the Premium Reel Engine selected and approved: the engine supplies the video for
-  // this same slot, vehicle rotation and caption. An engine failure falls back to the legacy
-  // generator below, so the schedule is never left short.
-  // Van Finance Company's designated poor-credit slots keep the legacy generator, whose opener matches
-  // that caption.
+  // Rent2Buy and Van Finance Company with the Premium Reel Engine selected and approved: the engine
+  // supplies the video for every Reel slot, with the same schedule and vehicle rotation. The legacy
+  // generator below is the emergency fallback only (engine failure), so the schedule is never left short.
   const premiumBrand = PREMIUM_BRANDS[productKey];
-  const premiumSlot = premiumBrand === "rent2buy"
-    || (premiumBrand === "vanfinance" && !isVanFinancePoorCreditReelSlot(productKey, slotInfo.existing));
-  if (premiumBrand && premiumSlot && premiumAutomationGate(automationConfig, premiumBrand).premium) {
+  if (premiumBrand && premiumAutomationGate(automationConfig, premiumBrand).premium) {
     const premium = await safeStep(`${productKey} premium Reel`, () => createPremiumReel({
       request, posts, productKey, slotInfo, excluded, stillAdvertised, supabase, premiumBudget,
     }));
