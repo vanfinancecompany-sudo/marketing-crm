@@ -177,14 +177,14 @@ function PremiumReelsWorkspace() {
     setResult(null);
     setError("");
     setNotice("");
-    if (brand !== "rent2buy") return;
+    if (!template?.ready) return;
     setVehicleLoading(true);
     try {
       const data = await apiGet({ action: "vehicle", brand, registration });
       setVehicleCheck(data);
       // The first listing photograph (banner included), as the website and legacy Reels use it.
       setPhotoId(data.primary?.id || "");
-      setDisplay({ make: data.vehicle.make, model: data.vehicle.model, derivative: data.vehicle.derivative, sizeLabel: data.vehicle.sizeLabel });
+      setDisplay({ make: data.vehicle.make, model: data.vehicle.model, derivative: data.vehicle.derivative || "", sizeLabel: data.vehicle.sizeLabel || "" });
     } catch (err) {
       setError(err.message);
     } finally {
@@ -249,7 +249,7 @@ function PremiumReelsWorkspace() {
           </div>
         </div>
         <div className="notice-banner premium-reels__off">
-          <strong>Publishing is off.</strong> Reels made here are for internal review and download only. Rent2Buy automation sends premium Reels to Buffer only when the Premium Reel Engine is selected and publishing has been approved below; otherwise the legacy generator continues unchanged.
+          <strong>Publishing is off.</strong> Reels made here are for internal review and download only. Each brand's automation sends premium Reels to Buffer only when its Premium Reel Engine is selected and its publishing has been approved below; otherwise the legacy generator continues unchanged.
         </div>
         {AUTOMATION_COPY[brand] && <AutomationPanel key={brand} brand={brand} />}
         <div className="premium-reels__brands" role="tablist" aria-label="Brand">
@@ -370,11 +370,11 @@ function PremiumReelsWorkspace() {
                   ["make", "Make", 30],
                   ["model", "Model", 24],
                   ["derivative", "Derivative", 60],
-                  ["sizeLabel", "Size label", 24],
+                  ...(brand === "rent2buy" ? [["sizeLabel", "Size label", 24]] : []),
                 ].map(([field, label, max]) => (
                   <label key={field} className="field">
                     <span className="field__label">{label}</span>
-                    <input className="field__input" value={display[field]} maxLength={max} disabled={rendering} onChange={(event) => setDisplay((prev) => ({ ...prev, [field]: event.target.value }))} />
+                    <input className="field__input" value={display[field] || ""} maxLength={max} disabled={rendering} onChange={(event) => setDisplay((prev) => ({ ...prev, [field]: event.target.value }))} />
                   </label>
                 ))}
               </div>
@@ -386,7 +386,7 @@ function PremiumReelsWorkspace() {
                 {result && !rendering && (
                   <button type="button" className="button button--ghost" onClick={() => generate(true)}>Render again</button>
                 )}
-                <span className="premium-reels__small">{rendering ? "Rendering the 5 s opening and joining it to the master. This usually takes one to two minutes; keep this page open." : "Typical time: 1–2 minutes."}</span>
+                <span className="premium-reels__small">{rendering ? "Rendering the vehicle opening and joining it to the master. This usually takes one to two minutes; keep this page open." : "Typical time: 1–2 minutes."}</span>
               </div>
             </>
           )}
@@ -424,7 +424,7 @@ function PremiumReelsWorkspace() {
               <tr>
                 <th>Started</th>
                 <th>Vehicle</th>
-                <th>Prices (ex VAT)</th>
+                <th>Prices</th>
                 <th>Template</th>
                 <th>Status</th>
                 <th>Processing</th>
@@ -437,7 +437,7 @@ function PremiumReelsWorkspace() {
                 <tr key={job.jobId}>
                   <td>{when(job.startedAt)}</td>
                   <td><strong>{job.plate}</strong><br /><span className="premium-reels__small">{[job.vehicle?.make, job.vehicle?.model].filter(Boolean).join(" ")}</span></td>
-                  <td>{gbp(job.vehicle?.monthlyExVat)} pm · {gbp(job.vehicle?.initialExVat)} initial</td>
+                  <td>{job.brand === "vanfinance" ? `${job.vehicle?.retail || "—"}${job.vehicle?.vat === "plus" ? " + VAT" : ""} · ${job.vehicle?.monthly || "—"}/mo` : `${gbp(job.vehicle?.monthlyExVat)} pm · ${gbp(job.vehicle?.initialExVat)} initial (ex VAT)`}</td>
                   <td>{job.templateId} v{job.templateVersion}</td>
                   <td><span className={`status-pill premium-reels__pill premium-reels__pill--${job.status}`}>{STATUS_LABELS[job.status] || job.status}</span></td>
                   <td>{seconds(job.processingMs)}</td>
