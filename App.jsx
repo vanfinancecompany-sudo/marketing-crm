@@ -67,6 +67,7 @@ import VanscoStockWatchPage from "./pages/VanscoStockWatchPage.jsx";
 import VanscoGoogleVehicleAdsPage from "./pages/VanscoGoogleVehicleAdsPage.jsx";
 import ReelFactoryPage from "./pages/ReelFactoryPage.jsx";
 import PremiumReelStudioBetaPage from "./pages/PremiumReelStudioBetaPage.jsx";
+import PremiumVehicleReelsPage from "./pages/PremiumVehicleReelsPage.jsx";
 import ReelLabBetaPage from "./pages/ReelLabBetaPage.jsx";
 import YouTubeGeneratorPage from "./pages/YouTubeGeneratorPage.jsx";
 import CreativeLibraryPage from "./pages/CreativeLibraryPage.jsx";
@@ -477,6 +478,7 @@ const VIEW_PATHS = {
   "Vansco Google Vehicle Ads": "/vansco-google-vehicle-ads",
   "Reel Factory": "/reel-factory",
   "Premium Reel Studio": "/premium-reel-studio",
+  "Premium Vehicle Reels": "/premium-vehicle-reels",
   "Reel Lab Beta": "/reel-lab",
   "YouTube Generator": "/youtube-generator",
   "Creative Library": "/creative-library",
@@ -510,6 +512,7 @@ function viewFromPath() {
   if (path === "/premium-reel-studio" || path === "/reel-studio-beta" || path === "/premium-reels") {
     return "Premium Reel Studio";
   }
+  if (path === "/premium-vehicle-reels") return "Premium Vehicle Reels";
   if (path === "/reel-lab") return "Reel Lab Beta";
   if (path === "/youtube-generator" || path === "/youtube-shorts-beta") return "YouTube Generator";
   if (path === "/creative-library") return "Creative Library";
@@ -2820,6 +2823,8 @@ async function handleClearTodayReels() {
             onReelDownloadComplete={handleReelDownloadComplete}
           />
         );
+      case "Premium Vehicle Reels":
+        return <PremiumVehicleReelsPage />;
       case "Premium Reel Studio":
         return (
           <PremiumReelStudioBetaPage
