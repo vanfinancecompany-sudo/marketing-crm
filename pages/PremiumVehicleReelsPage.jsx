@@ -333,20 +333,12 @@ function PremiumReelsWorkspace() {
               )}
 
               <h4>Photograph</h4>
-              <p className="premium-reels__small">Shown whole in the Reel (contain fit): never cropped, stretched or extended. The first listing photograph, banner included, is used by default, as on the website and in legacy Reels.</p>
+              <p className="premium-reels__small">Shown whole in the Reel (contain fit): never cropped, stretched or extended. The first listing photograph, banner included, is always used, as on the website and in legacy Reels.</p>
               <div className="premium-reels__photos">
-                {live.photos.map((photo, index) => (
-                  <button
-                    key={photo.id}
-                    type="button"
-                    className={`premium-reels__photo ${photoId === photo.id ? "is-selected" : ""}`}
-                    disabled={rendering}
-                    onClick={() => setPhotoId(photo.id)}
-                    title={photo.kind === "gallery" ? `Gallery photo ${index + 1}` : "Listing hero (banner baked in)"}
-                  >
-                    <img src={photo.thumb} alt={photo.kind === "gallery" ? `Gallery photo ${index + 1}` : "Listing hero"} loading="lazy" />
-                    {photo.kind !== "gallery" && <span>Banner</span>}
-                  </button>
+                {live.photos.slice(0, 1).map((photo) => (
+                  <div key={photo.id} className="premium-reels__photo is-selected" title="First listing photograph (used for every Reel)">
+                    <img src={photo.thumb} alt="First listing photograph" loading="lazy" />
+                  </div>
                 ))}
               </div>
 

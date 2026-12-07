@@ -9,7 +9,7 @@
 //                                                live vehicle facts, gallery and render checks
 //   GET  ?action=jobs&brand=rent2buy             history (newest first)
 //   GET  ?action=health                          renderer readiness (no secrets)
-//   POST {action:"render", brand, registration, photoId, expectedFingerprint, display?, force?}
+//   POST {action:"render", brand, registration, expectedFingerprint, display?, force?}  (first listing photo only)
 //   POST {action:"delete", jobId}
 //   GET  ?action=media&jobId=…&exp=…&sig=…[&download=1]
 //                                                streams a stored video; needs a signed link that
@@ -132,11 +132,10 @@ async function render(body, ledger, supabase, { origin = "manual", handoffDueAt 
   }
   const live = check.vehicle;
   // The FIRST listing photograph, banner included, exactly as the website and legacy Reels show it.
-  // Another photograph is used only when a person chooses it in the workspace.
-  const requested = origin === "manual" ? clean(body.photoId, 120) : "";
-  const photo = requested ? live.photos.find((item) => item.id === requested) : check.primary;
-  if (!photo) throw new ApiError(422, requested ? "Choose a photograph from the vehicle's listing." : "The listing has no photograph.", "photo_missing");
-  const photoMethod = check.primary && photo.id === check.primary.id ? "first_listing_photo" : "chosen_in_workspace";
+  // No other photograph can be chosen, manually or automatically.
+  const photo = check.primary;
+  if (!photo) throw new ApiError(422, "The listing has no photograph.", "photo_missing");
+  const photoMethod = "first_listing_photo";
 
   // 2. duplicates: the same vehicle, photo, prices and template is made once
   const key = dedupeKey({ brand, templateId: template.id, registration, photoId: photo.id, fingerprint: check.fingerprint + (origin === "manual" ? "" : `|${origin}`) });
