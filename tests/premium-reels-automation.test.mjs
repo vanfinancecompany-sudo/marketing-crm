@@ -1,8 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import ffmpegPath from "ffmpeg-static";
-import { matchScore, resolvePrimaryPhoto, MATCH_MIN_SCORE } from "../lib/premiumReels/primaryPhoto.js";
 import {
   automationStats,
   classifyScheduledJobs,
@@ -15,78 +13,14 @@ import {
 import { DEFAULT_BUFFER_AUTOMATION_CONFIG, normalizeBufferAutomationConfig } from "../lib/bufferAutomation.js";
 
 process.env.MARKETING_CUSTOMER_DATABASE_API_KEY ||= "test-access-key";
-const { signedHandoffPath, signedMediaPath, verifyMediaLink } = await import("../api/premium-reels.js");
+const { primaryPhoto, signedHandoffPath, signedMediaPath, verifyMediaLink } = await import("../api/premium-reels.js");
 
-// A textured synthetic "photograph" and crops of it, to test the clean-original matcher.
-function scene(width, height, seed) {
-  // smoothed seeded noise: structured like a photograph, unrelated between seeds
-  let state = (seed * 2654435761) >>> 0;
-  const rand = () => (state = (state * 1664525 + 1013904223) >>> 0) / 4294967296;
-  const raw = Array.from({ length: width * height }, () => rand() * 255);
-  const pixels = Buffer.alloc(width * height);
-  for (let y = 0; y < height; y += 1) {
-    for (let x = 0; x < width; x += 1) {
-      let sum = 0;
-      let n = 0;
-      for (let dy = -2; dy <= 2; dy += 1) {
-        for (let dx = -2; dx <= 2; dx += 1) {
-          const yy = y + dy;
-          const xx = x + dx;
-          if (yy >= 0 && yy < height && xx >= 0 && xx < width) { sum += raw[yy * width + xx]; n += 1; }
-        }
-      }
-      pixels[y * width + x] = Math.round(sum / n);
-    }
-  }
-  return { width, height, pixels };
-}
-function crop(image, x0, y0, w, h) {
-  const pixels = Buffer.alloc(w * h);
-  for (let y = 0; y < h; y += 1) image.pixels.copy(pixels, y * w, (y0 + y) * image.width + x0, (y0 + y) * image.width + x0 + w);
-  return { width: w, height: h, pixels };
-}
-
-test("the matcher finds the gallery photograph a listing hero was cropped from", () => {
-  const original = scene(64, 48, 3);
-  const other = scene(64, 48, 5);
-  const hero = crop(original, 4, 2, 52, 36);
-  const own = matchScore(hero, original);
-  const wrong = matchScore(hero, other);
-  assert.ok(own.score > 0.95, `own score ${own.score}`);
-  assert.ok(wrong.score < MATCH_MIN_SCORE, `other score ${wrong.score}`);
-});
-
-test("a clean first photograph is used as is; no photographs means review, never a substitute", async () => {
-  const first = { id: "a~mv2.jpeg", kind: "gallery", url: "https://static.wixstatic.com/media/a~mv2.jpeg" };
-  const second = { id: "b~mv2.jpeg", kind: "gallery", url: "https://static.wixstatic.com/media/b~mv2.jpeg" };
-  const fetchBuffer = () => { throw new Error("should not download"); };
-  assert.equal((await resolvePrimaryPhoto([first, second], { fetchBuffer, ffmpegPath })).photo.id, first.id);
-  assert.equal((await resolvePrimaryPhoto([], { fetchBuffer, ffmpegPath })).status, "needs_review");
-  const hero = { id: "h~mv2.png", kind: "listing_hero", url: "https://static.wixstatic.com/media/h~mv2.png" };
-  const onlyHero = await resolvePrimaryPhoto([hero], { fetchBuffer, ffmpegPath });
-  assert.equal(onlyHero.status, "needs_review");
-  assert.equal(onlyHero.photo, undefined);
-});
-
-test("an unmatched listing hero is flagged for review instead of using the second photograph", async () => {
-  // Distinct synthetic images, decoded through the real ffmpeg as PGM.
-  const images = new Map([["h", scene(160, 120, 2)], ["x", scene(160, 120, 7)], ["y", scene(160, 120, 11)]]);
-  const toPgm = (img) => Buffer.concat([Buffer.from(`P5\n${img.width} ${img.height}\n255\n`), img.pixels]);
-  const fetchBuffer = async (url) => toPgm(images.get(url.match(/media\/(\w)/)[1]));
-  const photos = [
-    { id: "h~mv2.png", kind: "listing_hero", url: "https://static.wixstatic.com/media/h~mv2.png" },
-    { id: "x~mv2.jpeg", kind: "gallery", url: "https://static.wixstatic.com/media/x~mv2.jpeg" },
-    { id: "y~mv2.jpeg", kind: "gallery", url: "https://static.wixstatic.com/media/y~mv2.jpeg" },
-  ];
-  const result = await resolvePrimaryPhoto(photos, { fetchBuffer, ffmpegPath });
-  assert.equal(result.status, "needs_review");
-  assert.equal(result.photo, undefined);
-
-  images.set("y", scene(160, 120, 2)); // now the third photograph is the hero's original
-  const matched = await resolvePrimaryPhoto(photos, { fetchBuffer, ffmpegPath });
-  assert.equal(matched.status, "resolved");
-  assert.equal(matched.photo.id, "y~mv2.jpeg");
-  assert.equal(matched.method, "clean_original_of_listing_hero");
+test("the Reel photograph is the FIRST listing photograph, banner included (website and legacy rule)", () => {
+  const hero = { id: "h~mv2.png", kind: "listing_hero" };
+  const gallery = { id: "g~mv2.jpeg", kind: "gallery" };
+  assert.equal(primaryPhoto([hero, gallery]), hero);
+  assert.equal(primaryPhoto([gallery, hero]), gallery);
+  assert.equal(primaryPhoto([]), null);
 });
 
 test("premium automation needs both the premium renderer and the recorded approval; legacy by default", () => {

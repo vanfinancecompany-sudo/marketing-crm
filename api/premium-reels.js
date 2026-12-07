@@ -25,7 +25,6 @@ import { checkTempCleanup, startResourceProbe } from "../lib/premiumReels/resour
 import { blobConfigured, createLedger, dedupeKey, newJobId } from "../lib/premiumReels/ledger.js";
 import { brandTemplate, PREMIUM_REEL_SOURCE, renderableTemplate, templateSummaries } from "../lib/premiumReels/templates.js";
 import { fetchRent2BuyVehicle, isActiveInCrm, isAllowedPhotoUrl, listBrandStock, normaliseRegistration, priceFingerprint } from "../lib/premiumReels/stock.js";
-import { loadDealerKitOriginals, resolvePrimaryPhoto } from "../lib/premiumReels/primaryPhoto.js";
 import { automationHandlers } from "../lib/premiumReels/automationApi.js";
 import { HANDOFF_LINK_GRACE_MS, HANDOFF_LINK_MAX_MS } from "../lib/premiumReels/automation.js";
 
@@ -92,33 +91,20 @@ async function liveVehicleCheck(supabase, brand, registration, options = {}) {
   return check(supabase, registration, options);
 }
 
-async function fetchPhotoBuffer(url) {
-  return downloadPhoto(url);
+/** The Reel's photograph: the first listing photograph, for every brand (website and legacy Reel rule). */
+export function primaryPhoto(photos) {
+  return Array.isArray(photos) && photos.length ? photos[0] : null;
 }
 
-/** The main listing photograph, or the clean original it was made from; never a substitute. */
-async function primaryPhotoFor(supabase, vehicle) {
-  try {
-    const first = await resolvePrimaryPhoto(vehicle.photos, { fetchBuffer: fetchPhotoBuffer, ffmpegPath });
-    if (first.status === "resolved") return first;
-    const originals = await loadDealerKitOriginals(supabase, vehicle.registration).catch(() => []);
-    if (!originals.length) return first;
-    return await resolvePrimaryPhoto(vehicle.photos, { fetchBuffer: fetchPhotoBuffer, ffmpegPath, originals });
-  } catch (error) {
-    return { status: "needs_review", reason: `The main listing photograph could not be checked: ${error?.message || "unknown error"}` };
-  }
-}
-
-async function rent2buyLiveCheck(supabase, registration, { withPrimary = false } = {}) {
+async function rent2buyLiveCheck(supabase, registration) {
   const vehicle = await fetchRent2BuyVehicle(registration);
   const activeInCrm = await isActiveInCrm(supabase, vehicle.registration);
   const problems = [];
   if (!vehicle.available) problems.push(`The Rent2Buy website shows ${vehicle.registration} as "${vehicle.stockStatus || "unknown"}", not available.`);
   if (!activeInCrm) problems.push(`${vehicle.registration} is not active in the CRM's Rent2Buy stock.`);
   if (!(vehicle.monthlyExVat > 0) || !(vehicle.initialExVat > 0) || !(vehicle.termMonths > 0)) problems.push("The website does not show a complete monthly rental, initial rental and term.");
-  if (!vehicle.photos.some((photo) => photo.kind === "gallery")) problems.push("No clean gallery photograph was found on the van page.");
-  const primary = withPrimary && problems.length === 0 ? await primaryPhotoFor(supabase, vehicle) : null;
-  return { vehicle, activeInCrm, problems, renderable: problems.length === 0, fingerprint: priceFingerprint(vehicle), primary };
+  if (!vehicle.photos.length) problems.push("No listing photograph was found on the van page.");
+  return { vehicle, activeInCrm, problems, renderable: problems.length === 0, fingerprint: priceFingerprint(vehicle), primary: primaryPhoto(vehicle.photos) };
 }
 
 async function downloadPhoto(url) {
@@ -139,24 +125,18 @@ async function render(body, ledger, supabase, { origin = "manual", handoffDueAt 
   if (!registration) throw new ApiError(400, "A registration is required.");
 
   // 1. availability and prices, live, before anything is rendered
-  const check = await liveVehicleCheck(supabase, brand, registration, { withPrimary: true });
+  const check = await liveVehicleCheck(supabase, brand, registration);
   if (!check.renderable) throw new ApiError(409, check.problems.join(" "), "not_renderable");
   if (body.expectedFingerprint && body.expectedFingerprint !== check.fingerprint) {
     throw new ApiError(409, "The price or availability changed since this vehicle was loaded. Reload it and check the new figures before rendering.", "price_changed");
   }
   const live = check.vehicle;
-  // The main listing photograph (or its clean original) is the default. Another photograph is used
-  // only when a person chooses it in the workspace; automation never substitutes one.
-  const primaryPhoto = check.primary?.status === "resolved" ? check.primary.photo : null;
-  const choices = primaryPhoto ? [primaryPhoto, ...live.photos] : live.photos;
+  // The FIRST listing photograph, banner included, exactly as the website and legacy Reels show it.
+  // Another photograph is used only when a person chooses it in the workspace.
   const requested = origin === "manual" ? clean(body.photoId, 120) : "";
-  const photo = requested ? choices.find((item) => item.id === requested) : primaryPhoto;
-  if (!photo) {
-    if (requested) throw new ApiError(422, "Choose a photograph from the vehicle's gallery.", "photo_missing");
-    throw Object.assign(new ApiError(422, check.primary?.reason || "The main listing photograph needs review.", "primary_needs_review"), { primary: check.primary });
-  }
-  if (photo.kind !== "gallery") throw new ApiError(422, "Listing heroes carry a baked-in banner; choose a clean gallery photograph.", "photo_listing_hero");
-  const photoMethod = primaryPhoto && photo.id === primaryPhoto.id ? check.primary.method : "chosen_in_workspace";
+  const photo = requested ? live.photos.find((item) => item.id === requested) : check.primary;
+  if (!photo) throw new ApiError(422, requested ? "Choose a photograph from the vehicle's listing." : "The listing has no photograph.", "photo_missing");
+  const photoMethod = check.primary && photo.id === check.primary.id ? "first_listing_photo" : "chosen_in_workspace";
 
   // 2. duplicates: the same vehicle, photo, prices and template is made once
   const key = dedupeKey({ brand, templateId: template.id, registration, photoId: photo.id, fingerprint: check.fingerprint + (origin === "manual" ? "" : `|${origin}`) });
@@ -188,7 +168,7 @@ async function render(body, ledger, supabase, { origin = "manual", handoffDueAt 
     priceFingerprint: check.fingerprint,
     checkedAt: live.checkedAt,
     sourceUrl: live.sourceUrl,
-    photo: { id: photo.id, url: photo.url, method: photoMethod, matchScore: photoMethod === "clean_original_of_listing_hero" ? check.primary.score : null, heroId: check.primary?.heroId || null },
+    photo: { id: photo.id, url: photo.url, method: photoMethod },
     origin,
     handoffDueAt,
     publishing: { enabled: false, published: false, blockers: template.publishBlockers },
@@ -371,7 +351,7 @@ export default async function handler(request, response) {
     if (request.method === "GET" && action === "vehicle") {
       const brand = clean(query.brand, 20);
       brandTemplate(brand);
-      const check = await liveVehicleCheck(getSupabase(), brand, query.registration, { withPrimary: true });
+      const check = await liveVehicleCheck(getSupabase(), brand, query.registration);
       return response.status(200).json({ ok: true, ...check });
     }
     if (request.method === "GET" && action === "jobs") {

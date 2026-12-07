@@ -170,8 +170,8 @@ function PremiumReelsWorkspace() {
     try {
       const data = await apiGet({ action: "vehicle", brand, registration });
       setVehicleCheck(data);
-      // The main listing photograph (or its clean original) by default; never a silent substitute.
-      setPhotoId(data.primary?.status === "resolved" ? data.primary.photo.id : "");
+      // The first listing photograph (banner included), as the website and legacy Reels use it.
+      setPhotoId(data.primary?.id || "");
       setDisplay({ make: data.vehicle.make, model: data.vehicle.model, derivative: data.vehicle.derivative, sizeLabel: data.vehicle.sizeLabel });
     } catch (err) {
       setError(err.message);
@@ -333,26 +333,19 @@ function PremiumReelsWorkspace() {
               )}
 
               <h4>Photograph</h4>
-              <p className="premium-reels__small">Shown whole in the Reel (contain fit): never cropped, stretched or extended. The main listing photograph is used by default; its clean original is recovered from behind the Rent2Buy banner.</p>
-              {vehicleCheck.primary?.status === "resolved" && (
-                <p className="premium-reels__small">Primary photograph: {vehicleCheck.primary.method === "first_photo_clean" ? "the first listing photograph." : `the clean original of the main listing photograph (match ${vehicleCheck.primary.score}).`}</p>
-              )}
-              {vehicleCheck.primary?.status === "needs_review" && (
-                <div className="notice-banner notice-banner--error" role="alert">Primary photograph needs review: {vehicleCheck.primary.reason}</div>
-              )}
+              <p className="premium-reels__small">Shown whole in the Reel (contain fit): never cropped, stretched or extended. The first listing photograph, banner included, is used by default, as on the website and in legacy Reels.</p>
               <div className="premium-reels__photos">
-                {[...(vehicleCheck.primary?.status === "resolved" && !live.photos.some((photo) => photo.id === vehicleCheck.primary.photo.id) ? [vehicleCheck.primary.photo] : []), ...live.photos].map((photo, index) => (
+                {live.photos.map((photo, index) => (
                   <button
                     key={photo.id}
                     type="button"
                     className={`premium-reels__photo ${photoId === photo.id ? "is-selected" : ""}`}
-                    disabled={photo.kind !== "gallery" || rendering}
+                    disabled={rendering}
                     onClick={() => setPhotoId(photo.id)}
                     title={photo.kind === "gallery" ? `Gallery photo ${index + 1}` : "Listing hero (banner baked in)"}
                   >
                     <img src={photo.thumb} alt={photo.kind === "gallery" ? `Gallery photo ${index + 1}` : "Listing hero"} loading="lazy" />
                     {photo.kind !== "gallery" && <span>Banner</span>}
-                    {vehicleCheck.primary?.photo?.id === photo.id && <span>Primary</span>}
                   </button>
                 ))}
               </div>
