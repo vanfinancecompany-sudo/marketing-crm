@@ -793,19 +793,25 @@ async function generateOneReel(request, productKey, dateKey, packIndex, excluded
   };
 }
 
-async function premiumCandidates(request, advertised) {
+// The worker's product keys and the Premium Reel Engine's brand names.
+const PREMIUM_BRANDS = Object.freeze({ rent2buy: "rent2buy", vanFinance: "vanfinance" });
+
+async function premiumCandidates(request, advertised, brand = "rent2buy") {
   const feed = await internalJson(request, "/api/youtube-daily-batch", { action: "candidates" });
-  return (Array.isArray(feed?.rent2buy) ? feed.rent2buy : [])
+  const list = brand === "vanfinance" ? feed?.finance : feed?.rent2buy;
+  return (Array.isArray(list) ? list : [])
     .map((item) => normalizeReg(item?.registration))
     .filter((registration) => registration && advertised(registration));
 }
 
 async function createPremiumReel({ request, posts, productKey, slotInfo, excluded, stillAdvertised, supabase, premiumBudget }) {
-  const candidates = await premiumCandidates(request, stillAdvertised);
+  const brand = PREMIUM_BRANDS[productKey];
+  const candidates = await premiumCandidates(request, stillAdvertised, brand);
   const allowRender = Boolean(premiumBudget && premiumBudget.remaining > 0);
   if (allowRender) premiumBudget.remaining -= 1;
   const result = await internalJson(request, "/api/premium-reels", {
     action: "automation-reel",
+    brand,
     candidates,
     excluded,
     dueAt: slotInfo.slot.dueAt,
@@ -836,16 +842,17 @@ async function createPremiumReel({ request, posts, productKey, slotInfo, exclude
       dueAt: slotInfo.slot.dueAt,
     });
   } catch (error) {
-    await internalJson(request, "/api/premium-reels", { action: "automation-release", jobId: reel.jobId, error: errorText(error) }).catch(() => {});
+    await internalJson(request, "/api/premium-reels", { action: "automation-release", brand, jobId: reel.jobId, error: errorText(error) }).catch(() => {});
     throw error;
   }
   posts.unshift(post);
   await internalJson(request, "/api/premium-reels", {
     action: "automation-handoff",
+    brand,
     jobId: reel.jobId,
     bufferPostId: post.id,
     dueAt: post.dueAt || slotInfo.slot.dueAt,
-    channelId: BUFFER_FACEBOOK_CHANNELS["Rent2Buy Facebook"],
+    channelId: channelForProduct(productKey),
   }).catch((error) => console.error("[buffer-facebook-automation] premium handoff record failed", { message: errorText(error) }));
   return {
     created: true,
@@ -864,33 +871,34 @@ async function createPremiumReel({ request, posts, productKey, slotInfo, exclude
  * Premium Reel upkeep each run: reconcile handed-off Reels with Buffer, withdraw any due soon whose
  * van has sold or been repriced, and ask the engine to render the next Reels ahead of the schedule.
  */
-async function maintainPremiumReels({ request, supabase, posts, dateKey, now }) {
-  const channelId = BUFFER_FACEBOOK_CHANNELS["Rent2Buy Facebook"];
-  const rent2buyPosts = posts
+async function maintainPremiumReels({ request, supabase, posts, dateKey, now, productKey = "rent2buy" }) {
+  const brand = PREMIUM_BRANDS[productKey];
+  const channelId = channelForProduct(productKey);
+  const brandPosts = posts
     .filter((post) => post?.channelId === channelId && bufferPostMediaKind(post) === "video")
     .map((post) => ({ id: post.id, status: post.status, dueAt: post.dueAt, sentAt: post.sentAt || null, error: errorText(post.error, "") }));
-  const sync = await internalJson(request, "/api/premium-reels", { action: "automation-sync", posts: rent2buyPosts });
+  const sync = await internalJson(request, "/api/premium-reels", { action: "automation-sync", brand, posts: brandPosts });
   const withdrawn = [];
   for (const item of sync?.withdraw || []) {
     try {
       await bufferGraphql(BUFFER_DELETE_POST_MUTATION, { input: { id: item.bufferPostId } });
-      await internalJson(request, "/api/premium-reels", { action: "automation-withdrawn", jobId: item.jobId });
+      await internalJson(request, "/api/premium-reels", { action: "automation-withdrawn", brand, jobId: item.jobId });
       withdrawn.push(item.registration);
     } catch (error) {
       console.error("[buffer-facebook-automation] premium withdrawal failed", { jobId: item.jobId, message: errorText(error) });
     }
   }
   // Render ahead in the engine's own invocation; this run does not wait for it to finish.
-  const activeStock = await loadVehicles(supabase, "rent2buy").catch(() => null);
+  const activeStock = await loadVehicles(supabase, productKey).catch(() => null);
   const advertised = (registration) => !activeStock || Boolean(findVehicleByRegistration(activeStock, registration));
-  const candidates = await premiumCandidates(request, advertised).catch(() => []);
+  const candidates = await premiumCandidates(request, advertised, brand).catch(() => []);
   const excluded = [...new Set([
-    ...reservedRegistrations(posts, "rent2buy", dateKey),
-    ...recentBufferReelRegistrations(posts, "rent2buy", now),
+    ...reservedRegistrations(posts, productKey, dateKey),
+    ...recentBufferReelRegistrations(posts, productKey, now),
   ])];
   let prepare = "no_candidates";
   if (candidates.length) {
-    prepare = await internalJson(request, "/api/premium-reels", { action: "automation-prepare", candidates, excluded }, true, 2500)
+    prepare = await internalJson(request, "/api/premium-reels", { action: "automation-prepare", brand, candidates, excluded }, true, 2500)
       .then(() => "completed")
       .catch((error) => (["TimeoutError", "AbortError"].includes(error?.name) ? "started" : `failed: ${errorText(error)}`));
   }
@@ -923,8 +931,13 @@ async function createNextReel({ request, supabase, posts, automationConfig, prod
   // Rent2Buy with the Premium Reel Engine selected and approved: the engine supplies the video for
   // this same slot, vehicle rotation and caption. An engine failure falls back to the legacy
   // generator below, so the schedule is never left short.
-  if (productKey === "rent2buy" && premiumAutomationGate(automationConfig).premium) {
-    const premium = await safeStep("rent2buy premium Reel", () => createPremiumReel({
+  // Van Finance Company's designated poor-credit slots keep the legacy generator, whose opener matches
+  // that caption.
+  const premiumBrand = PREMIUM_BRANDS[productKey];
+  const premiumSlot = premiumBrand === "rent2buy"
+    || (premiumBrand === "vanfinance" && !isVanFinancePoorCreditReelSlot(productKey, slotInfo.existing));
+  if (premiumBrand && premiumSlot && premiumAutomationGate(automationConfig, premiumBrand).premium) {
+    const premium = await safeStep(`${productKey} premium Reel`, () => createPremiumReel({
       request, posts, productKey, slotInfo, excluded, stillAdvertised, supabase, premiumBudget,
     }));
     if (premium?.created || premium?.skipped === "no_ready_reel") return premium;
@@ -1102,9 +1115,10 @@ export default async function handler(request, response) {
       }
     }
 
-    if (premiumAutomationGate(automationConfig).premium) {
-      results.rent2buy.premiumUpkeep = await safeStep("rent2buy premium upkeep", () =>
-        maintainPremiumReels({ request, supabase, posts, dateKey, now }));
+    for (const productKey of PRODUCTS) {
+      if (!premiumAutomationGate(automationConfig, PREMIUM_BRANDS[productKey]).premium) continue;
+      results[productKey].premiumUpkeep = await safeStep(`${productKey} premium upkeep`, () =>
+        maintainPremiumReels({ request, supabase, posts, dateKey, now, productKey }));
     }
 
     results.googleBusiness = await safeStep("Google Business vehicle posts", async () => {

@@ -33,6 +33,17 @@ test("premium automation needs both the premium renderer and the recorded approv
   assert.equal(normalizeBufferAutomationConfig({ rent2buyReelRenderer: "something" }).rent2buyReelRenderer, "legacy");
 });
 
+test("VFC premium automation has its own renderer switch and approval; legacy by default", () => {
+  assert.equal(DEFAULT_BUFFER_AUTOMATION_CONFIG.vanFinanceReelRenderer, "legacy");
+  assert.equal(DEFAULT_BUFFER_AUTOMATION_CONFIG.vanFinancePremiumApproved, false);
+  assert.equal(premiumAutomationGate(normalizeBufferAutomationConfig({}), "vanfinance").reason, "legacy_selected");
+  assert.equal(premiumAutomationGate(normalizeBufferAutomationConfig({ vanFinanceReelRenderer: "premium" }), "vanfinance").reason, "activation_not_approved");
+  assert.equal(premiumAutomationGate(normalizeBufferAutomationConfig({ vanFinanceReelRenderer: "premium", vanFinancePremiumApproved: true }), "vanfinance").premium, true);
+  // the brands never unlock each other
+  assert.equal(premiumAutomationGate(normalizeBufferAutomationConfig({ rent2buyReelRenderer: "premium", rent2buyPremiumApproved: true }), "vanfinance").premium, false);
+  assert.equal(premiumAutomationGate(normalizeBufferAutomationConfig({ vanFinanceReelRenderer: "premium", vanFinancePremiumApproved: true })).premium, false);
+});
+
 test("ready Reels follow the worker's rotation, cooldown exclusions and age limit", () => {
   const now = Date.parse("2026-12-08T10:00:00Z");
   const job = (registration, hoursAgo, extra = {}) => ({ origin: "automation", status: "ready", registration, output: { blobUrl: "x" }, finishedAt: new Date(now - hoursAgo * 3600000).toISOString(), ...extra });
