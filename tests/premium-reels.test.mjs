@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { layoutLine, pathData } from "../lib/premiumReels/text.js";
 import { createRent2BuyIntro, fitPhoto, INTRO_FRAMES } from "../lib/premiumReels/rent2buyIntro.js";
 import { galleryFromVanPage, isAllowedPhotoUrl, parseVehicleTitle, priceFingerprint, sizeLabelFor } from "../lib/premiumReels/stock.js";
-import { createLedger, dedupeKey, KEEP_RENDERS_PER_BRAND } from "../lib/premiumReels/ledger.js";
+import { createLedger, dedupeKey, KEEP_RENDERS_PER_BRAND, namespaceFor, premiumReelsEnvironment } from "../lib/premiumReels/ledger.js";
 import { PREMIUM_REEL_BRANDS, PREMIUM_REEL_SOURCE, renderableTemplate, templateSummaries } from "../lib/premiumReels/templates.js";
 import { imageSize } from "../lib/premiumReels/media.js";
 import { MATCHED_X264_ARGS, vehicleForTemplate } from "../lib/premiumReels/pipeline.js";
@@ -100,7 +100,9 @@ function fakeStore() {
     blobs,
     // ages every stored blob, as if `ms` had passed since it was written
     advance(ms) { for (const blob of blobs.values()) blob.uploadedAt = new Date(Date.parse(blob.uploadedAt) - ms).toISOString(); },
+    accessUsed: new Set(),
     async put(pathname, body, options) {
+      this.accessUsed.add(options.access);
       if (blobs.has(pathname) && !options.allowOverwrite) throw new Error("This blob already exists");
       const url = `https://blob.test/${pathname}`;
       blobs.set(pathname, { pathname, url, body: String(body), uploadedAt: new Date(clock).toISOString() });
@@ -112,16 +114,16 @@ function fakeStore() {
     async del(url) {
       for (const [key, value] of blobs) if (value.url === url) blobs.delete(key);
     },
-    async fetch(url) {
+    async get(url) {
       const blob = [...blobs.values()].find((b) => b.url === url);
-      return { ok: Boolean(blob), status: blob ? 200 : 404, json: async () => JSON.parse(blob.body) };
+      return blob ? { statusCode: 200, stream: new Response(blob.body).body, blob: { size: blob.body.length } } : null;
     },
   };
 }
 
 test("ledger: immutable events, latest state wins, lock blocks duplicates and expires", async () => {
   const store = fakeStore();
-  const ledger = createLedger(store);
+  const ledger = createLedger(store, { environment: "preview" });
   const key = dedupeKey({ brand: "rent2buy", templateId: "rent2buy-v1", registration: "KS23WGY", photoId: "p1", fingerprint: "f" });
   assert.equal(key, dedupeKey({ brand: "rent2buy", templateId: "rent2buy-v1", registration: "KS23WGY", photoId: "p1", fingerprint: "f" }));
   assert.notEqual(key, dedupeKey({ brand: "rent2buy", templateId: "rent2buy-v1", registration: "KS23WGY", photoId: "p2", fingerprint: "f" }));
@@ -136,25 +138,78 @@ test("ledger: immutable events, latest state wins, lock blocks duplicates and ex
   assert.equal((await ledger.acquireLock(key, "job-d")).acquired, true);
 
   await ledger.writeEvent("20261207120000-ks23wgy-aaaa", 1, "rendering", { brand: "rent2buy", source: PREMIUM_REEL_SOURCE });
-  await ledger.writeEvent("20261207120000-ks23wgy-aaaa", 2, "ready", { brand: "rent2buy", source: PREMIUM_REEL_SOURCE, output: { url: "https://blob.test/v.mp4" } });
+  await ledger.writeEvent("20261207120000-ks23wgy-aaaa", 2, "ready", { brand: "rent2buy", source: PREMIUM_REEL_SOURCE, output: { blobUrl: "https://blob.test/v.mp4" } });
   await assert.rejects(ledger.writeEvent("20261207120000-ks23wgy-aaaa", 2, "ready", {}), /exists/, "events are never overwritten");
   const jobs = await ledger.listJobs({ brand: "rent2buy" });
   assert.equal(jobs.length, 1);
   assert.equal(jobs[0].status, "ready");
+  assert.deepEqual([...store.accessUsed], ["private"], "every file is written to the private store");
+  assert.ok([...store.blobs.keys()].every((k) => k.startsWith("premium-reels/preview/")), "preview namespace only");
 });
 
 test("ledger: retention keeps the newest videos per brand", async () => {
   const store = fakeStore();
-  const ledger = createLedger(store);
+  const ledger = createLedger(store, { environment: "production" });
   for (let i = 0; i < KEEP_RENDERS_PER_BRAND + 3; i += 1) {
     const id = `202612071200${String(i).padStart(2, "0")}-reg-${i}`;
-    await store.put(`premium-reels/renders/rent2buy/v/${id}.mp4`, "x", {});
-    await ledger.writeEvent(id, 1, "ready", { brand: "rent2buy", output: { url: `https://blob.test/premium-reels/renders/rent2buy/v/${id}.mp4` } });
+    await store.put(`${ledger.rendersPrefix}rent2buy/v/${id}.mp4`, "x", {});
+    await ledger.writeEvent(id, 1, "ready", { brand: "rent2buy", output: { blobUrl: `https://blob.test/${ledger.rendersPrefix}rent2buy/v/${id}.mp4` } });
   }
   assert.equal(await ledger.enforceRetention("rent2buy"), 3);
   const videos = [...store.blobs.keys()].filter((k) => k.endsWith(".mp4"));
   assert.equal(videos.length, KEEP_RENDERS_PER_BRAND);
   assert.ok(!videos.some((k) => k.includes("20261207120000-reg-0")), "oldest removed");
+});
+
+test("ledger: preview and production jobs are fully separate (history, locks, retention)", async () => {
+  assert.equal(premiumReelsEnvironment("production"), "production");
+  assert.equal(premiumReelsEnvironment("preview"), "preview");
+  assert.equal(premiumReelsEnvironment(undefined), "development");
+  assert.equal(namespaceFor("production"), "premium-reels/production/");
+  assert.throws(() => namespaceFor("staging"));
+  const store = fakeStore();
+  const preview = createLedger(store, { environment: "preview" });
+  const production = createLedger(store, { environment: "production" });
+  const key = dedupeKey({ brand: "rent2buy", templateId: "rent2buy-v1", registration: "WR20NWF", photoId: "p3", fingerprint: "f" });
+  assert.equal((await preview.acquireLock(key, "preview-job")).acquired, true);
+  assert.equal((await production.acquireLock(key, "production-job")).acquired, true, "a preview lock never blocks production");
+  for (let i = 0; i < KEEP_RENDERS_PER_BRAND + 2; i += 1) {
+    const id = `2026120713${String(i).padStart(4, "0")}-wr20nwf-${i}`;
+    await store.put(`${preview.rendersPrefix}rent2buy/v/${id}.mp4`, "x", {});
+    await preview.writeEvent(id, 1, "ready", { brand: "rent2buy", output: { blobUrl: `https://blob.test/${preview.rendersPrefix}rent2buy/v/${id}.mp4` } });
+  }
+  await store.put(`${production.rendersPrefix}rent2buy/v/prod.mp4`, "x", {});
+  await production.writeEvent("20261207150000-wr20nwf-prod", 1, "ready", { brand: "rent2buy", output: { blobUrl: `https://blob.test/${production.rendersPrefix}rent2buy/v/prod.mp4` } });
+  assert.equal((await production.listJobs({ brand: "rent2buy" })).length, 1, "production history excludes preview jobs");
+  assert.equal(await production.enforceRetention("rent2buy"), 0, "production retention never counts preview videos");
+  assert.equal(await preview.enforceRetention("rent2buy"), 2);
+  assert.ok(store.blobs.has(`${production.rendersPrefix}rent2buy/v/prod.mp4`), "preview retention never removes production videos");
+});
+
+test("media: videos are reachable only through signed, expiring, job-specific links", async () => {
+  const previous = process.env.MARKETING_CUSTOMER_DATABASE_API_KEY;
+  process.env.MARKETING_CUSTOMER_DATABASE_API_KEY = "test-key";
+  try {
+    const { signedMediaPath, verifyMediaLink, publicJob } = await import("../api/premium-reels.js");
+    const now = Date.parse("2026-12-07T15:00:00Z");
+    const query = (link) => Object.fromEntries(new URL(link, "https://crm.test").searchParams);
+    const inline = query(signedMediaPath("job-1", { now }));
+    assert.deepEqual(verifyMediaLink(inline, now), { jobId: "job-1", download: false });
+    assert.equal(verifyMediaLink({ ...inline, jobId: "job-2" }, now), null, "bound to one job");
+    assert.equal(verifyMediaLink({ ...inline, download: "1" }, now), null, "inline link cannot be reused as a download");
+    assert.equal(verifyMediaLink({ ...inline, sig: inline.sig.replace(/.$/, inline.sig.endsWith("A") ? "B" : "A") }, now), null, "tampered");
+    assert.equal(verifyMediaLink(inline, now + 3 * 60 * 60 * 1000), null, "expired after 2 hours");
+    assert.equal(verifyMediaLink({ ...inline, exp: String(Math.floor(now / 1000) + 10 * 24 * 3600) }, now), null, "far-future expiry refused");
+    const download = query(signedMediaPath("job-1", { download: true, now }));
+    assert.deepEqual(verifyMediaLink(download, now), { jobId: "job-1", download: true });
+    const shown = publicJob({ jobId: "job-1", status: "ready", output: { blobUrl: "https://store.private.blob.vercel-storage.com/x.mp4", sizeBytes: 1 } });
+    assert.equal(shown.output.blobUrl, undefined, "Blob URL never sent to the browser");
+    assert.match(shown.output.url, /^\/api\/premium-reels\?action=media&/);
+    assert.equal(publicJob({ jobId: "j", status: "deleted", output: { blobUrl: null } }).output.url, null);
+  } finally {
+    if (previous === undefined) delete process.env.MARKETING_CUSTOMER_DATABASE_API_KEY;
+    else process.env.MARKETING_CUSTOMER_DATABASE_API_KEY = previous;
+  }
 });
 
 test("templates: Rent2Buy renderable but not publishable; Van Finance interface only", () => {
@@ -188,6 +243,10 @@ test("isolation: premium engine never touches Buffer, publishing or the daily ba
   const vercel = JSON.parse(readFileSync(path.join(ROOT, "vercel.json"), "utf8"));
   assert.ok(!vercel.crons.some((cron) => /premium/i.test(cron.path)), "no premium cron");
   assert.equal(vercel.functions["api/premium-reels.js"].includeFiles, "assets/premium-reels/**");
+  const ledgerSource = readFileSync(path.join(ROOT, "lib/premiumReels/ledger.js"), "utf8");
+  assert.match(ledgerSource, /PREMIUM_REELS_BLOB_READ_WRITE_TOKEN/);
+  assert.doesNotMatch(ledgerSource, /process\.env\.BLOB_(READ_WRITE_TOKEN|STORE_ID)/, "never uses the CRM's shared Blob store");
+  assert.doesNotMatch(ledgerSource, /access: "public"/);
 });
 
 test("API refuses without the access key and has publishing switched off", async () => {
@@ -207,6 +266,8 @@ test("API refuses without the access key and has publishing switched off", async
     const templates = await call({ headers: { "x-marketing-customer-database-key": "test-key" }, query: { action: "templates" } });
     assert.equal(templates.statusCode, 200);
     assert.equal(templates.body.templates.length, 2);
+    const forged = await call({ query: { action: "media", jobId: "job-1", exp: String(Math.floor(Date.now() / 1000) + 60), sig: "forged" } });
+    assert.equal(forged.statusCode, 403, "media needs a valid signed link");
   } finally {
     if (previous === undefined) delete process.env.MARKETING_CUSTOMER_DATABASE_API_KEY;
     else process.env.MARKETING_CUSTOMER_DATABASE_API_KEY = previous;

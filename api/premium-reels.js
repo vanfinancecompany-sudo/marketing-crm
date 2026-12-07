@@ -1,6 +1,6 @@
 // Premium Reel Engine (manual workspace API). Isolated from the existing Reel Factory, the daily
-// YouTube batch, the Buffer workers and the Instagram mirror: its own templates, its own Blob
-// prefix (premium-reels/) and its own job history. It never publishes: there is no publish
+// YouTube batch, the Buffer workers and the Instagram mirror: its own templates, its own private
+// Blob store (per-environment namespace) and its own job history. It never publishes: there is no publish
 // action, and every job records publishing as disabled with the template's blockers.
 //
 //   GET  ?action=templates                       brand templates and their status
@@ -11,12 +11,18 @@
 //   GET  ?action=health                          renderer readiness (no secrets)
 //   POST {action:"render", brand, registration, photoId, expectedFingerprint, display?, force?}
 //   POST {action:"delete", jobId}
+//   GET  ?action=media&jobId=…&exp=…&sig=…[&download=1]
+//                                                streams a stored video; needs a signed link that
+//                                                only the access-key API issues (2 hour expiry)
 import { createClient } from "@supabase/supabase-js";
 import ffmpegPath from "ffmpeg-static";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { promises as fs } from "node:fs";
+import { Readable } from "node:stream";
+import { pipeline as streamPipeline } from "node:stream/promises";
 import { renderPremiumReel } from "../lib/premiumReels/pipeline.js";
 import { checkTempCleanup, startResourceProbe } from "../lib/premiumReels/resources.js";
-import { blobConfigured, createLedger, dedupeKey, newJobId, RENDERS } from "../lib/premiumReels/ledger.js";
+import { blobConfigured, createLedger, dedupeKey, newJobId } from "../lib/premiumReels/ledger.js";
 import { brandTemplate, PREMIUM_REEL_SOURCE, renderableTemplate, templateSummaries } from "../lib/premiumReels/templates.js";
 import { fetchRent2BuyVehicle, isActiveInCrm, isAllowedPhotoUrl, listBrandStock, normaliseRegistration, priceFingerprint } from "../lib/premiumReels/stock.js";
 
@@ -125,7 +131,7 @@ async function render(body, ledger, supabase) {
   // 2. duplicates: the same vehicle, photo, prices and template is made once
   const key = dedupeKey({ brand, templateId: template.id, registration, photoId: photo.id, fingerprint: check.fingerprint });
   if (!body.force) {
-    const existing = (await ledger.listJobs({ brand, limit: 200 })).find((job) => job.dedupeKey === key && job.status === "ready" && job.output?.url);
+    const existing = (await ledger.listJobs({ brand, limit: 200 })).find((job) => job.dedupeKey === key && job.status === "ready" && job.output?.blobUrl);
     if (existing) return { duplicate: true, job: existing };
   }
   const jobId = newJobId(registration);
@@ -172,7 +178,7 @@ async function render(body, ledger, supabase) {
       throw new ApiError(409, "The vehicle's availability or price changed while the Reel was rendering, so it was not kept.", "stock_changed_during_render");
     }
 
-    const pathname = `${RENDERS}${brand}/${template.id}/${registration}-${jobId}.mp4`;
+    const pathname = `${ledger.rendersPrefix}${brand}/${template.id}/${registration}-${jobId}.mp4`;
     const stored = await ledger.storeRender(pathname, await fs.readFile(result.outputPath));
     await result.cleanup();
     cleanedUp = true;
@@ -180,7 +186,7 @@ async function render(body, ledger, supabase) {
     const resources = await probe.finish();
     const ready = {
       ...job,
-      output: { url: stored.url, downloadUrl: stored.downloadUrl || `${stored.url}?download=1`, pathname, sizeBytes: result.sizeBytes, durationSeconds: result.checks.durationSeconds, width: template.width, height: template.height },
+      output: { blobUrl: stored.url, pathname, sizeBytes: result.sizeBytes, durationSeconds: result.checks.durationSeconds, width: template.width, height: template.height },
       checks: result.checks,
       timings: result.timings,
       resources,
@@ -204,8 +210,82 @@ async function render(body, ledger, supabase) {
   }
 }
 
+// Signed media links: the browser never receives a Blob URL. Links are issued only to requests that
+// carry the access key, name one job, and expire. The signing key is derived from the access key, so
+// no new secret is needed and the key itself never leaves the server.
+const MEDIA_LINK_TTL_SECONDS = 2 * 60 * 60;
+
+function mediaSigningKey() {
+  const secret = process.env.MARKETING_CUSTOMER_DATABASE_API_KEY;
+  if (!secret) throw new ApiError(500, "Media signing is not configured.");
+  return createHash("sha256").update(`premium-reels-media|${secret}`).digest();
+}
+
+function mediaSignature(jobId, exp, download) {
+  return createHmac("sha256", mediaSigningKey()).update(`${jobId}|${exp}|${download ? 1 : 0}`).digest("base64url");
+}
+
+export function signedMediaPath(jobId, { download = false, now = Date.now() } = {}) {
+  const exp = Math.floor(now / 1000) + MEDIA_LINK_TTL_SECONDS;
+  const params = new URLSearchParams({ action: "media", jobId, exp: String(exp), sig: mediaSignature(jobId, exp, download) });
+  if (download) params.set("download", "1");
+  return `/api/premium-reels?${params}`;
+}
+
+export function verifyMediaLink(query, now = Date.now()) {
+  const jobId = clean(query.jobId, 80);
+  const exp = Number(query.exp);
+  const download = query.download === "1";
+  const sig = String(query.sig || "");
+  if (!jobId || !Number.isFinite(exp) || !sig) return null;
+  if (exp * 1000 < now || exp * 1000 > now + (MEDIA_LINK_TTL_SECONDS + 60) * 1000) return null;
+  const expected = Buffer.from(mediaSignature(jobId, exp, download));
+  const given = Buffer.from(sig);
+  if (expected.length !== given.length || !timingSafeEqual(expected, given)) return null;
+  return { jobId, download };
+}
+
+/** A job as the workspace sees it: internal Blob URLs removed, signed media links added. */
+export function publicJob(job) {
+  if (!job) return job;
+  const { blobUrl, ...output } = job.output || {};
+  const playable = Boolean(blobUrl) && job.status === "ready";
+  return {
+    ...job,
+    output: job.output ? { ...output, url: playable ? signedMediaPath(job.jobId) : null, downloadUrl: playable ? signedMediaPath(job.jobId, { download: true }) : null } : job.output,
+  };
+}
+
+async function streamMedia(request, response) {
+  const link = verifyMediaLink(request.query || {});
+  if (!link) return response.status(403).json({ ok: false, message: "This video link is invalid or has expired." });
+  const ledger = createLedger();
+  const job = await ledger.getJob(link.jobId);
+  if (!job || job.source !== PREMIUM_REEL_SOURCE || job.status !== "ready") return response.status(404).json({ ok: false, message: "Video not found." });
+  const media = await ledger.openRender(job);
+  if (!media) return response.status(404).json({ ok: false, message: "Video not found." });
+  response.status(200);
+  response.setHeader("Content-Type", "video/mp4");
+  if (media.blob?.size) response.setHeader("Content-Length", String(media.blob.size));
+  response.setHeader("Cache-Control", "private, no-store, max-age=0");
+  response.setHeader("X-Content-Type-Options", "nosniff");
+  response.setHeader("X-Robots-Tag", "noindex");
+  response.setHeader("Content-Disposition", `${link.download ? "attachment" : "inline"}; filename="${job.registration}-premium-reel-${job.templateId}.mp4"`);
+  await streamPipeline(Readable.fromWeb(media.stream), response);
+  return undefined;
+}
+
 export default async function handler(request, response) {
   response.setHeader("Cache-Control", "no-store, max-age=0");
+  if (request.method === "GET" && request.query?.action === "media") {
+    try {
+      return await streamMedia(request, response);
+    } catch (error) {
+      console.error("[premium-reels] media", error?.message || error);
+      if (!response.headersSent) return response.status(error.status || 500).json({ ok: false, message: "Video unavailable." });
+      return response.end();
+    }
+  }
   if (!authorize(request)) return response.status(401).json({ ok: false, message: "Marketing access key not recognised." });
   try {
     const query = request.query || {};
@@ -217,7 +297,7 @@ export default async function handler(request, response) {
     if (request.method === "GET" && action === "health") {
       return response.status(200).json({
         ok: true,
-        renderer: { ffmpeg: Boolean(ffmpegPath), blob: blobConfigured(), supabase: Boolean(process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY) },
+        renderer: { ffmpeg: Boolean(ffmpegPath), blob: blobConfigured(), blobAccess: "private", environment: ledger.environment, supabase: Boolean(process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY) },
         publishing: { enabled: false },
       });
     }
@@ -235,12 +315,12 @@ export default async function handler(request, response) {
     if (request.method === "GET" && action === "jobs") {
       if (!blobConfigured()) throw new ApiError(500, "Blob storage is not configured.");
       const brand = query.brand ? clean(query.brand, 20) : undefined;
-      return response.status(200).json({ ok: true, jobs: await ledger.listJobs({ brand, limit: 100 }) });
+      return response.status(200).json({ ok: true, environment: ledger.environment, jobs: (await ledger.listJobs({ brand, limit: 100 })).map(publicJob) });
     }
     if (request.method === "POST" && action === "render") {
       if (!blobConfigured()) throw new ApiError(500, "Blob storage is not configured.");
       const result = await render(body, ledger, getSupabase());
-      return response.status(200).json({ ok: true, ...result });
+      return response.status(200).json({ ok: true, ...result, job: publicJob(result.job) });
     }
     if (request.method === "POST" && action === "delete") {
       const job = await ledger.getJob(clean(body.jobId, 80));
