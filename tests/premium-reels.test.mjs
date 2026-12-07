@@ -5,7 +5,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { layoutLine, pathData } from "../lib/premiumReels/text.js";
 import { createRent2BuyIntro, fitPhoto, INTRO_FRAMES } from "../lib/premiumReels/rent2buyIntro.js";
-import { galleryFromVanPage, isAllowedPhotoUrl, parseVehicleTitle, priceFingerprint, sizeLabelFor } from "../lib/premiumReels/stock.js";
+import { financeExampleFromVanPage, galleryFromVanPage, isAllowedPhotoUrl, parseVehicleTitle, priceFingerprint, sizeLabelFor, vanFinanceFingerprint, vatTreatment } from "../lib/premiumReels/stock.js";
+import { createVanFinanceIntro, fitVfcPhoto, VFC_INTRO_FRAMES } from "../lib/premiumReels/vanfinanceIntro.js";
+import { normaliseVanFinanceVehicle } from "../lib/premiumReels/layouts.js";
 import { createLedger, dedupeKey, KEEP_RENDERS_PER_BRAND, namespaceFor, premiumReelsEnvironment } from "../lib/premiumReels/ledger.js";
 import { PREMIUM_REEL_BRANDS, PREMIUM_REEL_SOURCE, renderableTemplate, templateSummaries } from "../lib/premiumReels/templates.js";
 import { imageSize } from "../lib/premiumReels/media.js";
@@ -213,17 +215,60 @@ test("media: videos are reachable only through signed, expiring, job-specific li
   }
 });
 
-test("templates: Rent2Buy renderable but not publishable; Van Finance interface only", () => {
+test("templates: both brands renderable, neither publishable", () => {
   assert.equal(renderableTemplate("rent2buy").id, "rent2buy-v1");
-  assert.throws(() => renderableTemplate("vanfinance"), /not available yet/);
+  assert.equal(renderableTemplate("vanfinance").id, "vanfinance-v1");
   for (const summary of templateSummaries()) {
     assert.equal(summary.publishable, false);
     assert.ok(summary.publishBlockers.length > 0);
   }
   const vfc = templateSummaries().find((t) => t.brand === "vanfinance");
-  assert.equal(vfc.ready, false);
-  assert.ok(vfc.requiredInputs.some((item) => /finance wording/i.test(item)));
-  assert.equal(vfc.copy, null, "no finance wording is invented");
+  assert.equal(vfc.ready, true);
+  assert.equal(vfc.copy.apr, "9.9% Representative APR.", "approved commercial wording only");
+  assert.ok(vfc.publishBlockers.some((item) => /representative APR/i.test(item)));
+  const t = PREMIUM_REEL_BRANDS.vanfinance.current;
+  assert.equal(t.introFrames + t.masterFrames, t.totalFrames);
+  assert.equal(t.totalFrames / t.fps, t.durationSeconds);
+});
+
+test("VFC opening: whole first photograph, contain fit, ends on the master's first frame", () => {
+  for (const aspect of [4 / 3, 16 / 9, 1]) {
+    const box = fitVfcPhoto(aspect);
+    assert.ok(Math.abs(box.width / box.height - aspect) < 0.01, "aspect kept");
+    assert.ok(box.width * 1.03 <= 1080, "pushed photo stays on screen");
+  }
+  const vehicle = normaliseVanFinanceVehicle({ make: "Ford", model: "Transit Custom", derivative: "2.0 EcoBlue 136 Trend", year: "2024", mileage: "18,000 miles", transmission: "Manual", fuel: "Diesel", retail: "£19,495", vat: "plus", monthly: "£410", example: { termMonths: 60, deposit: "£3,899", totalPayable: "£28,451.90" } });
+  const images = { photo: { href: "data:photo", aspect: 4 / 3 }, hook: "data:hook", photoShadow: { href: "data:ps", pad: 140 }, slabShadow: { href: "data:ss", pad: 100 } };
+  const intro = createVanFinanceIntro({ vehicle, copy: PREMIUM_REEL_BRANDS.vanfinance.current.copy, images });
+  assert.equal(intro.frames, VFC_INTRO_FRAMES);
+  const first = intro.svgAt(0);
+  assert.match(first, /data:photo/);
+  assert.match(first, /preserveAspectRatio="xMidYMid meet"/);
+  assert.doesNotMatch(first, /NaN/);
+  const last = intro.svgAt(VFC_INTRO_FRAMES - 1);
+  assert.match(last, /data:hook/);
+  assert.doesNotMatch(last, /data:photo/);
+});
+
+test("VFC vehicle input: website prices, VAT treatment and the page's finance example are all required", () => {
+  const good = { make: "Ford", model: "Transit", retail: "£23,995", vat: "none", monthly: "£504", example: { termMonths: 60, deposit: "£0", totalPayable: "£30,220.41" } };
+  assert.equal(normaliseVanFinanceVehicle(good).vat, "none");
+  assert.throws(() => normaliseVanFinanceVehicle({ ...good, monthly: "" }), (e) => e.code === "vehicle_incomplete");
+  assert.throws(() => normaliseVanFinanceVehicle({ ...good, retail: "23995" }), (e) => e.code === "vehicle_prices_invalid");
+  assert.throws(() => normaliseVanFinanceVehicle({ ...good, example: null }), (e) => e.code === "finance_example_missing");
+  assert.throws(() => normaliseVanFinanceVehicle({ ...good, vat: null }), (e) => e.code === "vat_unknown");
+});
+
+test("VFC website parsing: VAT labels and the calculator example", () => {
+  assert.equal(vatTreatment("£19,495 +VAT", ""), "plus");
+  assert.equal(vatTreatment("£23,995", "No VAT applicable"), "none");
+  assert.equal(vatTreatment("£23,995", ""), null);
+  const html = '<input type="radio" name="_R_abc_-term" value="48"><input type="radio" name="_R_abc_-term" checked="" value="60"><p>Your deposit</p><p>£3,899</p><p>Total amount payable incl. deposit</p><p>£28,451.90</p>';
+  assert.deepEqual(financeExampleFromVanPage(html), { termMonths: 60, deposit: "£3,899", totalPayable: "£28,451.90" });
+  assert.equal(financeExampleFromVanPage("<p>No calculator</p>"), null);
+  const v = { registration: "CK74XVB", retail: "£19,495", vat: "plus", monthly: "£410", example: { termMonths: 60, deposit: "£3,899", totalPayable: "£28,451.90" }, available: true };
+  assert.notEqual(vanFinanceFingerprint(v), vanFinanceFingerprint({ ...v, monthly: "£399" }));
+  assert.notEqual(vanFinanceFingerprint(v), vanFinanceFingerprint({ ...v, available: false, stockStatus: "reserved" }));
 });
 
 test("encoder settings stay matched to the master for the stream-copy join", () => {
@@ -302,7 +347,7 @@ test("resource probe parses /proc values and confirms temp cleanup", async () =>
   await fs.rm(root, { recursive: true });
 });
 
-test("brand templates resolve their opening layout; VFC stays gated until its template is approved", async () => {
+test("brand templates resolve their opening layout; VFC is renderable but not publishable", async () => {
   const { introLayoutFor, INTRO_LAYOUTS } = await import("../lib/premiumReels/layouts.js");
   const r2b = PREMIUM_REEL_BRANDS.rent2buy.current;
   const layout = introLayoutFor(r2b);
@@ -313,9 +358,9 @@ test("brand templates resolve their opening layout; VFC stays gated until its te
     for (const template of Object.values(entry.versions)) assert.ok(INTRO_LAYOUTS[template.layout], `${template.id} names a layout that exists`);
   }
   const vfc = PREMIUM_REEL_BRANDS.vanfinance.current;
-  assert.equal(vfc.layout, null);
-  assert.equal(vfc.liveSource, null);
+  assert.equal(introLayoutFor(vfc).id, "vanfinance-v1");
+  assert.equal(introLayoutFor(vfc).frames, vfc.introFrames);
+  assert.equal(vfc.liveSource, "vanfinance-website");
   assert.equal(vfc.publishable, false);
-  assert.throws(() => introLayoutFor(vfc), (error) => error.code === "template_not_ready");
   assert.throws(() => introLayoutFor({ ...r2b, introFrames: 100 }), (error) => error.code === "template_mismatch");
 });

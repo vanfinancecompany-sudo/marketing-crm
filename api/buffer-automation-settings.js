@@ -60,6 +60,10 @@ export default async function handler(request, response) {
       response.status(400).json({ ok: false, error: "Approving Rent2Buy Premium Reel publishing requires explicit confirmation." });
       return;
     }
+    if (next.vanFinancePremiumApproved && !current.vanFinancePremiumApproved && body.confirmVanFinancePremiumApproval !== "APPROVE_VFC_PREMIUM_REELS") {
+      response.status(400).json({ ok: false, error: "Approving Van Finance Company Premium Reel publishing requires explicit confirmation." });
+      return;
+    }
     const config = await saveBufferAutomationConfig(next);
     response.status(200).json({ ok: true, config });
   } catch (error) {

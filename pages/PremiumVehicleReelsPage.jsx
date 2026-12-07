@@ -48,22 +48,34 @@ const when = (iso) => {
 };
 
 const STATUS_LABELS = { rendering: "Rendering", ready: "Ready", failed: "Failed", deleted: "Deleted", scheduled: "Scheduled in Buffer", published: "Published", handoff_failed: "Buffer handoff failed", needs_review: "Photo needs review" };
-const APPROVAL_PHRASE = "APPROVE_RENT2BUY_PREMIUM_REELS";
+const AUTOMATION_COPY = {
+  rent2buy: {
+    title: "Rent2Buy automation",
+    phrase: "APPROVE_RENT2BUY_PREMIUM_REELS",
+    condition: "only after the £99 + VAT purchase-option wording has been confirmed against the contract",
+  },
+  vanfinance: {
+    title: "Van Finance Company automation",
+    phrase: "APPROVE_VFC_PREMIUM_REELS",
+    condition: "only after the 9.9% representative APR and the representative-example requirement have been confirmed",
+  },
+};
 
-/** Rent2Buy automation: which renderer the Buffer worker uses, and what the automation has done. */
-function AutomationPanel() {
+/** A brand's automation: which renderer the Buffer worker uses, and what the automation has done. */
+function AutomationPanel({ brand }) {
+  const copy = AUTOMATION_COPY[brand];
   const [status, setStatus] = useState(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const load = useCallback(() => {
-    apiGet({ action: "automation-status" }).then(setStatus).catch((err) => setMessage(err.message));
-  }, []);
+    apiGet({ action: "automation-status", brand }).then(setStatus).catch((err) => setMessage(err.message));
+  }, [brand]);
   useEffect(load, [load]);
   async function save(body) {
     setBusy(true);
     setMessage("");
     try {
-      await apiPost({ action: "automation-config", ...body });
+      await apiPost({ action: "automation-config", brand, ...body });
       load();
     } catch (err) {
       setMessage(err.message);
@@ -72,15 +84,15 @@ function AutomationPanel() {
     }
   }
   function approve() {
-    const typed = window.prompt(`Approve Rent2Buy Premium Reel publishing only after the £99 + VAT purchase-option wording has been confirmed against the contract. Type ${APPROVAL_PHRASE} to approve.`);
-    if (typed === APPROVAL_PHRASE) save({ renderer: status?.renderer, approve: true, confirm: typed });
+    const typed = window.prompt(`Approve ${copy.title.replace(" automation", "")} Premium Reel publishing ${copy.condition}. Type ${copy.phrase} to approve.`);
+    if (typed === copy.phrase) save({ renderer: status?.renderer, approve: true, confirm: typed });
   }
   if (!status) return message ? <p className="premium-reels__small">{message}</p> : null;
   const s = status.stats || {};
   const premium = status.renderer === "premium";
   return (
     <div className="premium-reels__automation">
-      <h3>Rent2Buy automation</h3>
+      <h3>{copy.title}</h3>
       <p>
         Renderer: <strong>{premium ? "Premium Reel Engine" : "Legacy generator"}</strong>
         {" · "}Publishing approval: <strong>{status.approved ? "approved" : "not approved"}</strong>
@@ -165,14 +177,14 @@ function PremiumReelsWorkspace() {
     setResult(null);
     setError("");
     setNotice("");
-    if (brand !== "rent2buy") return;
+    if (!template?.ready) return;
     setVehicleLoading(true);
     try {
       const data = await apiGet({ action: "vehicle", brand, registration });
       setVehicleCheck(data);
       // The first listing photograph (banner included), as the website and legacy Reels use it.
       setPhotoId(data.primary?.id || "");
-      setDisplay({ make: data.vehicle.make, model: data.vehicle.model, derivative: data.vehicle.derivative, sizeLabel: data.vehicle.sizeLabel });
+      setDisplay({ make: data.vehicle.make, model: data.vehicle.model, derivative: data.vehicle.derivative || "", sizeLabel: data.vehicle.sizeLabel || "" });
     } catch (err) {
       setError(err.message);
     } finally {
@@ -237,9 +249,9 @@ function PremiumReelsWorkspace() {
           </div>
         </div>
         <div className="notice-banner premium-reels__off">
-          <strong>Publishing is off.</strong> Reels made here are for internal review and download only. Rent2Buy automation sends premium Reels to Buffer only when the Premium Reel Engine is selected and publishing has been approved below; otherwise the legacy generator continues unchanged.
+          <strong>Publishing is off.</strong> Reels made here are for internal review and download only. Each brand's automation sends premium Reels to Buffer only when its Premium Reel Engine is selected and its publishing has been approved below; otherwise the legacy generator continues unchanged.
         </div>
-        {brand === "rent2buy" && <AutomationPanel />}
+        {AUTOMATION_COPY[brand] && <AutomationPanel key={brand} brand={brand} />}
         <div className="premium-reels__brands" role="tablist" aria-label="Brand">
           {BRANDS.map((item) => (
             <button key={item.key} type="button" role="tab" aria-selected={brand === item.key} className={`button ${brand === item.key ? "button--primary" : "button--ghost"}`} onClick={() => setBrand(item.key)}>
@@ -317,13 +329,22 @@ function PremiumReelsWorkspace() {
                 </div>
                 <a className="button button--ghost" href={live.sourceUrl} target="_blank" rel="noreferrer">Open van page</a>
               </div>
+              {brand === "vanfinance" ? (
+                <div className="premium-reels__facts">
+                  <div><span>Retail price</span><strong>{live.retail || "—"}{live.vat === "plus" ? " + VAT" : live.vat === "none" ? " (no VAT)" : ""}</strong><em>As advertised on the website</em></div>
+                  <div><span>Finance from</span><strong>{live.monthly ? `${live.monthly}/mo` : "—"}</strong><em>{live.example ? `HP over ${live.example.termMonths} months, ${live.example.deposit} deposit` : "Example not found"}</em></div>
+                  <div><span>Total payable</span><strong>{live.example?.totalPayable || "—"}</strong><em>{template?.copy?.apr || ""}</em></div>
+                  <div><span>Availability</span><strong className={live.available && vehicleCheck.activeInCrm ? "is-ok" : "is-bad"}>{live.available ? "Available on website" : live.stockStatus || "Unknown"}</strong><em>{vehicleCheck.activeInCrm ? "Active in CRM stock" : "Not active in CRM stock"}</em></div>
+                </div>
+              ) : (
               <div className="premium-reels__facts">
                 <div><span>Monthly rental</span><strong>{gbp(live.monthlyExVat)} + VAT</strong><em>{gbp(incVat(live.monthlyExVat))} inc VAT</em></div>
                 <div><span>Initial rental</span><strong>{gbp(live.initialExVat)} + VAT</strong><em>{gbp(incVat(live.initialExVat))} inc VAT</em></div>
                 <div><span>Term</span><strong>{live.termMonths ? `${live.termMonths} months` : "—"}</strong><em>{template?.copy?.mileageBasis ? `Price based on ${template.copy.mileageBasis}` : ""}</em></div>
                 <div><span>Availability</span><strong className={live.available && vehicleCheck.activeInCrm ? "is-ok" : "is-bad"}>{live.available ? "Available on website" : live.stockStatus || "Unknown"}</strong><em>{vehicleCheck.activeInCrm ? "Active in CRM stock" : "Not active in CRM stock"}</em></div>
               </div>
-              <p className="premium-reels__small">Prices and availability are read live from the Rent2Buy website and checked again before and after rendering. They cannot be edited here.</p>
+              )}
+              <p className="premium-reels__small">Prices and availability are read live from the {brand === "vanfinance" ? "Van Finance Company" : "Rent2Buy"} website and checked again before and after rendering. They cannot be edited here.</p>
               {vehicleCheck.problems?.length > 0 && (
                 <ul className="notice notice--error premium-reels__problems">
                   {vehicleCheck.problems.map((problem) => (
@@ -349,11 +370,11 @@ function PremiumReelsWorkspace() {
                   ["make", "Make", 30],
                   ["model", "Model", 24],
                   ["derivative", "Derivative", 60],
-                  ["sizeLabel", "Size label", 24],
+                  ...(brand === "rent2buy" ? [["sizeLabel", "Size label", 24]] : []),
                 ].map(([field, label, max]) => (
                   <label key={field} className="field">
                     <span className="field__label">{label}</span>
-                    <input className="field__input" value={display[field]} maxLength={max} disabled={rendering} onChange={(event) => setDisplay((prev) => ({ ...prev, [field]: event.target.value }))} />
+                    <input className="field__input" value={display[field] || ""} maxLength={max} disabled={rendering} onChange={(event) => setDisplay((prev) => ({ ...prev, [field]: event.target.value }))} />
                   </label>
                 ))}
               </div>
@@ -365,7 +386,7 @@ function PremiumReelsWorkspace() {
                 {result && !rendering && (
                   <button type="button" className="button button--ghost" onClick={() => generate(true)}>Render again</button>
                 )}
-                <span className="premium-reels__small">{rendering ? "Rendering the 5 s opening and joining it to the master. This usually takes one to two minutes; keep this page open." : "Typical time: 1–2 minutes."}</span>
+                <span className="premium-reels__small">{rendering ? "Rendering the vehicle opening and joining it to the master. This usually takes one to two minutes; keep this page open." : "Typical time: 1–2 minutes."}</span>
               </div>
             </>
           )}
@@ -403,7 +424,7 @@ function PremiumReelsWorkspace() {
               <tr>
                 <th>Started</th>
                 <th>Vehicle</th>
-                <th>Prices (ex VAT)</th>
+                <th>Prices</th>
                 <th>Template</th>
                 <th>Status</th>
                 <th>Processing</th>
@@ -416,7 +437,7 @@ function PremiumReelsWorkspace() {
                 <tr key={job.jobId}>
                   <td>{when(job.startedAt)}</td>
                   <td><strong>{job.plate}</strong><br /><span className="premium-reels__small">{[job.vehicle?.make, job.vehicle?.model].filter(Boolean).join(" ")}</span></td>
-                  <td>{gbp(job.vehicle?.monthlyExVat)} pm · {gbp(job.vehicle?.initialExVat)} initial</td>
+                  <td>{job.brand === "vanfinance" ? `${job.vehicle?.retail || "—"}${job.vehicle?.vat === "plus" ? " + VAT" : ""} · ${job.vehicle?.monthly || "—"}/mo` : `${gbp(job.vehicle?.monthlyExVat)} pm · ${gbp(job.vehicle?.initialExVat)} initial (ex VAT)`}</td>
                   <td>{job.templateId} v{job.templateVersion}</td>
                   <td><span className={`status-pill premium-reels__pill premium-reels__pill--${job.status}`}>{STATUS_LABELS[job.status] || job.status}</span></td>
                   <td>{seconds(job.processingMs)}</td>

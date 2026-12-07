@@ -24,7 +24,7 @@ import { renderPremiumReel } from "../lib/premiumReels/pipeline.js";
 import { checkTempCleanup, startResourceProbe } from "../lib/premiumReels/resources.js";
 import { blobConfigured, createLedger, dedupeKey, newJobId } from "../lib/premiumReels/ledger.js";
 import { brandTemplate, PREMIUM_REEL_SOURCE, renderableTemplate, templateSummaries } from "../lib/premiumReels/templates.js";
-import { fetchRent2BuyVehicle, isActiveInCrm, isAllowedPhotoUrl, listBrandStock, normaliseRegistration, priceFingerprint } from "../lib/premiumReels/stock.js";
+import { fetchRent2BuyVehicle, fetchVanFinanceVehicle, isActiveInCrm, isActiveInVanFinanceCrm, isAllowedPhotoUrl, listBrandStock, normaliseRegistration, priceFingerprint, vanFinanceFingerprint } from "../lib/premiumReels/stock.js";
 import { automationHandlers } from "../lib/premiumReels/automationApi.js";
 import { HANDOFF_LINK_GRACE_MS, HANDOFF_LINK_MAX_MS } from "../lib/premiumReels/automation.js";
 
@@ -81,8 +81,7 @@ function displayOverrides(display, live) {
 }
 
 // Live availability and price checks, by the source a brand template names in `liveSource`.
-// The Van Finance Company source is added with its approved template.
-const LIVE_CHECKS = Object.freeze({ "rent2buy-website": rent2buyLiveCheck });
+const LIVE_CHECKS = Object.freeze({ "rent2buy-website": rent2buyLiveCheck, "vanfinance-website": vanFinanceLiveCheck });
 
 async function liveVehicleCheck(supabase, brand, registration, options = {}) {
   const entry = brandTemplate(brand);
@@ -105,6 +104,19 @@ async function rent2buyLiveCheck(supabase, registration) {
   if (!(vehicle.monthlyExVat > 0) || !(vehicle.initialExVat > 0) || !(vehicle.termMonths > 0)) problems.push("The website does not show a complete monthly rental, initial rental and term.");
   if (!vehicle.photos.length) problems.push("No listing photograph was found on the van page.");
   return { vehicle, activeInCrm, problems, renderable: problems.length === 0, fingerprint: priceFingerprint(vehicle), primary: primaryPhoto(vehicle.photos) };
+}
+
+async function vanFinanceLiveCheck(supabase, registration) {
+  const vehicle = await fetchVanFinanceVehicle(registration);
+  const activeInCrm = await isActiveInVanFinanceCrm(supabase, vehicle.registration);
+  const problems = [];
+  if (!vehicle.available) problems.push(`The Van Finance Company website shows ${vehicle.registration} as "${vehicle.stockStatus || "unknown"}", not available.`);
+  if (!activeInCrm) problems.push(`${vehicle.registration} is not active in the CRM's Van Finance stock.`);
+  if (!vehicle.retail || !vehicle.monthly) problems.push("The website does not show both a retail price and a monthly finance figure.");
+  if (!vehicle.vat) problems.push("The website does not show the vehicle's VAT treatment.");
+  if (!vehicle.example) problems.push("The van page's finance example (term, deposit, total payable) could not be read.");
+  if (!vehicle.photos.length) problems.push("No listing photograph was found on the van page.");
+  return { vehicle, activeInCrm, problems, renderable: problems.length === 0, fingerprint: vanFinanceFingerprint(vehicle), primary: primaryPhoto(vehicle.photos) };
 }
 
 async function downloadPhoto(url) {
@@ -163,6 +175,7 @@ async function render(body, ledger, supabase, { origin = "manual", handoffDueAt 
       make: vehicle.make, model: vehicle.model, derivative: vehicle.derivative, sizeLabel: vehicle.sizeLabel,
       year: vehicle.year, mileage: vehicle.mileage, transmission: vehicle.transmission, fuel: vehicle.fuel,
       monthlyExVat: live.monthlyExVat, initialExVat: live.initialExVat, termMonths: live.termMonths, priceBasis: live.priceBasis,
+      retail: live.retail, vat: live.vat, monthly: live.monthly, example: live.example,
     },
     priceFingerprint: check.fingerprint,
     checkedAt: live.checkedAt,
