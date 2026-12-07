@@ -110,6 +110,10 @@
     "api/muse.js": {
       "includeFiles": "docs/{muse-connector.openapi.json,JASMIN_MARKETING_CRM_CAPABILITY_MAP_V1.json}"
     },
+    "api/premium-reels.js": {
+      "maxDuration": 300,
+      "includeFiles": "assets/premium-reels/**"
+    },
     "api/application-received-event-retry.js": {
       "maxDuration": 30
     },
