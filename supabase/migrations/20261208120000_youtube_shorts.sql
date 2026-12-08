@@ -15,8 +15,8 @@ create table public.youtube_shorts_jobs (
   channel_id text not null,
   brand text not null references public.youtube_shorts_schedules,
   reel_id text not null,
-  asset_key text not null,
-  asset_size integer not null check (asset_size > 0),
+  asset_key text,
+  asset_size integer check (asset_size > 0),
   source_published_at timestamptz not null,
   publish_at timestamptz,
   upload_started_at timestamptz,
@@ -25,6 +25,7 @@ create table public.youtube_shorts_jobs (
   made_for_kids boolean not null,
   contains_synthetic_media boolean not null,
   approved_at timestamptz not null default now(),
+  queue_deadline_at timestamptz not null default (now() + interval '24 hours'),
   status text not null default 'queued' check (status in ('queued','uploading','processing','scheduled','published','attention','failed')),
   session_url text,
   video_id text,
@@ -35,6 +36,7 @@ create table public.youtube_shorts_jobs (
   deferred_until timestamptz,
   deferred_reason text,
   last_error text,
+  check (status in ('attention','failed') or (asset_key is not null and asset_size is not null)),
   unique (channel_id, asset_key),
   unique (channel_id, reel_id),
   unique (channel_id, publish_at)
@@ -126,7 +128,10 @@ language sql stable set search_path = '' as $$
     select j.id, j.brand, j.title, e.status, e.video_id, e.publish_at,
            null::timestamptz as published_at, null::timestamptz as confirmed_at, e.reason, e.deferred_until,
            e.status in ('queued','uploading','scheduled','processing','deferred')
-             and coalesce(e.publish_at < least(b.end_at, now()), false) as overdue
+             and coalesce(
+               least(e.publish_at, case when e.status in ('queued','uploading','deferred') then j.queue_deadline_at end)
+                 <= least(b.end_at, now()), false
+             ) as overdue
     from public.youtube_shorts_jobs j cross join bounds b
     join lateral (
       select ev.* from public.youtube_shorts_job_events ev

@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readYouTubeReport, summarizeYouTubeReport, validYouTubeReportDate } from "../lib/youtubeShortsReporting.js";
+import { youtubeShortsHealthRows } from "../lib/youtubeShortsHealth.js";
 
 const date = "2026-07-09";
 const channel = "UCoKzb708QIVPLO33HzUSA2A";
@@ -51,6 +52,28 @@ test("the reporting loader calls only the stored daily RPC and handles an unappl
   assert.match((await readYouTubeReport(db, date, channel)).unavailable, /unavailable/);
   assert.equal(validYouTubeReportDate("2026-02-30", "2026-12-08"), false);
   assert.equal(validYouTubeReportDate("2026-12-09", "2026-12-08"), false);
+});
+
+test("Agent Health warns on overdue queued uploads even before a publish slot is assigned", async () => {
+  const db = { from(table) {
+    let deadlineFilter;
+    return {
+      select() { return this; }, eq() { return this; }, in() { return this; },
+      gte() { return this; }, order() { return this; }, limit() { return this; },
+      single() { return this; }, maybeSingle() { return this; },
+      or(filter) { deadlineFilter = filter; return this; },
+      async abortSignal() {
+        if (table === "youtube_shorts_connection") return { data: { ready: true } };
+        if (table === "youtube_shorts_schedules") return { data: [{ brand: "rent2buy" }] };
+        if (deadlineFilter) assert.match(deadlineFilter, /publish_at\.lte\..*,queue_deadline_at\.lte\./);
+        return { data: null, count: deadlineFilter ? 2 : 0 };
+      },
+    };
+  } };
+  const rows = await youtubeShortsHealthRows((key, label, category, state, detail) => ({ key, state, detail }), db, {});
+  const brand = rows.find((row) => row.key === "youtube-shorts:rent2buy");
+  assert.equal(brand.state, "warning");
+  assert.match(brand.detail, /2 queued or uploading past their deadline/);
 });
 
 test("both dashboard cards use the existing overview and historical reads avoid Buffer", async () => {

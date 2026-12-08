@@ -1,8 +1,8 @@
 import { withCronHealth } from "../lib/cronHealthTelemetry.js";
-import { confirmShort, publishingEnabled, publishTime, secureMatch, ShortsError, uploadShort, verifyYouTube } from "../lib/youtubeShorts.js";
+import { confirmShort, publishingEnabled, publishTime, secureMatch, ShortsError, uploadShort, usableAsset, verifyYouTube } from "../lib/youtubeShorts.js";
 import {
   CONNECTION, data, HOUR, JOBS, mirrorCandidate, newMirrorJob, premiumLedger, publishedCandidates,
-  readRetainedAsset, releaseRetainedAsset, retainAsset, SCHEDULES, shortsDb, workerLease,
+  readRetainedAsset, releaseRetainedAsset, retainAsset, SCHEDULES, shortsDb, validateUploadStock, workerLease,
 } from "../lib/youtubeShortsStore.js";
 
 const minutes = (value) => value * 60_000;
@@ -12,32 +12,46 @@ async function mirrorPublished(db, schedules, auth, lease) {
   const now = Date.now();
   if (now - Date.parse(lease.current.last_scan_at) < HOUR) return 0;
   const ledger = premiumLedger();
-  const jobs = (await publishedCandidates(ledger, now - 72 * HOUR)).reverse();
+  const earliestApproval = Math.min(...[...schedules.values()].map((schedule) => Date.parse(schedule.approved_at)));
+  const jobs = await publishedCandidates(ledger, earliestApproval, {
+    includeUnavailable: true,
+    knownReelIds: async (ids) => new Set((await data(db.from(JOBS).select("reel_id")
+      .eq("channel_id", auth.id).in("reel_id", ids))).map((job) => job.reel_id)),
+  });
+  jobs.sort((a, b) => Date.parse(a.publishedAt) - Date.parse(b.publishedAt));
   const seen = new Set();
   for (let index = 0; index < jobs.length; index += 35) {
+    const assetKeys = jobs.slice(index, index + 35).map((job) => job.output?.pathname).filter(Boolean);
+    if (!assetKeys.length) continue;
     const existing = await data(db.from(JOBS).select("asset_key").eq("channel_id", auth.id)
-      .in("asset_key", jobs.slice(index, index + 35).map((job) => job.output.pathname)));
+      .in("asset_key", assetKeys));
     for (const job of existing) seen.add(job.asset_key);
   }
   let queued = 0;
   let remaining = false;
   for (const job of jobs) {
     const schedule = schedules.get(job.brand);
-    if (!mirrorCandidate(job, schedule) || seen.has(job.output.pathname)) continue;
+    const assetKey = job.output?.pathname;
+    if (!mirrorCandidate(job, schedule) || (assetKey && seen.has(assetKey))) continue;
     if (queued >= 12 || Date.now() - now > 55_000) {
       remaining = true;
       break;
     }
     const row = newMirrorJob(job, auth.id, schedule.synthetic_media);
     try {
+      if (job.status !== "published" || !usableAsset(job)) {
+        throw new ShortsError(job.deletedReason === "published_retention"
+          ? "The source Premium Reel expired before YouTube could retain its MP4."
+          : "The source Premium Reel MP4 is unavailable or no longer eligible for reuse.");
+      }
       await retainAsset(ledger, job);
     } catch (error) {
-      if (!(error instanceof ShortsError) && error?.name !== "BlobNotFoundError") throw error;
+      if (!(error instanceof ShortsError)) throw error;
       row.status = "attention";
-      row.last_error = "The existing Premium Reel could not be retained. Check its original private MP4.";
+      row.last_error = error.message;
     }
     await data(db.from(JOBS).upsert(row, { onConflict: "channel_id,reel_id", ignoreDuplicates: true }));
-    seen.add(job.output.pathname);
+    if (assetKey) seen.add(assetKey);
     queued += 1;
   }
   if (!remaining) await lease.save({ last_scan_at: iso(now) });
@@ -106,17 +120,19 @@ async function sendNext(db, lease, auth, schedules, enabled) {
     await deferUploads(db, auth.id, lease.current.upload_hold_until, holdReason);
     return 0;
   }
-  const [jobs, config] = await Promise.all([
-    data(db.from(JOBS).select("*").eq("channel_id", auth.id).in("brand", enabled)
+  const jobs = (await Promise.all(enabled.map((brand) =>
+    data(db.from(JOBS).select("*").eq("channel_id", auth.id).eq("brand", brand)
       .in("status", ["queued", "uploading"]).lte("next_check_at", iso()).order("status", { ascending: false })
-      .order("source_published_at").limit(1)),
-    data(db.from(CONNECTION).select("upload_hold_until").eq("id", true).single()),
-  ]);
-  const job = jobs[0];
-  if (Date.parse(config.upload_hold_until) > Date.now()) {
-    await deferUploads(db, auth.id, config.upload_hold_until, holdReason);
-    return 0;
-  }
+      .order("source_published_at").limit(1))))).flat();
+  if (!jobs.length) return 0;
+  const occupied = jobs.every((job) => job.session_url) ? [] : await data(db.from(JOBS).select("publish_at")
+    .eq("channel_id", auth.id).gte("publish_at", iso()).limit(700));
+  const candidate = jobs.map((job) => ({
+    job, when: job.session_url ? job.publish_at : publishTime(schedules.get(job.brand),
+      occupied.filter((row) => row.publish_at !== job.publish_at).map((row) => row.publish_at)),
+  })).filter(({ when }) => when).sort((a, b) => Number(Boolean(b.job.session_url)) - Number(Boolean(a.job.session_url)) ||
+    Date.parse(a.when) - Date.parse(b.when) || Date.parse(a.job.source_published_at) - Date.parse(b.job.source_published_at))[0];
+  const job = candidate?.job;
   if (!job) return 0;
   try {
     if (!job.session_url) {
@@ -133,15 +149,13 @@ async function sendNext(db, lease, auth, schedules, enabled) {
         await deferUploads(db, auth.id, until, "The configured channel upload cap has been reached.");
         return 0;
       }
-      const occupied = await data(db.from(JOBS).select("publish_at").eq("channel_id", auth.id)
-        .gte("publish_at", iso()).limit(700));
-      const when = publishTime(schedules.get(job.brand), occupied.filter((row) => row.publish_at !== job.publish_at).map((row) => row.publish_at));
-      await updateJob(db, job, { publish_at: when, upload_started_at: iso(), status: "uploading" });
+      await updateJob(db, job, { publish_at: candidate.when, upload_started_at: iso(), status: "uploading" });
     }
     const current = await data(db.from(SCHEDULES).select("enabled,approved_channel_id").eq("brand", job.brand).single());
     if (!current.enabled || current.approved_channel_id !== auth.id) return 0;
     const receipt = await uploadShort(job, auth, {
       persist: (fields) => updateJob(db, job, fields), readAsset: readRetainedAsset,
+      validateAsset: (row) => validateUploadStock(db, premiumLedger(), row),
     });
     await updateJob(db, job, { ...receipt, checked_at: iso(), next_check_at: iso(Date.now() + minutes(15)), deferred_until: null, deferred_reason: null });
     return 0;

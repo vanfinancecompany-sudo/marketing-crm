@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { confirmShort, publishingEnabled, publishTime, READ_SCOPE, suggestedMetadata, UPLOAD_SCOPE, uploadShort, verifyYouTube } from "../lib/youtubeShorts.js";
-import { mirrorCandidate, mp4Bytes } from "../lib/youtubeShortsStore.js";
+import { mirrorCandidate, mp4Bytes, publishedCandidates, validateUploadStock } from "../lib/youtubeShortsStore.js";
 
 const id = "UCoKzb708QIVPLO33HzUSA2A";
 const auth = { id, token: "mock-access-token" };
@@ -52,18 +52,23 @@ test("scoped approval mirrors existing selected videos and full future output, w
 
 test("publishing slots stagger the shared channel and follow London daylight saving", () => {
   const schedule = { start_hour: 8, end_hour: 22 };
-  const winter = Date.parse("2026-12-08T07:00Z");
-  const summer = Date.parse("2027-06-08T06:00Z");
+  const winter = Date.parse("2026-12-08T07:44Z");
+  const summer = Date.parse("2027-06-08T06:44Z");
   assert.equal(publishTime(schedule, [], winter), "2026-12-08T08:00:00.000Z");
-  assert.equal(publishTime(schedule, ["2026-12-08T08:00:00Z"], winter), "2026-12-08T08:15:00.000Z");
+  assert.equal(publishTime(schedule, ["2026-12-08T08:00:00Z"], winter), null);
+  assert.equal(publishTime(schedule, ["2026-12-08T08:00:00Z"], Date.parse("2026-12-08T07:55Z")), "2026-12-08T08:15:00.000Z");
   assert.equal(publishTime(schedule, [], summer), "2027-06-08T07:00:00.000Z");
+  assert.equal(publishTime(schedule, [], Date.parse("2026-12-08T22:00Z")), null);
 });
 
 test("new upload persists its private scheduled session before sending source bytes", async () => {
   let durableSession = null;
+  let validated = false;
   const result = await uploadShort(job, auth, {
     now, readAsset: async () => bytes, persist: async (fields) => { durableSession = fields.session_url; },
+    validateAsset: async () => { validated = true; },
     fetcher: async (url, options) => {
+      assert.equal(validated, true);
       if (options.method === "POST") {
         assert.match(url, /uploadType=resumable/);
         assert.deepEqual(JSON.parse(options.body).status.privacyStatus, "private");
@@ -84,6 +89,7 @@ test("retries probe the saved session and send only missing bytes or recover the
   let transfer = 0;
   const options = {
     now, readAsset: async () => bytes, persist: async () => assert.fail("Do not create a replacement session"),
+    validateAsset: async () => {},
     fetcher: async (_, init) => {
       assert.equal(init.method, "PUT");
       if (init.headers["Content-Range"] === "bytes */16") {
@@ -98,6 +104,7 @@ test("retries probe the saved session and send only missing bytes or recover the
   assert.equal(transfer, 8);
   const recovered = await uploadShort({ ...job, session_url: session }, auth, {
     ...options, fetcher: async () => Response.json(video),
+    validateAsset: async () => assert.fail("Receipt reconciliation must not upload again"),
   });
   assert.equal(recovered.video_id, videoId);
   await assert.rejects(uploadShort({ ...job, session_url: session }, auth, {
@@ -108,6 +115,7 @@ test("retries probe the saved session and send only missing bytes or recover the
 test("provider channel limits defer the queue and expired uncompleted uploads can safely be rescheduled", async () => {
   await assert.rejects(uploadShort(job, auth, {
     now, readAsset: async () => bytes,
+    validateAsset: async () => {},
     fetcher: async () => Response.json({ error: { errors: [{ reason: "uploadLimitExceeded" }] } }, { status: 403 }),
   }), { dailyLimit: true, disposition: "retry" });
   await assert.rejects(uploadShort({ ...job, session_url: session }, auth, {
@@ -115,6 +123,52 @@ test("provider channel limits defer the queue and expired uncompleted uploads ca
     readAsset: async () => assert.fail("Never send bytes after the scheduled time"),
     fetcher: async () => new Response(null, { status: 308 }),
   }), { disposition: "reschedule" });
+});
+
+test("both upload paths halt on stale stock or changed pricing before sending media bytes", async () => {
+  for (const brand of ["vanfinance", "rent2buy"]) {
+    const source = {
+      brand, status: "published", registration: "AB23CDE", priceFingerprint: "original",
+      output: { pathname: "private/path.mp4" },
+    };
+    const ledger = { getJob: async () => source };
+    const row = { ...job, brand, asset_key: source.output.pathname, reel_id: "source" };
+    const check = (liveResult) => (queued) => validateUploadStock(null, ledger, queued, async (_, actualBrand, registration) => {
+      assert.equal(actualBrand, brand);
+      assert.equal(registration, source.registration);
+      return liveResult;
+    });
+    await check({ renderable: true, fingerprint: "original" })(row);
+    await assert.rejects(uploadShort(row, auth, {
+      now, readAsset: async () => bytes, validateAsset: check({ renderable: true, fingerprint: "revised" }),
+      fetcher: async () => assert.fail("A repriced Reel must not start a YouTube upload"),
+    }), { disposition: "attention" });
+    await assert.rejects(uploadShort({ ...row, session_url: session }, auth, {
+      now, readAsset: async () => bytes, validateAsset: check({ renderable: false, fingerprint: "original" }),
+      fetcher: async (_, options) => {
+        assert.equal(options.headers["Content-Range"], "bytes */16");
+        return new Response(null, { status: 308 });
+      },
+    }), { disposition: "attention" });
+    await assert.rejects(validateUploadStock(null, ledger, row, async () => { throw Error("timeout"); }), { disposition: "retry" });
+  }
+});
+
+test("discovery recovers unseen approvals beyond 72 hours, including expired media", async () => {
+  const ids = ["20261201080000-ab23cde-", "20261202080000-ab23cde-"].map((id) => id + "a".repeat(32));
+  const blobs = ids.map((id) => ({ pathname: `live/jobs/${id}/04-published.json`, uploadedAt: "2026-12-02T09:00Z" }));
+  const ledger = {
+    namespace: "live/",
+    getJob: async (id) => {
+      assert.equal(id, ids[1]);
+      return { jobId: id, origin: "automation", brand: "rent2buy", status: "deleted",
+        deletedReason: "published_retention", publishedAt: "2026-12-02T08:00Z" };
+    },
+  };
+  const result = await publishedCandidates(ledger, Date.parse("2026-12-01T00:00Z"), {
+    includeUnavailable: true, knownReelIds: async () => new Set([ids[0]]), listPage: async () => ({ blobs }),
+  });
+  assert.deepEqual(result.map((reel) => reel.deletedReason), ["published_retention"]);
 });
 
 test("delivery confirmation distinguishes private scheduling from public processing success", async () => {
