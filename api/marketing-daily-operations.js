@@ -1,4 +1,5 @@
 import { createClient } from "@supabase/supabase-js";
+import { readYouTubeReport, validYouTubeReportDate, youtubeReportAllowed } from "../lib/youtubeShortsReporting.js";
 import {
   DAILY_ACTIVITY_TYPES,
   DEFAULT_DAILY_TARGETS,
@@ -358,10 +359,24 @@ export default async function handler(request, response) {
       return response.status(200).json({ ok: true });
     }
     if (action === "overview") {
+      const date = assertDateKey(body.activity_date);
+      const [result, youtube] = await Promise.all([
+        overview(supabase, date),
+        request[youtubeReportAllowed] !== false && validYouTubeReportDate(date)
+          ? readYouTubeReport(supabase, date, process.env.YOUTUBE_CHANNEL_ID)
+              .catch(() => ({ date, unavailable: "Stored YouTube reporting is currently unavailable." }))
+          : null,
+      ]);
       return response.status(200).json({
         ok: true,
-        ...(await overview(supabase, assertDateKey(body.activity_date))),
+        ...result, youtube,
       });
+    }
+    if (action === "youtubeShortsHistory") {
+      if (request[youtubeReportAllowed] === false) throw new ApiError(401, "Unlock the CRM to view YouTube publishing records.");
+      const date = assertDateKey(body.activity_date);
+      if (!validYouTubeReportDate(date)) throw new ApiError(400, "Choose today or an earlier UK reporting date.");
+      return response.status(200).json({ ok: true, youtube: await readYouTubeReport(supabase, date, process.env.YOUTUBE_CHANNEL_ID) });
     }
     if (action === "vanscoEmailToday") {
       const dateKey = assertDateKey(body.activity_date);

@@ -23,6 +23,7 @@ import {
 } from "../services/marketingAccess.js";
 import AIVisibilityWidget from "../components/AIVisibilityWidget.jsx";
 import Ga4PipelinePanel from "../components/Ga4PipelinePanel.jsx";
+import YouTubeShortsReporting, { YouTubeShortsDailyCard } from "../components/YouTubeShortsReporting.jsx";
 import { groupContentOperationsMetrics } from "../lib/contentOperationsBrandGroups.js";
 
 const WEEKDAYS = [
@@ -915,7 +916,7 @@ export default function DashboardPage({ onNavigate }) {
                 <p>{group.description}</p>
               </div>
               <span className="operations-brand-group__count">
-                {group.metrics.length + (group.key === "vansco" ? 1 : 0)} cards
+                {group.metrics.length + (group.key === "shared" ? 0 : 1)} cards
               </span>
             </div>
             <div className="operations-activity-grid">
@@ -937,10 +938,14 @@ export default function DashboardPage({ onNavigate }) {
                   onOpen={() => onNavigate?.("Vansco Google Vehicle Ads")}
                 />
               ) : null}
+              {["van-finance", "rent2buy"].includes(group.key) && (
+                <YouTubeShortsDailyCard report={overview?.youtube} brand={group.key === "van-finance" ? "vanfinance" : "rent2buy"} />
+              )}
             </div>
           </section>
         ))}
       </div>
+      <YouTubeShortsReporting today={today} todayReport={overview?.youtube} />
       <AIVisibilityWidget onOpen={() => onNavigate?.("AI Visibility")} />
       <Ga4PipelinePanel />
 

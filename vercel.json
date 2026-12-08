@@ -1,6 +1,7 @@
 {
   "git": {
     "deploymentEnabled": {
+      "codex/youtube-shorts": false,
       "feature/vehicle-image-suite-dealerkit-bridge": false,
       "codex/branded-story-previews": false,
       "codex/story-artwork-publishing-integration": false,
@@ -108,9 +109,19 @@
     {
       "path": "/api/facebook-reel-comments",
       "schedule": "50 8-22/2 * * *"
+    },
+    {
+      "path": "/api/youtube-shorts-worker",
+      "schedule": "*/15 * * * *"
     }
   ],
   "functions": {
+    "api/youtube-shorts-worker.js": {
+      "maxDuration": 300
+    },
+    "api/youtube-shorts.js": {
+      "maxDuration": 180
+    },
     "api/muse.js": {
       "includeFiles": "docs/{muse-connector.openapi.json,JASMIN_MARKETING_CRM_CAPABILITY_MAP_V1.json}"
     },
