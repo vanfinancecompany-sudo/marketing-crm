@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { confirmShort, publishingEnabled, publishTime, READ_SCOPE, suggestedMetadata, UPLOAD_SCOPE, uploadShort, verifyYouTube } from "../lib/youtubeShorts.js";
-import { mirrorCandidate, mp4Bytes, publishedCandidates, validateUploadStock } from "../lib/youtubeShortsStore.js";
+import { mirrorCandidate, mp4Bytes, newMirrorJob, publishedCandidates, validateUploadStock } from "../lib/youtubeShortsStore.js";
 
 const id = "UCoKzb708QIVPLO33HzUSA2A";
 const auth = { id, token: "mock-access-token" };
@@ -15,6 +15,14 @@ const now = () => Date.parse("2026-12-08T10:00:00Z");
 const session = "https://www.googleapis.com/upload/youtube/v3/videos?upload_id=mock";
 const job = { publish_at: "2026-12-08T11:00:00Z", asset_size: 16, title: "Title", description: "Description" };
 const bytes = Buffer.concat([Buffer.alloc(4), Buffer.from("ftyp"), Buffer.alloc(8)]);
+
+test("a generated mirror job preserves the source publication timestamp", () => {
+  const publishedAt = "2026-12-08T08:30:00Z";
+  const record = newMirrorJob({ brand: "rent2buy", jobId: "source", publishedAt,
+    output: { pathname: "renders/source.mp4", sizeBytes: 16 } }, id, false);
+  assert.equal(record.source_published_at, publishedAt);
+  assert.equal(record.reel_id, "source");
+});
 
 test("only explicit CRM Production activation can enable the worker", () => {
   assert.equal(publishingEnabled({ VERCEL_ENV: "production" }), false);
