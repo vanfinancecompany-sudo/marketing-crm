@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import {
   BRANDS, LIMITS, QUOTA, commentMessage, evaluateExistingComments, listingBaseUrl, matchTasksToReels,
-  monthlyCap, quotaDecision, reelIndexWindow, trackedListingUrl,
+  followUpAffordable, monthlyCap, quotaDecision, reelIndexWindow, trackedListingUrl,
 } from "../lib/reelComments/plan.js";
 import { ProxyError, containsCredential, executeBatch, identityOp, isEndOfList, pageTokenOp, postCommentOp, redact } from "../lib/reelComments/graphBatch.js";
 import { planReadBatch, readCommentThread, runReelComments } from "../lib/reelComments/worker.js";
@@ -211,6 +211,9 @@ function createFacebook() {
         if (comment && fb.unreadable.has(comment.id)) { items.push(noObject(op, comment.id)); continue; }
         if (comment) {
           const [video, cid] = comment.id.split("_");
+          const readBack = String(op.name || "").startsWith("rb_");
+          if (readBack && fb.readBackFails?.has(video)) { items.push({ code: 500, headers: [], body: JSON.stringify({ error: { code: 2, message: "Service temporarily unavailable" } }) }); continue; }
+          if (readBack && fb.readBackText?.[video]) { items.push(ok(op, { ...comment, message: fb.readBackText[video], id: `9${video}_${cid}`, from: { id: comment.from.id, name: fb.pages[comment.from.id]?.name }, permalink_url: `https://www.facebook.com/reel/${video}/?comment_id=${cid}` })); continue; }
           items.push(ok(op, { ...comment, id: `9${video}_${cid}`, from: { id: comment.from.id, name: fb.pages[comment.from.id]?.name || "Personal profile" }, permalink_url: `https://www.facebook.com/reel/${video}/?comment_id=${cid}` }));
           continue;
         }
@@ -749,10 +752,87 @@ test("health: execution and delivery are reported separately; overdue new Reels 
   const rows = reelCommentHealthFromSnapshot(item, { tasks, counts: { used31d: 4, usedToday: 4 }, identity: {}, lastRun: { at: "2026-12-09T11:53:05Z", ok: true, state: "checked", posted: 0, proxyCalls: 1, errors: [] } }, { now: new Date(now), environment: ENV });
   const last = rows.find((r) => r.key === "reel-comments:last-run");
   assert.equal(last.state, "warning", "a clean run that delivered nothing while a Reel is overdue is not healthy");
-  assert.match(last.detail, /^Execution: completed \(checked, 1 proxy calls\)\. Delivery: 0 comments confirmed on Facebook; 2 new Reels still waiting \(1 overdue\)\./);
+  assert.match(last.detail, /^Execution: completed \(checked, 1 proxy calls\)\. Delivery: 0 verified on Facebook; 2 new Reels still waiting \(1 overdue\)\./);
   const brand = rows.find((r) => r.key === "reel-comments:rent2buy");
   assert.equal(brand.state, "warning");
-  assert.match(brand.detail, /^Delivery overdue: a new Reel has waited 3 h without its comment\. 1 delivered in 24 h \(confirmed on Facebook by read-back\), last at 08:50 UTC\./);
-  const fine = reelCommentHealthFromSnapshot(item, { tasks: tasks.slice(1), counts: {}, identity: {}, lastRun: { at: "2026-12-09T12:50:00Z", ok: true, state: "posted", posted: 1, proxyCalls: 2, errors: [] } }, { now: new Date(now), environment: ENV });
+  assert.match(brand.detail, /^Delivery overdue: a new Reel has waited 3 h without its comment\. 1 delivered and verified on Facebook in 24 h \(last post 08:50 UTC\)\./);
+  const fine = reelCommentHealthFromSnapshot(item, { tasks: tasks.slice(1), counts: {}, identity: {}, lastRun: { at: "2026-12-09T12:50:00Z", ok: true, state: "posted", posted: 1, verified: 1, unverified: 0, mismatched: 0, proxyCalls: 2, errors: [] } }, { now: new Date(now), environment: ENV });
   assert.equal(fine.find((r) => r.key === "reel-comments:last-run").state, "healthy");
+});
+
+// ---------------------------------------------------------------- PR #752 review corrections
+
+test("follow-up budget: the extra read is made only if the write after it is still affordable", () => {
+  // Counts are as the worker holds them after the first read of the run.
+  assert.equal(followUpAffordable({ usedThisRun: 1, usedToday: 38, used31d: 38 }).allowed, true, "follow-up 39th, write 40th");
+  assert.equal(followUpAffordable({ usedThisRun: 1, usedToday: 39, used31d: 39 }).reason, "no_write_after_follow_up:daily_cap");
+  assert.equal(followUpAffordable({ usedThisRun: 1, usedToday: 40, used31d: 40 }).reason, "daily_cap");
+  assert.equal(followUpAffordable({ usedThisRun: 1, usedToday: 5, used31d: 899 }).reason, "no_write_after_follow_up:monthly_cap");
+  assert.equal(followUpAffordable({ usedThisRun: 1, usedToday: 5, used31d: 599, history: true }).reason, "no_write_after_follow_up:history_reserve");
+  assert.equal(followUpAffordable({ usedThisRun: 1, usedToday: 5, used31d: 599, history: false }).allowed, true, "new Reels are not held by the history reserve");
+  assert.equal(followUpAffordable({ usedThisRun: 2, usedToday: 5, used31d: 5 }).reason, "no_write_after_follow_up:run_cap");
+});
+
+test("follow-up budget: with one daily call left after the read, no follow-up is spent and the Reels wait", async () => {
+  const { fb, store } = incidentScenario();
+  for (let i = 0; i < 38; i += 1) store.calls.push({ called_at: "2026-12-09T08:00:00.000Z" });
+  const result = await run(store, fb, { at: Date.parse("2026-12-09T11:53:03Z") });
+  assert.equal(result.proxyCalls, 1, "only the read; the 40th call is kept rather than spent on a read that cannot lead to a post");
+  assert.ok(result.deferred.some((d) => d.purpose === "follow_up" && d.reason === "no_write_after_follow_up:daily_cap"));
+  assert.equal(fb.posts.length, 0);
+  assert.ok(store.tasks.filter((t) => t.status === "resolved").length >= 3, "matched, checked and posted on a later run");
+  // Next day the budget is back: the resolved Reels are checked by video ID and posted, once each.
+  const next = await run(store, fb, { at: Date.parse("2026-12-10T08:50:00Z") });
+  assert.equal(next.posted.length, 3);
+  assert.equal(new Set(fb.posts.map((p) => p.videoId)).size, 3);
+});
+
+test("follow-up budget: two calls short of the monthly cap, the follow-up is not made", async () => {
+  const { fb, store } = incidentScenario();
+  for (let i = 0; i < 898; i += 1) store.calls.push({ called_at: "2026-12-01T08:00:00.000Z" });
+  const result = await run(store, fb, { at: Date.parse("2026-12-09T11:53:03Z") });
+  assert.equal(result.proxyCalls, 1);
+  assert.ok(result.deferred.some((d) => d.reason === "no_write_after_follow_up:monthly_cap"));
+  assert.equal(fb.posts.length, 0);
+});
+
+test("delivery outcomes: verified, unverified (no read-back) and text mismatches are kept apart", async () => {
+  const { fb, store } = scenario();
+  fb.readBackFails = new Set(["4001"]);
+  fb.readBackText = { "5001": "edited by Facebook" };
+  const result = await run(store, fb);
+  assert.deepEqual(result.posted.map((p) => [p.videoId, p.outcome, p.verified]).sort(), [["4001", "unverified", false], ["5001", "mismatch", false]]);
+  assert.equal(result.state, "partial");
+  const lastRun = await store.getState("last_run");
+  assert.deepEqual([lastRun.posted, lastRun.verified, lastRun.unverified, lastRun.mismatched], [2, 0, 1, 1]);
+  const snapshot = { tasks: store.tasks.map((t) => ({ ...t, origin: t.origin, updated_at: t.updated_at || new Date(NOW).toISOString() })), counts: {}, identity: {}, lastRun };
+  const rows = reelCommentHealthFromSnapshot(item, snapshot, { now: new Date(NOW + 60000), environment: ENV });
+  const r2b = rows.find((r) => r.key === "reel-comments:rent2buy");
+  assert.equal(r2b.state, "warning");
+  assert.match(r2b.detail, /^0 delivered and verified on Facebook in 24 h \(last post \d\d:\d\d UTC\); 1 posted but NOT verified \(read-back failed\)\./);
+  const vfc = rows.find((r) => r.key === "reel-comments:vanfinance");
+  assert.equal(vfc.state, "warning");
+  assert.match(vfc.detail, /1 posted with different text on Facebook/);
+  const last = rows.find((r) => r.key === "reel-comments:last-run");
+  assert.equal(last.state, "warning");
+  assert.match(last.detail, /^Execution: partial \(completed with errors\) \(partial, 2 proxy calls\)\. Delivery: 0 verified on Facebook, 1 posted but not verified, 1 posted with different text\./);
+});
+
+test("health: a partial run or an overdue Reel warns even when other comments were delivered", () => {
+  const now = Date.parse("2026-12-09T13:00:00Z");
+  const delivered = { brand: "vanfinance", status: "posted", origin: "new", sent_at: "2026-12-09T12:30:00Z", posted_at: "2026-12-09T12:50:30Z" };
+  const overdue = { brand: "rent2buy", status: "resolved", origin: "new", sent_at: "2026-12-09T09:40:00Z" };
+  const base = { at: "2026-12-09T12:50:00Z", ok: true, state: "posted", posted: 1, verified: 1, unverified: 0, mismatched: 0, proxyCalls: 2, errors: [] };
+  const lastRow = (tasks, lastRun) => reelCommentHealthFromSnapshot(item, { tasks, counts: {}, identity: {}, lastRun }, { now: new Date(now), environment: ENV }).find((r) => r.key === "reel-comments:last-run");
+  assert.equal(lastRow([delivered], base).state, "healthy");
+  const withOverdue = lastRow([delivered, overdue], base);
+  assert.equal(withOverdue.state, "warning");
+  assert.match(withOverdue.detail, /Delivery: 1 verified on Facebook; 1 new Reel still waiting \(1 overdue\)\./);
+  const partial = lastRow([delivered], { ...base, ok: false, state: "partial", errors: ["Rent2Buy: stock availability could not be read; nothing posted for this brand."] });
+  assert.equal(partial.state, "warning");
+  assert.match(partial.detail, /^Execution: partial \(completed with errors\).*Delivery: 1 verified on Facebook\. Rent2Buy: stock availability/);
+  // A run recorded before outcomes were split is not presented as verified.
+  const legacy = lastRow([delivered], { at: base.at, ok: true, state: "posted", posted: 2, proxyCalls: 2, errors: [] });
+  assert.equal(legacy.state, "warning");
+  assert.match(legacy.detail, /Delivery: 0 verified on Facebook, 2 posted but not verified/);
 });
