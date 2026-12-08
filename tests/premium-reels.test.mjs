@@ -364,3 +364,95 @@ test("brand templates resolve their opening layout; VFC is renderable but not pu
   assert.equal(vfc.publishable, false);
   assert.throws(() => introLayoutFor({ ...r2b, introFrames: 100 }), (error) => error.code === "template_mismatch");
 });
+
+test("Buffer handoff media: HEAD probe and Range reads are answered, not refused", async () => {
+  const { default: handler, parseByteRange, sendMedia } = await import("../api/premium-reels.js");
+  const { Readable } = await import("node:stream");
+  const video = Buffer.from("0123456789abcdefghij"); // 20 bytes
+  const opened = [];
+  // Fake private-Blob reader: honours one Range like the store does (206 + content-range).
+  const open = async (range) => {
+    opened.push(range);
+    let body = video;
+    const headers = new Headers();
+    if (range) {
+      const [, a, b] = /bytes=(\d*)-(\d*)/.exec(range);
+      const start = a === "" ? video.length - Number(b) : Number(a);
+      const end = a === "" || b === "" ? video.length - 1 : Math.min(Number(b), video.length - 1);
+      if (start >= video.length) throw new Error("Failed to fetch blob: 416 Range Not Satisfiable");
+      body = video.subarray(start, end + 1);
+      headers.set("content-range", `bytes ${start}-${end}/${video.length}`);
+    }
+    let cancelled = false;
+    const stream = Readable.toWeb(Readable.from([body]));
+    const originalCancel = stream.cancel.bind(stream);
+    stream.cancel = async () => { cancelled = true; return originalCancel(); };
+    return { statusCode: 200, stream, headers, blob: { size: body.length }, wasCancelled: () => cancelled };
+  };
+  const { Writable } = await import("node:stream");
+  const makeRes = () => {
+    const chunks = [];
+    const res = new Writable({ write(chunk, _enc, done) { chunks.push(chunk); done(); } });
+    Object.assign(res, { statusCode: 0, headers: {}, body: null,
+      setHeader(k, v) { this.headers[k.toLowerCase()] = v; }, status(code) { this.statusCode = code; return this; },
+      json(body) { this.body = body; this.end(); return this; }, text: () => Buffer.concat(chunks).toString() });
+    return res;
+  };
+
+  // HEAD: headers only, full size, the store stream is cancelled rather than downloaded.
+  const head = makeRes();
+  await sendMedia({ method: "HEAD", headers: {} }, head, { open, filename: "AB12CDE.mp4" });
+  assert.equal(head.statusCode, 200);
+  assert.equal(head.headers["content-type"], "video/mp4");
+  assert.equal(head.headers["content-length"], "20");
+  assert.equal(head.headers["accept-ranges"], "bytes");
+  assert.equal(head.text(), "");
+  assert.equal(opened.at(-1), "bytes=0-0");
+
+  // Plain GET: whole file.
+  const full = makeRes();
+  await sendMedia({ method: "GET", headers: {} }, full, { open, filename: "AB12CDE.mp4" });
+  assert.equal(full.statusCode, 200);
+  assert.equal(full.text(), video.toString());
+  assert.equal(full.headers["content-length"], "20");
+
+  // Range GET: 206 with Content-Range, as video fetchers use to find the moov atom.
+  const part = makeRes();
+  await sendMedia({ method: "GET", headers: { range: "bytes=5-9" } }, part, { open, filename: "AB12CDE.mp4" });
+  assert.equal(part.statusCode, 206);
+  assert.equal(part.headers["content-range"], "bytes 5-9/20");
+  assert.equal(part.headers["content-length"], "5");
+  assert.equal(part.text(), "56789");
+
+  const tail = makeRes();
+  await sendMedia({ method: "GET", headers: { range: "bytes=-4" } }, tail, { open, filename: "AB12CDE.mp4" });
+  assert.equal(tail.statusCode, 206);
+  assert.equal(tail.text(), "ghij");
+
+  const beyond = makeRes();
+  await sendMedia({ method: "GET", headers: { range: "bytes=50-" } }, beyond, { open, filename: "AB12CDE.mp4" });
+  assert.equal(beyond.statusCode, 416);
+
+  // Malformed or multi-part ranges fall back to the whole file.
+  assert.equal(parseByteRange("bytes=0-1,5-6"), null);
+  assert.equal(parseByteRange("bytes=9-3"), null);
+  assert.equal(parseByteRange("items=0-1"), null);
+  assert.equal(parseByteRange(" bytes=0- "), "bytes=0-");
+
+  // HEAD on the signed handoff route reaches the media check (403 for a forged link), not the access-key wall (401).
+  const res = { statusCode: 0, headers: {}, setHeader(k, v) { this.headers[k] = v; }, status(code) { this.statusCode = code; return this; }, json(body) { this.body = body; return this; } };
+  const previousKey = process.env.MARKETING_CUSTOMER_DATABASE_API_KEY;
+  process.env.MARKETING_CUSTOMER_DATABASE_API_KEY = "test-key";
+  try {
+    await handler({ method: "HEAD", headers: {}, query: { action: "media", handoff: "1", jobId: "job-1", exp: String(Math.floor(Date.now() / 1000) + 60), sig: "forged" } }, res);
+  } finally {
+    if (previousKey === undefined) delete process.env.MARKETING_CUSTOMER_DATABASE_API_KEY;
+    else process.env.MARKETING_CUSTOMER_DATABASE_API_KEY = previousKey;
+  }
+  assert.equal(res.statusCode, 403);
+});
+
+test("photographs from 960 px wide are accepted for both brands", async () => {
+  const { brandTemplate } = await import("../lib/premiumReels/templates.js");
+  for (const brand of ["rent2buy", "vanfinance"]) assert.equal(brandTemplate(brand).current.minimumPhotoWidth, 960, brand);
+});

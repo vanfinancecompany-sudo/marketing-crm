@@ -308,6 +308,50 @@ export function publicJob(job) {
   };
 }
 
+// One byte range ("bytes=a-b", "bytes=a-" or "bytes=-n"). Anything else is served in full, as HTTP allows.
+export function parseByteRange(header) {
+  const match = /^bytes=(\d*)-(\d*)$/.exec(String(header || "").trim());
+  if (!match || (match[1] === "" && match[2] === "")) return null;
+  if (match[1] !== "" && match[2] !== "" && Number(match[2]) < Number(match[1])) return null;
+  return `bytes=${match[1]}-${match[2]}`;
+}
+
+// Sends a stored render. Buffer (and the Facebook/Instagram fetchers behind it) probe a video URL with
+// HEAD and read it with Range requests, so both are answered here, not only a plain GET.
+export async function sendMedia(request, response, { open, filename, download = false }) {
+  const head = request.method === "HEAD";
+  // HEAD asks the store for one byte, which reports the total size without downloading the video.
+  const range = head ? "bytes=0-0" : parseByteRange(request.headers?.range);
+  let media;
+  try {
+    media = await open(range);
+  } catch (error) {
+    if (range && /\b416\b/.test(String(error?.message || ""))) return response.status(416).json({ ok: false, message: "Requested range not satisfiable." });
+    throw error;
+  }
+  if (!media) return response.status(404).json({ ok: false, message: "Video not found." });
+  const contentRange = String(media.headers?.get?.("content-range") || "");
+  const total = Number(/\/(\d+)$/.exec(contentRange)?.[1]) || null;
+  const partial = Boolean(contentRange) && !head;
+  response.status(partial ? 206 : 200);
+  response.setHeader("Content-Type", "video/mp4");
+  response.setHeader("Accept-Ranges", "bytes");
+  response.setHeader("Cache-Control", "private, no-store, max-age=0");
+  response.setHeader("X-Content-Type-Options", "nosniff");
+  response.setHeader("X-Robots-Tag", "noindex");
+  response.setHeader("Content-Disposition", `${download ? "attachment" : "inline"}; filename="${filename}"`);
+  if (head) {
+    const length = contentRange ? total : media.blob?.size;
+    if (length) response.setHeader("Content-Length", String(length));
+    await media.stream?.cancel?.().catch(() => {});
+    return response.end();
+  }
+  if (partial) response.setHeader("Content-Range", contentRange);
+  if (media.blob?.size) response.setHeader("Content-Length", String(media.blob.size));
+  await streamPipeline(Readable.fromWeb(media.stream), response);
+  return undefined;
+}
+
 async function streamMedia(request, response) {
   const link = verifyMediaLink(request.query || {});
   if (!link) return response.status(403).json({ ok: false, message: "This video link is invalid or has expired." });
@@ -315,23 +359,16 @@ async function streamMedia(request, response) {
   const job = await ledger.getJob(link.jobId);
   const servable = link.handoff ? ["ready", "scheduled", "published"].includes(job?.status) && job?.origin === "automation" : job?.status === "ready";
   if (!job || job.source !== PREMIUM_REEL_SOURCE || !servable) return response.status(404).json({ ok: false, message: "Video not found." });
-  const media = await ledger.openRender(job);
-  if (!media) return response.status(404).json({ ok: false, message: "Video not found." });
-  response.status(200);
-  response.setHeader("Content-Type", "video/mp4");
-  if (media.blob?.size) response.setHeader("Content-Length", String(media.blob.size));
-  response.setHeader("Cache-Control", "private, no-store, max-age=0");
-  if (media.blob?.size) response.setHeader("Accept-Ranges", "none");
-  response.setHeader("X-Content-Type-Options", "nosniff");
-  response.setHeader("X-Robots-Tag", "noindex");
-  response.setHeader("Content-Disposition", `${link.download ? "attachment" : "inline"}; filename="${job.registration}-premium-reel-${job.templateId}.mp4"`);
-  await streamPipeline(Readable.fromWeb(media.stream), response);
-  return undefined;
+  return sendMedia(request, response, {
+    open: (range) => ledger.openRender(job, { range }),
+    filename: `${job.registration}-premium-reel-${job.templateId}.mp4`,
+    download: link.download,
+  });
 }
 
 export default async function handler(request, response) {
   response.setHeader("Cache-Control", "no-store, max-age=0");
-  if (request.method === "GET" && request.query?.action === "media") {
+  if ((request.method === "GET" || request.method === "HEAD") && request.query?.action === "media") {
     try {
       return await streamMedia(request, response);
     } catch (error) {
