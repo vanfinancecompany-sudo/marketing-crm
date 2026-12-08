@@ -674,3 +674,85 @@ test("a halt is shown as critical in Agent Health", () => {
   const rows = reelCommentHealthFromSnapshot(item, { tasks: [], counts: { used31d: 1, usedToday: 1 }, identity: {}, halt: { at: new Date(NOW).toISOString(), reason: "test" } }, { now: new Date(NOW), environment: ENV });
   assert.equal(rows.find((r) => r.key === "reel-comments:halt").state, "critical");
 });
+
+// ---------------------------------------------------------------- delivery incident (8 Dec 2026, 11:53 run)
+
+function incidentScenario() {
+  // Facebook already shows the 11:30/11:40 Reels, but Buffer's receipts for them are not in the CRM yet
+  // (Buffer's monitoring reserve delayed reconciliation), so every recorded Reel sits one place lower
+  // in the Page's list than the receipt count predicts.
+  const fb = createFacebook();
+  fb.addReel(R2B, "3170167136519675", "LA24WZJ", "2026-12-09T09:40:00Z");
+  fb.addReel(R2B, "2209732543283628", "YJ66XCZ", "2026-12-09T10:40:04Z");
+  fb.addReel(R2B, "1426761007195202", "BG72FBV", "2026-12-09T11:40:02Z");
+  fb.addReel(VFC, "1819718519237519", "MK73HZV", "2026-12-09T10:30:20Z");
+  fb.addReel(VFC, "30303920019210821", "BJ72PLF", "2026-12-09T11:30:16Z");
+  const store = createMemoryStore({
+    events: {
+      rent2buy: [event("b-r2", "YJ66XCZ", "2026-12-09T10:40:15Z"), event("b-r1", "LA24WZJ", "2026-12-09T09:40:10Z")],
+      vanfinance: [event("b-v1", "MK73HZV", "2026-12-09T10:30:32Z")],
+    },
+  });
+  return { fb, store };
+}
+
+test("delivery: Reels found away from the estimated position are checked and commented in the same run", async () => {
+  const { fb, store } = incidentScenario();
+  const result = await run(store, fb, { at: Date.parse("2026-12-09T11:53:03Z") });
+  assert.equal(result.ok, true, JSON.stringify(result.errors));
+  assert.equal(result.proxyCalls, 3, "read, follow-up comment check, write: within the 3-call run cap");
+  assert.equal(result.followUpChecks, 3);
+  assert.deepEqual(fb.posts.map((p) => [p.videoId, p.author]).sort(), [
+    ["1819718519237519", VFC], ["2209732543283628", R2B], ["3170167136519675", R2B],
+  ], "each comment lands on its own Reel, by its own Page; the unrecorded Reels are untouched");
+  assert.ok(store.tasks.every((t) => t.status === "posted" && t.author_id === t.page_id));
+  // The follow-up batch only reads (by video ID) and re-verifies identity; it never posts.
+  const follow = fb.batches[1];
+  assert.ok(follow.some((op) => op.relative_url.startsWith("me?")) && !follow.some((op) => op.method === "POST"));
+  assert.ok(follow.some((op) => op.relative_url.startsWith("2209732543283628/comments?")));
+
+  const again = await run(store, fb, { at: Date.parse("2026-12-09T13:50:00Z") });
+  assert.equal(fb.posts.length, 3, "no duplicates on the next run");
+  assert.equal(again.posted.length, 0);
+});
+
+test("delivery: a manual comment seen in the follow-up check still prevents posting", async () => {
+  const { fb, store } = incidentScenario();
+  fb.addComment("2209732543283628", R2B, "View this van: https://www.rent2buyvans.co.uk/van-pages/yj66xcz");
+  await run(store, fb, { at: Date.parse("2026-12-09T11:53:03Z") });
+  assert.ok(!fb.posts.some((p) => p.videoId === "2209732543283628"));
+  assert.equal(store.tasks.find((t) => t.registration === "YJ66XCZ").status, "already_commented");
+});
+
+test("delivery: without room for a follow-up and a write, the follow-up waits for the next run", async () => {
+  const { fb, store } = incidentScenario();
+  for (let i = 0; i < 39; i += 1) store.calls.push({ called_at: "2026-12-09T08:00:00.000Z" });
+  const result = await run(store, fb, { at: Date.parse("2026-12-09T11:53:03Z") });
+  assert.equal(result.proxyCalls, 1, "the daily cap leaves one call: the read");
+  assert.equal(fb.posts.length, 0);
+  assert.ok(store.tasks.every((t) => ["resolved", "pending"].includes(t.status)));
+});
+
+test("quota: removing a wrongly attributed comment is not blocked by the per-run cap", () => {
+  assert.equal(quotaDecision({ usedThisRun: 3, purpose: "delete" }).allowed, true);
+  assert.equal(quotaDecision({ usedThisRun: 3, purpose: "read" }).reason, "run_cap");
+  assert.equal(quotaDecision({ usedThisRun: 3, usedToday: 40, purpose: "delete" }).reason, "daily_cap");
+});
+
+test("health: execution and delivery are reported separately; overdue new Reels are flagged", () => {
+  const now = Date.parse("2026-12-09T13:00:00Z");
+  const tasks = [
+    { brand: "rent2buy", status: "resolved", origin: "new", sent_at: "2026-12-09T09:40:10Z" },
+    { brand: "rent2buy", status: "pending", origin: "new", sent_at: "2026-12-09T12:40:10Z" },
+    { brand: "rent2buy", status: "posted", origin: "new", sent_at: "2026-12-09T08:40:00Z", posted_at: "2026-12-09T08:50:34Z" },
+  ];
+  const rows = reelCommentHealthFromSnapshot(item, { tasks, counts: { used31d: 4, usedToday: 4 }, identity: {}, lastRun: { at: "2026-12-09T11:53:05Z", ok: true, state: "checked", posted: 0, proxyCalls: 1, errors: [] } }, { now: new Date(now), environment: ENV });
+  const last = rows.find((r) => r.key === "reel-comments:last-run");
+  assert.equal(last.state, "warning", "a clean run that delivered nothing while a Reel is overdue is not healthy");
+  assert.match(last.detail, /^Execution: completed \(checked, 1 proxy calls\)\. Delivery: 0 comments confirmed on Facebook; 2 new Reels still waiting \(1 overdue\)\./);
+  const brand = rows.find((r) => r.key === "reel-comments:rent2buy");
+  assert.equal(brand.state, "warning");
+  assert.match(brand.detail, /^Delivery overdue: a new Reel has waited 3 h without its comment\. 1 delivered in 24 h \(confirmed on Facebook by read-back\), last at 08:50 UTC\./);
+  const fine = reelCommentHealthFromSnapshot(item, { tasks: tasks.slice(1), counts: {}, identity: {}, lastRun: { at: "2026-12-09T12:50:00Z", ok: true, state: "posted", posted: 1, proxyCalls: 2, errors: [] } }, { now: new Date(now), environment: ENV });
+  assert.equal(fine.find((r) => r.key === "reel-comments:last-run").state, "healthy");
+});

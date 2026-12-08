@@ -50,6 +50,11 @@ The wording and links are identical to the approved pilot comments (tests assert
    - An unreadable comment (an error naming an object ID), a transient error, a missing result or a gap makes the read
      **incomplete**. The task is not posted and is retried on the next run. After 48 hours it is held for review. An
      incomplete read is never treated as an empty thread.
+   **Follow-up check (same run).** The comment check for a new match is placed at the Reel's predicted position: the number of
+   newer Buffer receipts already recorded in the CRM. Reels that are already live but whose receipts are not yet recorded
+   push that prediction off. When a Reel is found elsewhere, its comments are read by video ID in a second read call in
+   the same run, and then written. This only happens when the run can still afford the write within its 3-call cap.
+   Before this, such a Reel waited a full extra cycle (8 December incident).
 6. **Duplicate checks.**
    - An existing Page comment that links the same listing marks the Reel `already_commented`. Legacy `/van-finance/`
      and untracked links count, with tracking parameters ignored.
@@ -302,6 +307,10 @@ The tests pass together with the related Agent Health, Buffer publish-status and
 writes on 7 December. The independent non-admin viewer check was waived by the owner.
 
 ## Known limits
+
+- Comments depend on Buffer publication receipts. When the Buffer monitoring reserve defers reconciliation (shared Buffer
+  24-hour request budget, 175-request reserve), comments are delayed until the next receipt. This happened on 8 December,
+  with a delay of 45–55 minutes.
 
 - Comments arrive within about 2 hours of publication, which is the cron cadence chosen for the free allowance.
 - Reels are matched by registration and time. A Reel that cannot be matched after three widening attempts is held for
