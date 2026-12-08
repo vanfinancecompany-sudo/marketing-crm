@@ -4,6 +4,7 @@ import coreHealth from "./system-health.js";
 import {buildMonitorIssues,isMonitorTestEvent,withoutFacebookSessions} from "../lib/conversationsMonitor.js";
 import {WORKERS,workerHealth,normaliseExisting,healthCounts,isCurrentServiceRow} from "../lib/crmHealthRegistry.js";
 import {premiumReelHealthRows} from "../lib/premiumReels/health.js";
+import {reelCommentHealthRows} from "../lib/reelComments/health.js";
 
 const AUTH="x-marketing-customer-database-key";
 function authorised(req,env){
@@ -68,6 +69,7 @@ export async function collectAgentHealth(db,{now=new Date(),environment=process.
    return rows;
   }),
   ...(environment.PREMIUM_REELS_BLOB_READ_WRITE_TOKEN?[probe("premium-reels","Premium Reels","Premium Reels",()=>premiumReelHealthRows(item,{now}))]:[]),
+  probe("reel-comments","Reel first comments","Reel first comments",()=>reelCommentHealthRows(item,db,{now,environment})),
   probe("incidents","Recorded agent incidents","Current incidents",async()=>{
    const rows=await data(db.from("conversation_monitor_alerts").select("fingerprint,channel,severity,title,first_seen_at,last_seen_at").eq("status","open").limit(100));
    return (rows||[]).filter(x=>x.severity!=="info"&&x.channel!=="rent2buy_group_renewal"&&!x.fingerprint?.startsWith("rent2buy-renewal:")).map(x=>item("incident:"+x.fingerprint,x.title,"Current incidents",x.severity==="critical"?"critical":"warning","Open monitor incident.",{lastAt:x.last_seen_at,href:"/conversations-ai"}));
