@@ -6,6 +6,7 @@ import {
   EVENT_ACTIVITY_TYPES,
   SOCIAL_ACTIVITY_TYPES,
   aggregatePeriod,
+  countFacebookReelsByDate,
   londonDateKey,
   londonDateRange,
   londonWeekday,
@@ -125,7 +126,7 @@ async function vanscoEmailCounts(supabase, startDate, endDate) {
 async function loadActivity(supabase, startDate, endDate) {
   const startRange = londonDateRange(startDate);
   const endRange = londonDateRange(endDate);
-  const [events, sends, reels, vanscoEmailSends] = await Promise.all([
+  const [events, sends, vanscoEmailSends] = await Promise.all([
     fetchPagedRows(() =>
       supabase
         .from("marketing_daily_activity_events")
@@ -144,33 +145,22 @@ async function loadActivity(supabase, startDate, endDate) {
         .lt("completed_at", endRange.end)
         .order("completed_at", { ascending: true }),
     ),
-    fetchPagedRows(() =>
-      supabase
-        .from("marketing_creatives")
-        .select("id,pipeline,registration,created_at")
-        .gte("created_at", startRange.start)
-        .lt("created_at", endRange.end)
-        .order("created_at", { ascending: true }),
-    ),
     vanscoEmailCounts(supabase, startDate, endDate),
   ]);
-  return { events, sends, reels, vanscoEmailSends };
+  return { events, sends, vanscoEmailSends };
 }
 
 function sendActivityDate(row) {
   return londonDateKey(new Date(row.completed_at));
 }
 
-function reelActivityDate(row) {
-  return londonDateKey(new Date(row.created_at));
-}
-
 async function buildDays(supabase, startDate, endDate) {
   const dateKeys = enumerateDateKeys(startDate, endDate);
-  const [{ schedules, overrides }, { events, sends, reels, vanscoEmailSends }] = await Promise.all([
+  const [{ schedules, overrides }, { events, sends, vanscoEmailSends }] = await Promise.all([
     loadConfiguration(supabase, startDate, endDate),
     loadActivity(supabase, startDate, endDate),
   ]);
+  const facebookReelsByDate = countFacebookReelsByDate(events);
   return dateKeys.map((dateKey) => {
     const noon = new Date(`${dateKey}T12:00:00Z`);
     const targets = resolveTargetsForDate({
@@ -184,7 +174,7 @@ async function buildDays(supabase, startDate, endDate) {
       events: events.filter((event) => event.activity_date === dateKey),
       emailSends: sends.filter((row) => sendActivityDate(row) === dateKey),
       vanscoEmailSends: vanscoEmailSends.filter((row) => row.activity_date === dateKey),
-      generatedReels: reels.filter((row) => reelActivityDate(row) === dateKey),
+      facebookReels: facebookReelsByDate.get(dateKey),
     });
     return { date: dateKey, target_source: targets.source, ...summary };
   });
