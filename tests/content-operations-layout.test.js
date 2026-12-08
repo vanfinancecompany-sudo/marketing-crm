@@ -23,7 +23,8 @@ test("Content Operations renders the full daily placement card set", async () =>
   assert.match(page, /DAILY_ACTIVITY_TYPES\.map/);
   assert.match(page, /VIEW TOTALS AND HISTORY/);
   assert.match(page, /EDIT DAILY TARGETS/);
-  assert.match(page, /generated/);
+  assert.match(page, /van_finance_reel: "published"/);
+  assert.match(page, /rent2buy_reel: "published"/);
   assert.doesNotMatch(page, /MARK ONE POSTED|POST VAN FINANCE|POST RENT2BUY|SEND EMAIL BATCH/);
   assert.doesNotMatch(page, /Top Performing Reels|Recent Reel Activity|Stock posts waiting/);
 });

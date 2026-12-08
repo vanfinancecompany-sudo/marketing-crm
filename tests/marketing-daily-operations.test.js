@@ -9,6 +9,7 @@ import {
   londonDateRange,
   resolveTargetsForDate,
   summarizeDailyActivity,
+  countFacebookReelsByDate,
 } from "../lib/marketingDailyOperations.js";
 
 test("London dates and day ranges respect summer and winter time", () => {
@@ -196,9 +197,27 @@ test("off days have no shortfall and count as complete", () => {
   assert.equal(summary.complete, true);
 });
 
-test("legacy creative reels and explicit YouTube reel events are counted without creative overlap", () => {
+test("Facebook Reel totals count unique confirmed Buffer publications on their UK day", () => {
+  const date = "2026-07-19";
+  const publication = (brand, postId, sentAt = "2026-07-18T23:15:00Z") => ({
+    activity_type: `${brand}_reel`, activity_date: "2026-07-18", source: "buffer_publish", quantity: 5,
+    metadata: { status_event: "facebook_published", buffer_post_id: postId, sent_at: sentAt },
+  });
+  const finance = publication("van_finance", "finance-1");
+  const rent = publication("rent2buy", "rent-1");
+  const later = publication("rent2buy", "rent-2", "2026-07-19T23:00:00Z");
+  const events = [finance, rent, later, { ...finance },
+    { ...rent, source_id: "buffer:rent-1", metadata: { ...rent.metadata, buffer_post_id: null } },
+    publication("rent2buy", ""),
+    { ...publication("van_finance", "scheduled"), metadata: { status_event: "facebook_scheduled", buffer_post_id: "scheduled" } },
+    { ...publication("van_finance", "instagram"), activity_type: "van_finance_instagram_reel" },
+  ];
+  const facebookReels = countFacebookReelsByDate(events);
+  assert.deepEqual(facebookReels.get(date), { van_finance_reel: 1, rent2buy_reel: 1 });
+  assert.deepEqual(facebookReels.get("2026-07-20"), { rent2buy_reel: 1 });
   const summary = summarizeDailyActivity({
     targets: DEFAULT_DAILY_TARGETS,
+    facebookReels: facebookReels.get(date),
     events: [
       { activity_type: "van_finance_facebook_post", quantity: 2 },
       {
@@ -211,11 +230,6 @@ test("legacy creative reels and explicit YouTube reel events are counted without
         quantity: 1,
         metadata: { creative_id: "finance-reel" },
       },
-    ],
-    generatedReels: [
-      { id: "finance-reel", pipeline: "vanFinance" },
-      { id: "rent-legacy", pipeline: "rent2buy" },
-      { id: "rent-legacy", pipeline: "rent2buy" },
     ],
     emailRecipients: [
       {
@@ -242,7 +256,9 @@ test("legacy creative reels and explicit YouTube reel events are counted without
   });
   assert.equal(summary.metrics.van_finance_facebook_post.completed, 2);
   assert.equal(summary.metrics.van_finance_reel.completed, 1);
-  assert.equal(summary.metrics.rent2buy_reel.completed, 2);
+  assert.equal(summary.metrics.rent2buy_reel.completed, 1);
+  assert.equal(summary.metrics.van_finance_reel.target, DEFAULT_DAILY_TARGETS.van_finance_reel);
+  assert.equal(summary.metrics.rent2buy_reel.target, DEFAULT_DAILY_TARGETS.rent2buy_reel);
   assert.equal(summary.metrics.emails_sent.completed, 2);
 });
 

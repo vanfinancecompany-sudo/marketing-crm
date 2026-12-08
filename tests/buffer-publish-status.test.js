@@ -105,10 +105,9 @@ test("summarizes Van Finance Instagram posts, Stories and Reels separately", () 
   assert.equal(summary.vanFinanceInstagram.reels, 1);
   assert.equal(summary.vanFinanceInstagram.total, 3);
 });
-test("published Reel status events do not double-count Reel generation targets", () => {
+test("unconfirmed Reel events do not count toward Facebook Reel targets", () => {
   const summary = summarizeDailyActivity({
     targets: DEFAULT_DAILY_TARGETS,
-    generatedReels: [{ id: "creative-1", pipeline: "rent2buy", created_at: "2026-08-20T10:00:00Z" }],
     events: [
       {
         activity_type: "rent2buy_reel",
@@ -117,7 +116,7 @@ test("published Reel status events do not double-count Reel generation targets",
       },
     ],
   });
-  assert.equal(summary.metrics.rent2buy_reel.completed, 1);
+  assert.equal(summary.metrics.rent2buy_reel.completed, 0);
 });
 
 test("client keeps Buffer confirmation events without a duplicate Content Operations panel", async () => {
