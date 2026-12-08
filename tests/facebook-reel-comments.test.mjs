@@ -5,11 +5,13 @@ import {
   BRANDS, LIMITS, QUOTA, commentMessage, evaluateExistingComments, listingBaseUrl, matchTasksToReels,
   monthlyCap, quotaDecision, reelIndexWindow, trackedListingUrl,
 } from "../lib/reelComments/plan.js";
-import { ProxyError, containsCredential, executeBatch, redact } from "../lib/reelComments/graphBatch.js";
-import { planReadBatch, runReelComments } from "../lib/reelComments/worker.js";
+import { ProxyError, containsCredential, executeBatch, identityOp, isEndOfList, pageTokenOp, postCommentOp, redact } from "../lib/reelComments/graphBatch.js";
+import { planReadBatch, readCommentThread, runReelComments } from "../lib/reelComments/worker.js";
+import { createSupabaseStore } from "../lib/reelComments/store.js";
 import { reelCommentHealthFromSnapshot } from "../lib/reelComments/health.js";
 
 const R2B = BRANDS.rent2buy.pageId;
+const USER = "10000000000000001";
 const VFC = BRANDS.vanfinance.pageId;
 const API_KEY = "ak_test_secret_value_123456";
 const ENV = {
@@ -116,8 +118,9 @@ function createFacebook() {
     pages: { [R2B]: { name: "RENT to BUY VANS", reels: [] }, [VFC]: { name: "Van Finance Company", reels: [] } },
     comments: new Map(),
     seq: 100,
-    identityOverride: null,
-    authorOverride: null,
+    lostPages: new Set(),
+    tokenOverride: {},
+    unreadable: new Set(),
     posts: [],
     deletes: [],
     batches: [],
@@ -131,10 +134,17 @@ function createFacebook() {
       return id;
     },
   };
+  // Mirrors behaviour observed live on 8 Dec 2026:
+  //  - an empty token reference silently runs as the USER (not an error);
+  //  - a Page token cannot fetch another Page's token (no token, but no error either);
+  //  - a person has no video_reels edge (code 100), so the Page-only gate fails for the user;
+  //  - a request whose depends_on parent failed is aborted with code 960;
+  //  - reading past the end of a list: code 100 / subcode 33 without an object ID.
   fb.fetch = async (url, init) => {
     const body = JSON.parse(init.body);
     const ops = JSON.parse(body.parameters.find((p) => p.name === "batch").value);
     fb.batches.push(ops);
+    fb.beforeBatch?.(ops);
     const named = {};
     const tokens = {};
     const items = [];
@@ -142,42 +152,52 @@ function createFacebook() {
       named[op.name] = { ok: true, value };
       return op.omit_response_on_success ? null : { code: 200, body: JSON.stringify(value) };
     };
-    const fail = (op, code = 100) => {
+    const err = (op, code, error) => {
       named[op.name] = { ok: false };
-      return { code: 400, body: JSON.stringify({ error: { code, message: "Unsupported get request" } }) };
+      return { code, body: JSON.stringify({ error }) };
     };
+    const endOfList = (op) => err(op, 400, { message: "Unsupported get request. Please read the Graph API documentation at https://developers.facebook.com/docs/graph-api", type: "GraphMethodException", code: 100, error_subcode: 33 });
+    const noObject = (op, id) => err(op, 400, { message: `Unsupported get request. Object with ID '${id}' does not exist, cannot be loaded due to missing permissions, or does not support this operation.`, type: "GraphMethodException", code: 100, error_subcode: 33 });
     for (const op of ops) {
       if (op.depends_on && !named[op.depends_on]?.ok) {
-        named[op.name] = { ok: false };
-        items.push(null);
+        items.push(err(op, 500, { message: "Request aborted. This could happen if a dependent request failed or the entire request timed out.", type: "FacebookApiException", code: 960 }));
         continue;
       }
       const tokenName = op.relative_url.match(/access_token=\{result=(\w+):\$\.access_token\}/)?.[1];
-      const asPage = tokenName ? tokens[tokenName] : null;
-      let path = op.relative_url.replace(/\{result=(\w+):\$\.data\.(\d+)\.id\}/, (_, n, i) => named[n]?.value?.data?.[Number(i)]?.id ?? "MISSING");
-      path = path.replace(/\{result=(\w+):\$\.id\}/, (_, n) => named[n]?.value?.id ?? "MISSING");
-      path = path.replace(/\{result=(\w+):\$\.paging\.cursors\.after\}/, (_, n) => named[n]?.value?.paging?.cursors?.after ?? "MISSING");
-      if (path.startsWith("MISSING")) { items.push(fail(op)); continue; }
+      const asPage = tokenName ? (tokens[tokenName] || null) : null; // null = USER fallback
+      let path = op.relative_url.replace(/\{result=(\w+):\$\.data\.(\d+)\.id\}/g, (_, n, i) => named[n]?.value?.data?.[Number(i)]?.id ?? "");
+      path = path.replace(/\{result=(\w+):\$\.id\}/g, (_, n) => named[n]?.value?.id ?? "");
+      path = path.replace(/\{result=(\w+):\$\.paging\.cursors\.after\}/g, (_, n) => named[n]?.value?.paging?.cursors?.after ?? "");
       const [route, query] = path.split("?");
       const params = new URLSearchParams(query);
+      if (!route || route.startsWith("/")) { items.push(endOfList(op)); continue; }
       let m;
       if ((m = route.match(/^(\d+)$/)) && params.get("fields") === "access_token") {
-        tokens[op.name] = m[1];
-        items.push(ok(op, { access_token: "EAAB" + "x".repeat(20), id: m[1] }));
+        const page = m[1];
+        const allowed = asPage === null ? !fb.lostPages.has(page) : asPage === page;
+        if (allowed) {
+          tokens[op.name] = fb.tokenOverride[page] || page;
+          items.push(ok(op, { access_token: "EAAB" + "x".repeat(20), id: page }));
+        } else {
+          items.push(ok(op, { id: page }));
+        }
       } else if (route === "me") {
-        const id = fb.identityOverride || asPage;
-        items.push(ok(op, { id, name: fb.pages[id]?.name || "Other" }));
+        const id = asPage || USER;
+        items.push(ok(op, { id, name: fb.pages[id]?.name || "Personal profile" }));
+      } else if (route === "me/video_reels") {
+        if (!asPage) { items.push(err(op, 400, { message: "(#100) Tried accessing nonexisting field (video_reels)", type: "OAuthException", code: 100 })); continue; }
+        items.push(ok(op, { data: fb.pages[asPage].reels.slice(0, 1).map((r) => ({ id: r.id })) }));
       } else if ((m = route.match(/^(\d+)\/video_reels$/))) {
         const limit = Math.min(25, Number(params.get("limit")));
         const offset = Number(params.get("after") || 0);
-        items.push(ok(op, { data: fb.pages[m[1]].reels.slice(offset, offset + limit).map((r) => ({ id: r.id })), paging: { cursors: { after: String(offset + limit) }, next:"https://graph.facebook.com/next?access_token=EAABleakleakleakleak" } }));
+        items.push(ok(op, { data: fb.pages[m[1]].reels.slice(offset, offset + limit).map((r) => ({ id: r.id })), paging: { cursors: { after: String(offset + limit) }, next: "https://graph.facebook.com/next?access_token=EAABleakleakleakleak" } }));
       } else if ((m = route.match(/^(\d+)\/comments$/)) && op.method === "GET") {
         const list = fb.comments.get(m[1]);
-        if (!list) { items.push(fail(op)); continue; }
+        if (!list) { items.push(noObject(op, m[1])); continue; }
         items.push(ok(op, { data: list.slice(0, Number(params.get("limit"))).map((c) => ({ id: c.id })) }));
       } else if ((m = route.match(/^(\d+)\/comments$/)) && op.method === "POST") {
         const message = new URLSearchParams(op.body).get("message");
-        const author = fb.authorOverride || asPage;
+        const author = asPage || USER; // worst case: Facebook accepts a comment from the person
         const id = fb.addComment(m[1], author, message);
         fb.posts.push({ videoId: m[1], author, message });
         items.push(ok(op, { id }));
@@ -188,12 +208,13 @@ function createFacebook() {
         const reel = Object.values(fb.pages).flatMap((p) => p.reels).find((r) => r.id === route);
         if (reel) { items.push(ok(op, reel)); continue; }
         const comment = [...fb.comments.values()].flat().find((c) => c.id === route);
+        if (comment && fb.unreadable.has(comment.id)) { items.push(noObject(op, comment.id)); continue; }
         if (comment) {
           const [video, cid] = comment.id.split("_");
-          items.push(ok(op, { ...comment, id: `9${video}_${cid}`, from: { id: comment.from.id, name: fb.pages[comment.from.id]?.name }, permalink_url: `https://www.facebook.com/reel/${video}/?comment_id=${cid}` }));
+          items.push(ok(op, { ...comment, id: `9${video}_${cid}`, from: { id: comment.from.id, name: fb.pages[comment.from.id]?.name || "Personal profile" }, permalink_url: `https://www.facebook.com/reel/${video}/?comment_id=${cid}` }));
           continue;
         }
-        items.push(fail(op));
+        items.push(noObject(op, route));
       }
     }
     return { status: 200, text: async () => JSON.stringify({ status: 200, data: items }) };
@@ -201,7 +222,7 @@ function createFacebook() {
   return fb;
 }
 
-function createMemoryStore({ events = {}, rentLinks = {} } = {}) {
+function createMemoryStore({ events = {}, rentLinks = {}, stock = {}, stockError = "" } = {}) {
   let nextId = 1;
   const s = {
     tasks: [],
@@ -244,7 +265,12 @@ function createMemoryStore({ events = {}, rentLinks = {} } = {}) {
     async setState(key, value) { s.state.set(key, value); },
     async acquireLock() { return true; },
     async releaseLock() {},
-    async rentStockLinks() { return new Map(Object.entries(rentLinks)); },
+    stock,
+    stockError,
+    async stockAvailability(brand, regs) {
+      if (s.stockError === brand) throw new Error("stock table unavailable");
+      return new Map(regs.map((reg) => [reg, s.stock[reg] || { available: true, reason: "", webLink: rentLinks[reg] || "" }]));
+    },
     clock: NOW,
   };
   return s;
@@ -296,7 +322,12 @@ test("new Reels for both brands: identity verified first, one comment each, read
   // The identity read happened in the READ batch, before the write batch was sent.
   const [readOps, writeOps] = fb.batches;
   assert.ok(readOps.some((op) => op.relative_url.startsWith("me?")) && !readOps.some((op) => op.method === "POST"));
-  for (const op of writeOps.filter((o) => o.method === "POST")) assert.match(op.depends_on, /^who_/);
+  for (const op of writeOps.filter((o) => o.method === "POST")) {
+    assert.match(op.depends_on, /^gate_/);
+    const gate = writeOps.find((o) => o.name === op.depends_on);
+    assert.match(gate.relative_url, /^me\/video_reels\?/);
+    assert.match(gate.depends_on, /^who_/);
+  }
   // Every batch stays within limits and never carries a raw token; lists are always omitted.
   for (const ops of fb.batches) {
     assert.ok(ops.length <= 50);
@@ -312,13 +343,13 @@ test("new Reels for both brands: identity verified first, one comment each, read
 
 test("a mismatched Page identity blocks posting for that brand and pauses retries", async () => {
   const { fb, store } = scenario();
-  fb.identityOverride = R2B; // every token resolves to Rent2Buy: VFC must not post
+  fb.tokenOverride[VFC] = R2B; // the VFC token resolves to Rent2Buy: VFC must not post
   const result = await run(store, fb);
   assert.equal(result.ok, false);
   assert.equal(result.identity.vanfinance.ok, false);
   assert.deepEqual(fb.posts.map((p) => p.videoId), ["4001"], "only the verified brand posts");
   assert.equal(store.tasks.find((t) => t.brand === "vanfinance").status, "pending");
-  fb.identityOverride = null;
+  delete fb.tokenOverride[VFC];
   const soon = await run(store, fb, { at: NOW + 3600000 });
   assert.equal(soon.identity.vanfinance.paused, true);
   assert.equal(fb.posts.length, 1);
@@ -425,7 +456,8 @@ test("history recovery: 30 per brand at most, after new Reels, and paused at the
 
 test("a comment attributed to the wrong Page is removed and flagged critical", async () => {
   const { fb, store } = scenario();
-  fb.authorOverride = R2B;
+  // Only in the write batch, the VFC token turns out to be Rent2Buy (cannot happen on Facebook, simulated).
+  fb.beforeBatch = (ops) => { if (ops.some((o) => o.method === "POST")) fb.tokenOverride[VFC] = R2B; };
   const result = await run(store, fb);
   assert.equal(result.ok, false);
   const vfc = store.tasks.find((t) => t.brand === "vanfinance");
@@ -453,4 +485,192 @@ test("health rows report quota and disabled state; cron is registered", () => {
   const source = fs.readFileSync(new URL("../api/facebook-reel-comments.js", import.meta.url), "utf8");
   assert.ok(source.includes('withCronHealth("/api/facebook-reel-comments"'));
   assert.ok(!/COMPOSIO_API_KEY/.test(source), "the endpoint never touches the key directly");
+});
+
+// ---------------------------------------------------------------- review findings (8 Dec 2026)
+
+const endResult = { code: 400, omitted: false, body: { error: { code: 100, error_subcode: 33, type: "GraphMethodException", message: "Unsupported get request. Please read the Graph API documentation at https://developers.facebook.com/docs/graph-api" } } };
+const objectError = { code: 400, omitted: false, body: { error: { code: 100, error_subcode: 33, type: "GraphMethodException", message: "Unsupported get request. Object with ID '1_2' does not exist, cannot be loaded due to missing permissions, or does not support this operation." } } };
+const commentResult = (id) => ({ code: 200, omitted: false, body: { id, from: { id: "1" }, message: "hi" } });
+const thread = (list, reads) => readCommentThread(
+  { cl: list, ...Object.fromEntries(reads.map((r, i) => [`c${i}`, r])) },
+  { listName: "cl", reads: reads.map((_, i) => `c${i}`) },
+);
+
+test("finding 1: comment reads fail closed; only Facebook's end-of-list answer ends a thread", () => {
+  const listOk = { omitted: true, code: 0, body: null };
+  assert.equal(isEndOfList(endResult), true);
+  assert.equal(isEndOfList(objectError), false, "an unreadable real comment is not the end of the list");
+  assert.deepEqual(thread(listOk, [commentResult("a"), endResult, endResult]).complete, true);
+  assert.equal(thread(listOk, [endResult, endResult]).comments.length, 0, "a genuinely empty thread");
+  assert.equal(thread(listOk, [commentResult("a"), objectError, endResult]).complete, false);
+  assert.equal(thread(listOk, [endResult, commentResult("b")]).complete, false, "a comment after the end means a gap");
+  assert.equal(thread(listOk, [commentResult("a"), null]).complete, false, "a missing result");
+  assert.equal(thread(listOk, [commentResult("a"), { code: 500, omitted: false, body: { error: { code: 1 } } }]).complete, false, "a transient error");
+  assert.equal(thread({ code: 400, omitted: false, body: { error: { code: 100 } } }, [endResult]).complete, false, "the list itself failed");
+});
+
+test("finding 1: an unreadable comment blocks posting instead of looking like an empty thread", async () => {
+  const { fb, store } = scenario();
+  const hidden = fb.addComment("5001", VFC, "https://www.vanfinancecompany.co.uk/vans/ld21ezh");
+  fb.unreadable.add(hidden); // the company's own link exists but cannot be read this time
+  const result = await run(store, fb);
+  assert.deepEqual(fb.posts.map((p) => p.videoId), ["4001"], "VFC is not posted on an incomplete read");
+  const vfc = store.tasks.find((t) => t.brand === "vanfinance");
+  assert.equal(vfc.last_error_kind, "comment_read_incomplete");
+  assert.notEqual(vfc.status, "ready");
+  assert.equal(result.posted.length, 1);
+  fb.unreadable.delete(hidden);
+  await run(store, fb, { at: NOW + 2 * 3600000 });
+  assert.equal(store.tasks.find((t) => t.brand === "vanfinance").status, "already_commented");
+  assert.equal(fb.posts.length, 1, "still no duplicate once the comment can be read");
+});
+
+test("finding 2: a stale ready task is re-checked and a comment added meanwhile prevents posting", async () => {
+  const { fb, store } = scenario();
+  // 39 calls already today: the read batch is the 40th, so the write is deferred and both tasks stay ready.
+  for (let i = 0; i < 39; i += 1) store.calls.push({ called_at: new Date(NOW - 3600000).toISOString() });
+  const first = await run(store, fb);
+  assert.ok(first.deferred.some((d) => d.purpose === "write" && d.reason === "daily_cap"));
+  const r2b = () => store.tasks.find((t) => t.brand === "rent2buy");
+  assert.equal(r2b().status, "ready");
+  assert.equal(fb.posts.length, 0);
+  // Someone posts the company link manually before the next run.
+  fb.addComment("4001", R2B, "Details: https://www.rent2buyvans.co.uk/van-pages/kn70nuv");
+  await run(store, fb, { at: NOW + 25 * 3600000 });
+  assert.equal(r2b().status, "already_commented");
+  assert.deepEqual(fb.posts.map((p) => p.videoId), ["5001"], "the stale ready task was re-checked, not posted");
+  const lastRead = fb.batches.filter((ops) => !ops.some((o) => o.method === "POST")).pop();
+  assert.ok(lastRead.some((o) => o.relative_url.startsWith("4001/comments?")), "the read batch re-read 4001 comments");
+});
+
+test("finding 2: an ambiguous write is retried only after a fresh check shows it did not land", async () => {
+  const { fb, store } = scenario();
+  let failWrite = true;
+  const lostInTransit = (ops, options) => {
+    if (options.write && failWrite) {
+      failWrite = false; // the request never reached Facebook
+      return Promise.reject(new ProxyError("timeout", { kind: "transient", uncertain: true }));
+    }
+    return executeBatch(ops, { ...options, fetchImpl: fb.fetch });
+  };
+  await run(store, fb, { execute: lostInTransit });
+  assert.deepEqual(store.tasks.map((t) => t.status), ["uncertain", "uncertain"]);
+  assert.equal(fb.posts.length, 0);
+  await run(store, fb, { at: NOW + 2 * 3600000 });
+  const reads = fb.batches.filter((ops) => !ops.some((o) => o.method === "POST"));
+  assert.ok(reads.at(-1).some((o) => o.relative_url.startsWith("4001/comments?")) && reads.at(-1).some((o) => o.relative_url.startsWith("5001/comments?")));
+  assert.deepEqual(store.tasks.map((t) => t.status), ["posted", "posted"]);
+  assert.equal(fb.posts.length, 2, "exactly one comment each after the verified retry");
+});
+
+test("finding 3: posting needs active CRM stock, not just a live page", async () => {
+  // Listing returns 200 but the van is not an active stock row: skipped, no Composio calls for it.
+  const a = scenario();
+  a.store.stock.LD21EZH = { available: false, reason: "not_in_active_stock" };
+  await run(a.store, a.fb);
+  await run(a.store, a.fb, { at: NOW + 2 * 3600000 });
+  const vfcA = a.store.tasks.find((t) => t.brand === "vanfinance");
+  assert.equal(vfcA.status, "skipped");
+  assert.equal(vfcA.last_error_kind, "not_in_active_stock");
+  assert.ok(!a.fb.batches.flat().some((o) => o.relative_url.includes("vanfinance") || o.name?.endsWith("_vanfinance")), "VFC never reached Facebook");
+
+  // Reserved in DealerKit.
+  const b = scenario();
+  b.store.stock.KN70NUV = { available: false, reason: "reserved" };
+  await run(b.store, b.fb);
+  assert.equal(b.store.tasks.find((t) => t.brand === "rent2buy").last_error_kind, "reserved");
+  assert.ok(!b.fb.posts.some((p) => p.videoId === "4001"));
+
+  // Stock source unreadable: that brand fails closed.
+  const c = scenario();
+  c.store.stockError = "vanfinance";
+  const result = await run(c.store, c.fb);
+  assert.ok(result.errors.some((e) => /stock availability could not be read/.test(e)));
+  assert.deepEqual(c.fb.posts.map((p) => p.videoId), ["4001"]);
+
+  // Sold after the task became ready (write deferred), before the next run: not posted.
+  const d = scenario();
+  for (let i = 0; i < 39; i += 1) d.store.calls.push({ called_at: new Date(NOW - 3600000).toISOString() });
+  await run(d.store, d.fb);
+  assert.equal(d.store.tasks.find((t) => t.brand === "vanfinance").status, "ready");
+  d.store.stock.LD21EZH = { available: false, reason: "sold_or_removed" };
+  await run(d.store, d.fb, { at: NOW + 25 * 3600000 });
+  await run(d.store, d.fb, { at: NOW + 28 * 3600000 });
+  const vfcD = d.store.tasks.find((t) => t.brand === "vanfinance");
+  assert.ok(!d.fb.posts.some((p) => p.videoId === "5001"));
+  assert.equal(vfcD.status, "skipped");
+  assert.equal(vfcD.last_error_kind, "sold_or_removed");
+});
+
+test("finding 3: stock availability reads the active CRM tables and DealerKit status", async () => {
+  const tables = {
+    rent_vehicles: [{ registration: "KN70 NUV", webLink: "/van-pages/kn70nuv", is_active: true }, { registration: "AB12CDE", webLink: "", is_active: true }],
+    facebook_adverts: [{ title: "Ford Transit LD21 EZH", weblink: "", is_active: true }],
+    dealerkit_stock_state: [
+      { registration: "AB12CDE", supplier_stock_id: "9", source_status: "reserved", last_seen_at: new Date().toISOString() },
+    ],
+  };
+  const db = { from(table) {
+    const q = { select: () => q, eq: () => q, gte: () => q, order: () => q, limit: () => q, then: (resolve) => resolve({ data: tables[table], error: null }) };
+    return q;
+  } };
+  const store = createSupabaseStore(db);
+  const r2b = await store.stockAvailability("rent2buy", ["KN70NUV", "AB12CDE", "ZZ99ZZZ"]);
+  assert.deepEqual(r2b.get("KN70NUV"), { available: true, reason: "", webLink: "/van-pages/kn70nuv" });
+  assert.equal(r2b.get("AB12CDE").reason, "reserved");
+  assert.equal(r2b.get("ZZ99ZZZ").reason, "not_in_active_stock");
+  const vfc = await store.stockAvailability("vanfinance", ["LD21EZH", "KN70NUV"]);
+  assert.equal(vfc.get("LD21EZH").available, true);
+  assert.equal(vfc.get("KN70NUV").available, false, "a Rent2Buy van is not VFC stock");
+  const failing = createSupabaseStore({ from() { const q = { select: () => q, eq: () => q, gte: () => q, order: () => q, limit: () => q, then: (r) => r({ data: null, error: new Error("down") }) }; return q; } });
+  await assert.rejects(failing.stockAvailability("vanfinance", ["LD21EZH"]));
+});
+
+test("finding 4: an empty Page token falls back to the person, and the Page-only gate stops the comment", async () => {
+  // Without the gate (what depends_on /me alone gives): the simulated Facebook posts as the person.
+  const fb = createFacebook();
+  fb.addReel(VFC, "5001", "LD21EZH", "2026-12-09T11:30:05Z");
+  fb.lostPages.add(VFC);
+  const config = { configured: true, apiKey: API_KEY, userId: "u", connectedAccountId: "ca" };
+  await executeBatch([pageTokenOp("t", VFC), identityOp("who", "t"), postCommentOp("p", "5001", "x", "t", "who")], { config, fetchImpl: fb.fetch });
+  assert.equal(fb.posts[0].author, USER, "the hazard is real: /me succeeding is not an identity check");
+
+  // With the worker: the Page token disappears between the read and the write batch.
+  const { fb: fb2, store } = scenario();
+  fb2.beforeBatch = (ops) => { if (ops.some((o) => o.method === "POST")) fb2.lostPages.add(VFC); };
+  const result = await run(store, fb2);
+  assert.equal(result.ok, false);
+  assert.ok(!fb2.posts.some((p) => p.author === USER), "nothing was posted as the person");
+  assert.deepEqual(fb2.posts.map((p) => p.videoId), ["4001"]);
+  const vfc = store.tasks.find((t) => t.brand === "vanfinance");
+  assert.equal(vfc.status, "ready", "returned to the queue unsent");
+  assert.equal(store.state.get("identity:vanfinance").ok, false);
+  assert.match(store.state.get("halt").reason, /authenticated as/, "a person at write time halts everything");
+  const again = await run(store, fb2, { at: NOW + 2 * 3600000 });
+  assert.equal(again.state, "halted");
+  assert.equal(fb2.posts.length, 1);
+});
+
+test("finding 4: a write-time identity mismatch halts all further calls and writes", async () => {
+  const { fb, store } = scenario();
+  fb.beforeBatch = (ops) => { if (ops.some((o) => o.method === "POST")) fb.tokenOverride[VFC] = R2B; };
+  const first = await run(store, fb);
+  assert.equal(first.halted, true);
+  assert.ok(store.state.get("halt")?.reason);
+  const postsAfterFirst = fb.posts.length;
+  const batchesAfterFirst = fb.batches.length;
+  delete fb.tokenOverride[VFC];
+  fb.beforeBatch = null;
+  store.tasks.push({ ...store.tasks[0], id: 99, buffer_post_id: "b-new", status: "pending", video_id: null, sent_at: new Date(NOW).toISOString() });
+  const second = await run(store, fb, { at: NOW + 2 * 3600000 });
+  assert.equal(second.state, "halted");
+  assert.equal(second.proxyCalls, 0);
+  assert.equal(fb.posts.length, postsAfterFirst);
+  assert.equal(fb.batches.length, batchesAfterFirst, "no Composio call at all while halted");
+});
+
+test("a halt is shown as critical in Agent Health", () => {
+  const rows = reelCommentHealthFromSnapshot(item, { tasks: [], counts: { used31d: 1, usedToday: 1 }, identity: {}, halt: { at: new Date(NOW).toISOString(), reason: "test" } }, { now: new Date(NOW), environment: ENV });
+  assert.equal(rows.find((r) => r.key === "reel-comments:halt").state, "critical");
 });
