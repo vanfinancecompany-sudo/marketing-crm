@@ -74,6 +74,11 @@ export function getDailyOperationsTotals(startDate, endDate) {
   });
 }
 
+export async function getYouTubeShortsHistory(activityDate) {
+  const result = await requestDailyOperations("youtubeShortsHistory", { activity_date: activityDate });
+  return result.youtube;
+}
+
 export async function getRecentPostingHistory(days = 180) {
   const status = await refreshBufferStatusSafely();
   const result = await requestDailyOperations("postingHistory", {

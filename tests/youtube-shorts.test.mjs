@@ -118,11 +118,15 @@ test("provider channel limits defer the queue and expired uncompleted uploads ca
 });
 
 test("delivery confirmation distinguishes private scheduling from public processing success", async () => {
-  const item = { ...video, status: { uploadStatus: "processed", privacyStatus: "private", publishAt: job.publish_at } };
+  const item = { ...video, snippet: { ...video.snippet, publishedAt: "2026-11-01T09:00:00Z" }, status: { uploadStatus: "processed", privacyStatus: "private", publishAt: job.publish_at } };
   const fetcher = async () => Response.json({ items: [item] });
-  assert.equal(await confirmShort({ ...job, video_id: videoId }, auth, fetcher), "scheduled");
+  assert.deepEqual(await confirmShort({ ...job, video_id: videoId }, auth, fetcher), { status: "scheduled" });
   item.status.privacyStatus = "public";
-  assert.equal(await confirmShort({ ...job, video_id: videoId }, auth, fetcher), "published");
+  assert.deepEqual(await confirmShort({ ...job, video_id: videoId }, auth, fetcher), {
+    status: "published", published_at: "2026-11-01T09:00:00.000Z",
+  });
+  item.snippet.publishedAt = null;
+  await assert.rejects(confirmShort({ ...job, video_id: videoId }, auth, fetcher), /valid public publication time/);
 });
 
 test("asset verification rejects missing bytes and metadata retains brand-specific CTAs", async () => {

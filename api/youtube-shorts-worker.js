@@ -56,9 +56,12 @@ async function recordFailure(db, lease, job, error) {
   // Unknown errors can happen after a completed PUT. Keep the saved session so the next run asks Google for its receipt.
   const reschedule = error.disposition === "reschedule";
   const status = reschedule ? "queued" : known && error.disposition !== "retry" ? error.disposition : job.status;
+  const reason = known ? error.message : "Temporary worker or storage failure. Existing upload state was preserved.";
+  const nextCheck = iso(Date.now() + (hold ? 24 * HOUR : minutes(15)));
+  const deferred = ["queued", "uploading"].includes(status);
   await updateJob(db, job, {
-    status, checked_at: iso(), next_check_at: iso(Date.now() + (hold ? 24 * HOUR : minutes(15))),
-    last_error: known ? error.message : "Temporary worker or storage failure. Existing upload state was preserved.",
+    status, checked_at: iso(), next_check_at: nextCheck, last_error: reason,
+    deferred_until: deferred ? nextCheck : null, deferred_reason: deferred ? reason : null,
     ...(reschedule ? { session_url: null, publish_at: null } : {}),
   });
 }
@@ -71,12 +74,13 @@ async function monitorDelivery(db, lease, auth) {
   for (const job of check) {
     if (Date.now() - started > 40_000) break;
     try {
-      const status = await confirmShort(job, auth);
+      const receipt = await confirmShort(job, auth);
+      const { status } = receipt;
       const overdue = Date.now() - Date.parse(job.publish_at) > HOUR;
       if (overdue && status !== "published") throw new ShortsError("YouTube has not made the video public after its approved time.", "attention");
       const next = status === "scheduled" ? Math.max(Date.now() + minutes(15), Date.parse(job.publish_at)) : Date.now() + minutes(15);
       await updateJob(db, job, {
-        status, confirmed_at: status === "published" ? iso() : null, checked_at: iso(), next_check_at: iso(next), last_error: null,
+        ...receipt, confirmed_at: status === "published" ? iso() : null, checked_at: iso(), next_check_at: iso(next), last_error: null,
       });
       if (status === "published") await releaseRetainedAsset(job).catch(() => {});
     } catch (error) {
@@ -88,8 +92,20 @@ async function monitorDelivery(db, lease, auth) {
   return failures;
 }
 
+async function deferUploads(db, channel, until, reason) {
+  if (Date.parse(until) <= Date.now() || !until) return;
+  await data(db.from(JOBS).update({ deferred_until: until, deferred_reason: reason })
+    .eq("channel_id", channel).in("status", ["queued", "uploading"])
+    .or(`deferred_until.is.null,deferred_until.lt.${until}`));
+}
+
 async function sendNext(db, lease, auth, schedules, enabled) {
-  if (Date.parse(lease.current.upload_hold_until) > Date.now() || !enabled.length) return 0;
+  if (!enabled.length) return 0;
+  const holdReason = "Shared YouTube upload allowance is on hold.";
+  if (Date.parse(lease.current.upload_hold_until) > Date.now()) {
+    await deferUploads(db, auth.id, lease.current.upload_hold_until, holdReason);
+    return 0;
+  }
   const [jobs, config] = await Promise.all([
     data(db.from(JOBS).select("*").eq("channel_id", auth.id).in("brand", enabled)
       .in("status", ["queued", "uploading"]).lte("next_check_at", iso()).order("status", { ascending: false })
@@ -97,7 +113,11 @@ async function sendNext(db, lease, auth, schedules, enabled) {
     data(db.from(CONNECTION).select("upload_hold_until").eq("id", true).single()),
   ]);
   const job = jobs[0];
-  if (!job || Date.parse(config.upload_hold_until) > Date.now()) return 0;
+  if (Date.parse(config.upload_hold_until) > Date.now()) {
+    await deferUploads(db, auth.id, config.upload_hold_until, holdReason);
+    return 0;
+  }
+  if (!job) return 0;
   try {
     if (!job.session_url) {
       const count = await db.from(JOBS).select("id", { count: "exact", head: true }).eq("channel_id", auth.id)
@@ -105,7 +125,14 @@ async function sendNext(db, lease, auth, schedules, enabled) {
       if (count.error || !Number.isInteger(count.count)) throw new Error("Upload counter unavailable.");
       const configured = Number(process.env.YOUTUBE_SHORTS_CHANNEL_DAILY_CAP);
       const cap = Number.isInteger(configured) && configured > 0 ? Math.min(configured, 90) : 90;
-      if (count.count >= cap) return 0;
+      if (count.count >= cap) {
+        const oldest = await data(db.from(JOBS).select("upload_started_at").eq("channel_id", auth.id)
+          .gte("upload_started_at", iso(Date.now() - 24 * HOUR)).order("upload_started_at").limit(1).maybeSingle());
+        const until = iso(Math.max(Date.now() + minutes(1), Date.parse(oldest?.upload_started_at || iso()) + 24 * HOUR));
+        await lease.save({ upload_hold_until: until });
+        await deferUploads(db, auth.id, until, "The configured channel upload cap has been reached.");
+        return 0;
+      }
       const occupied = await data(db.from(JOBS).select("publish_at").eq("channel_id", auth.id)
         .gte("publish_at", iso()).limit(700));
       const when = publishTime(schedules.get(job.brand), occupied.filter((row) => row.publish_at !== job.publish_at).map((row) => row.publish_at));
@@ -116,10 +143,11 @@ async function sendNext(db, lease, auth, schedules, enabled) {
     const receipt = await uploadShort(job, auth, {
       persist: (fields) => updateJob(db, job, fields), readAsset: readRetainedAsset,
     });
-    await updateJob(db, job, { ...receipt, checked_at: iso(), next_check_at: iso(Date.now() + minutes(15)) });
+    await updateJob(db, job, { ...receipt, checked_at: iso(), next_check_at: iso(Date.now() + minutes(15)), deferred_until: null, deferred_reason: null });
     return 0;
   } catch (error) {
     await recordFailure(db, lease, job, error);
+    if (error.dailyLimit) await deferUploads(db, auth.id, lease.current.upload_hold_until, holdReason);
     return 1;
   }
 }

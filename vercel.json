@@ -1,6 +1,7 @@
 {
   "git": {
     "deploymentEnabled": {
+      "codex/youtube-shorts": false,
       "feature/vehicle-image-suite-dealerkit-bridge": false,
       "codex/branded-story-previews": false,
       "codex/story-artwork-publishing-integration": false,
