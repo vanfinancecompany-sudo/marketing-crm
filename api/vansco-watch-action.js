@@ -11,6 +11,22 @@ import {
   parseVatPendingVerification,
   stripVatPendingVerificationMarker,
 } from "../lib/dealerKitVatWatch.js";
+import {
+  encodeRent2BuyPendingVerificationInNotes,
+  parseRent2BuyPendingVerification,
+  stripRent2BuyPendingVerificationMarker,
+} from "../lib/dealerKitRent2BuyPriceWatch.js";
+
+function stripAllPendingMarkers(notes = "") {
+  return stripRent2BuyPendingVerificationMarker(stripVatPendingVerificationMarker(notes));
+}
+
+function preservePendingMarkers(baseNotes = "", pendingVat = null, pendingRent2Buy = null) {
+  let next = stripAllPendingMarkers(baseNotes);
+  if (pendingVat) next = encodeVatPendingVerificationInNotes(next, pendingVat);
+  if (pendingRent2Buy) next = encodeRent2BuyPendingVerificationInNotes(next, pendingRent2Buy);
+  return next;
+}
 
 const ALLOWED_MATCH_STATUSES = new Set([
   "missing",
@@ -217,18 +233,21 @@ export async function handleVanscoWatchAction(
 
     if (requestedWorkflowStatus === "new") {
       // Fail closed on any existing-action lookup error: never proceed to deletion
-      // when we cannot verify whether pending VAT verification state is stored.
+      // when we cannot verify whether pending Finance or Rent2Buy verification state is stored.
       const existingForReset = canQueryExistingAction(supabase)
         ? await findExistingAction({ supabase, pipeline, registration, stockUrl, actionId })
         : null;
       const incomingPendingVat = parseVatPendingVerification(record?.notes || "")
         || (record?.vatPublicVerificationPending?.targetWixVatText ? record.vatPublicVerificationPending : null);
-      if (!existingForReset && incomingPendingVat && !canQueryExistingAction(supabase)) {
+      const incomingPendingRent2Buy = parseRent2BuyPendingVerification(record?.notes || "")
+        || (record?.rent2buyPublicVerificationPending?.targetMonthlyExVat ? record.rent2buyPublicVerificationPending : null);
+      if (!existingForReset && (incomingPendingVat || incomingPendingRent2Buy) && !canQueryExistingAction(supabase)) {
         throw new Error("Could not verify existing Stock Watch action record before reset.");
       }
       const pendingVat = parseVatPendingVerification(existingForReset?.notes || "");
-      if (existingForReset?.id && pendingVat) {
-        const preservedNotes = encodeVatPendingVerificationInNotes(notes, pendingVat);
+      const pendingRent2Buy = parseRent2BuyPendingVerification(existingForReset?.notes || "");
+      if (existingForReset?.id && (pendingVat || pendingRent2Buy)) {
+        const preservedNotes = preservePendingMarkers(notes, pendingVat, pendingRent2Buy);
         const { data: savedReset, error: resetError } = await supabase
           .from(WATCH_TABLE)
           .update({ workflow_status: "new", notes: preservedNotes, updated_at: new Date().toISOString() })
@@ -241,8 +260,9 @@ export async function handleVanscoWatchAction(
           ok: true,
           record: {
             ...normalizedReset,
-            notes: stripVatPendingVerificationMarker(normalizedReset.notes),
+            notes: stripAllPendingMarkers(normalizedReset.notes),
             vatPublicVerificationPending: parseVatPendingVerification(savedReset?.notes || ""),
+            rent2buyPublicVerificationPending: parseRent2BuyPendingVerification(savedReset?.notes || ""),
           },
         });
         return;
@@ -265,8 +285,11 @@ export async function handleVanscoWatchAction(
     const existingPendingVat = parseVatPendingVerification(existing?.notes || "")
       || parseVatPendingVerification(record?.notes || "")
       || (record?.vatPublicVerificationPending?.targetWixVatText ? record.vatPublicVerificationPending : null);
-    if (existingPendingVat) {
-      payload.notes = encodeVatPendingVerificationInNotes(payload.notes, existingPendingVat);
+    const existingPendingRent2Buy = parseRent2BuyPendingVerification(existing?.notes || "")
+      || parseRent2BuyPendingVerification(record?.notes || "")
+      || (record?.rent2buyPublicVerificationPending?.targetMonthlyExVat ? record.rent2buyPublicVerificationPending : null);
+    if (existingPendingVat || existingPendingRent2Buy) {
+      payload.notes = preservePendingMarkers(payload.notes, existingPendingVat, existingPendingRent2Buy);
     }
 
     const query = existing
@@ -281,8 +304,9 @@ export async function handleVanscoWatchAction(
       ok: true,
       record: {
         ...normalized,
-        notes: stripVatPendingVerificationMarker(normalized.notes),
+        notes: stripAllPendingMarkers(normalized.notes),
         vatPublicVerificationPending: parseVatPendingVerification(saved?.notes || ""),
+        rent2buyPublicVerificationPending: parseRent2BuyPendingVerification(saved?.notes || ""),
       },
     });
   } catch (error) {

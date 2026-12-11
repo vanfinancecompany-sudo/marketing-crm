@@ -83,6 +83,30 @@ function itemRent2BuyMonthly(item) {
   return Number.isFinite(numeric) && numeric > 0 && numeric <= 10000 ? numeric : null;
 }
 
+function itemRent2BuyInitialRental(item) {
+  const data = item?.data || {};
+  const raw = data.initialRental2250Vat
+    ?? data.initialRental2385Vat
+    ?? data.initialRental2085Vat
+    ?? data.intialRentalCharge
+    ?? data.initialRental
+    ?? null;
+  if (raw === null || raw === undefined || raw === "") return null;
+  const text = clean(raw);
+  const match = text.match(/£\s*([0-9][0-9,]*(?:\.\d{1,2})?)/);
+  const parsed = match ? Number(match[1].replace(/,/g, "")) : parsePrice(text);
+  return Number.isFinite(parsed) && parsed > 0 && parsed <= 50000 ? parsed : null;
+}
+
+function itemRent2BuyTermMonths(item) {
+  const data = item?.data || {};
+  const raw = clean(data.weekly ?? data.numberOfMonths ?? data.week ?? "");
+  if (!raw) return null;
+  const match = raw.match(/(?:x\s*(\d{2})|(\d{2})\s*(?:x|m|mth|month))/i) || raw.match(/^(\d{2})$/);
+  const months = match ? Number(match[1] || match[2]) : null;
+  return Number.isFinite(months) && [12, 18, 24, 30, 36, 42, 48].includes(months) ? months : null;
+}
+
 function itemUpdatedAt(item) {
   const value = item?.data?._updatedDate?.$date || item?.data?._updatedDate || item?._updatedDate?.$date || item?._updatedDate || null;
   if (!value) return null;
@@ -101,6 +125,8 @@ export function publishedListingVehicle(item, pipelineValue, source = {}) {
     title: clean(data.vanDescription || data.title || registration),
     price: pipeline === "rent2buy" ? null : itemRetailPrice(item),
     monthly: pipeline === "rent2buy" ? itemRent2BuyMonthly(item) : null,
+    initialRental: pipeline === "rent2buy" ? itemRent2BuyInitialRental(item) : null,
+    termMonths: pipeline === "rent2buy" ? itemRent2BuyTermMonths(item) : null,
     vat: clean(data.vat ?? data.vatText ?? data.vat_text ?? ""),
     mileage: listingMileage(data, pipeline),
     updated_at: itemUpdatedAt(item),
