@@ -32,7 +32,7 @@ import { isVanFinancePoorCreditImageSlot, withVanFinancePoorCreditOpening } from
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 function source(relative) {
-  return fs.readFileSync(path.join(ROOT, relative), "utf8");
+  return fs.readFileSync(path.join(ROOT, relative), "utf8").replace(/\r\n/g, "\n");
 }
 
 test("paid automation is armed with twenty feed posts plus ten Reels per Facebook Page", () => {
@@ -176,7 +176,7 @@ test("worker uses paid queue headroom while refilling the larger daily target gr
   assert.match(worker, /dateKey < automationConfig\.startDate/);
   assert.match(worker, /REEL_COOLDOWN_MS = 48/);
   assert.match(worker, /recentBufferReelRegistrations/);
-  assert.match(worker, /!excluded\.has\(registration\)/);
+  assert.match(worker, /action: "buffer-candidates", excluded/);
   assert.match(worker, /DAILY_YOUTUBE_TEMPLATE_KEY/);
   assert.match(worker, /marketingVanFinanceImages/);
   assert.match(worker, /marketingRent2BuyImages/);
@@ -396,9 +396,9 @@ test("VFC Facebook worker keeps rendered reels flowing without timing out on fre
   assert.ok(financePosts + financeReels + FACEBOOK_STORY_TARGET_PER_DAY < 35);
   assert.match(worker, /const freshRenderBudget = \{ remaining: 1 \}/);
   assert.match(worker, /if \(!ready && \(!freshRenderBudget \|\| freshRenderBudget\.remaining <= 0\)\)/);
-  assert.match(worker, /freshRenderBudget\.remaining -= 1/);
+  assert.match(worker, /if \(!candidate\) return \{ skipped: "no_candidate" \};\s+budget\.remaining -= 1/);
   assert.match(worker, /skipped: "fresh_render_deferred"/);
-  assert.equal((worker.match(/\s+freshRenderBudget,\s*\}\),/g) || []).length, 2);
+  assert.equal((worker.match(/\s+freshRenderBudget,\s*eligibility,\s*\}\),/g) || []).length, 2);
 });
 
 

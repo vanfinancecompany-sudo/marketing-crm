@@ -56,6 +56,7 @@ import {
 import { loadRent2BuyPhotoProvenanceMap } from "../lib/rent2BuyPhotoProvenance.js";
 import { loadReviewedFacebookSecondaryImages } from "../lib/facebookApprovedImageFallback.js";
 import { premiumAutomationGate } from "../lib/premiumReels/automation.js";
+import { listBrandStock } from "../lib/premiumReels/stock.js";
 
 export const config = { maxDuration: 300 };
 
@@ -470,6 +471,13 @@ function recentBufferReelRegistrations(posts, productKey, now = Date.now()) {
     .filter(Boolean);
 }
 
+function reelExclusions(posts, productKey, dateKey, now) {
+  return [...new Set([
+    ...reservedRegistrations(posts, productKey, dateKey),
+    ...PRODUCTS.flatMap((product) => recentBufferReelRegistrations(posts, product, now)),
+  ])];
+}
+
 function bufferHistoryRows(posts, productKey) {
   return postsForProduct(posts, productKey)
     .filter((post) => String(post?.status || "").toLowerCase() === "sent")
@@ -735,23 +743,20 @@ async function internalJson(request, path, body, authenticated = true, timeoutMs
   return payload;
 }
 
-async function generateOneReel(request, productKey, dateKey, packIndex, excludedRegistrations) {
+async function generateOneReel(request, productKey, dateKey, packIndex, excluded, budget, eligibility) {
   const candidates = await internalJson(request, "/api/youtube-daily-batch", {
-    action: "candidates",
+    action: "buffer-candidates", excluded,
+  }).catch((error) => {
+    eligibility.legacy = { source: "unavailable", eligible: 0 };
+    throw error;
   });
   const health = candidates?.feedDiagnostics?.[productKey];
-  if (health?.source === "unavailable") {
-    throw new Error(productKey + " reel images unavailable: " + (health.error || "No verified gallery source."));
-  }
   const list = productKey === "rent2buy" ? candidates.rent2buy : candidates.finance;
-  const excluded = new Set((excludedRegistrations || []).map(normalizeReg).filter(Boolean));
-  const candidate = Array.isArray(list)
-    ? list.find((item) => {
-        const registration = normalizeReg(item?.registration);
-        return registration && !excluded.has(registration);
-      })
-    : null;
-  if (!candidate) return null;
+  eligibility.legacy = { source: health?.source || "unknown", eligible: list?.length || 0 };
+  if (health?.source === "unavailable") return { skipped: "feed_unavailable" };
+  const candidate = list?.[0];
+  if (!candidate) return { skipped: "no_candidate" };
+  budget.remaining -= 1;
 
   const vehicle = candidate.vehicle || {};
   const rendered = await internalJson(
@@ -797,27 +802,21 @@ async function generateOneReel(request, productKey, dateKey, packIndex, excluded
 // The worker's product keys and the Premium Reel Engine's brand names.
 const PREMIUM_BRANDS = Object.freeze({ rent2buy: "rent2buy", vanFinance: "vanfinance" });
 
-async function premiumCandidates(request, advertised, brand = "rent2buy") {
-  const feed = await internalJson(request, "/api/youtube-daily-batch", { action: "candidates" });
-  const list = brand === "vanfinance" ? feed?.finance : feed?.rent2buy;
-  return (Array.isArray(list) ? list : [])
-    .map((item) => normalizeReg(item?.registration))
-    .filter((registration) => registration && advertised(registration));
-}
-
-async function createPremiumReel({ request, posts, productKey, slotInfo, excluded, stillAdvertised, supabase, premiumBudget }) {
+async function createPremiumReel({ request, posts, productKey, slotInfo, excluded, supabase, premiumBudget, eligibility }) {
   const brand = PREMIUM_BRANDS[productKey];
-  const candidates = await premiumCandidates(request, stillAdvertised, brand);
   const allowRender = Boolean(premiumBudget && premiumBudget.remaining > 0);
   if (allowRender) premiumBudget.remaining -= 1;
   const result = await internalJson(request, "/api/premium-reels", {
     action: "automation-reel",
     brand,
-    candidates,
     excluded,
     dueAt: slotInfo.slot.dueAt,
     allowRender,
   });
+  eligibility.premium = { ...result.diagnostics, outcome: result.skipped || result.source };
+  if (allowRender && (result.source === "ready" || (!result.reel && result.skipped !== "claimed_elsewhere" && !result.diagnostics?.renderAttempts))) {
+    premiumBudget.remaining += 1;
+  }
   if (!result?.reel) return { skipped: result?.skipped || "no_candidate", attempts: result?.attempts || [], renderer: "premium", ...slotInfo };
   const reel = result.reel;
   let captionVehicle = null;
@@ -893,23 +892,14 @@ async function maintainPremiumReels({ request, supabase, posts, dateKey, now, pr
     }
   }
   // Render ahead in the engine's own invocation; this run does not wait for it to finish.
-  const activeStock = await loadVehicles(supabase, productKey).catch(() => null);
-  const advertised = (registration) => !activeStock || Boolean(findVehicleByRegistration(activeStock, registration));
-  const candidates = await premiumCandidates(request, advertised, brand).catch(() => []);
-  const excluded = [...new Set([
-    ...reservedRegistrations(posts, productKey, dateKey),
-    ...recentBufferReelRegistrations(posts, productKey, now),
-  ])];
-  let prepare = "no_candidates";
-  if (candidates.length) {
-    prepare = await internalJson(request, "/api/premium-reels", { action: "automation-prepare", brand, candidates, excluded }, true, 2500)
-      .then(() => "completed")
-      .catch((error) => (["TimeoutError", "AbortError"].includes(error?.name) ? "started" : `failed: ${errorText(error)}`));
-  }
+  const excluded = reelExclusions(posts, productKey, dateKey, now);
+  const prepare = await internalJson(request, "/api/premium-reels", { action: "automation-prepare", brand, excluded }, true, 2500)
+    .then(({ skipped }) => skipped || "completed")
+    .catch((error) => (["TimeoutError", "AbortError"].includes(error?.name) ? "started" : "failed: " + errorText(error)));
   return { ...sync, withdrawn, prepare };
 }
 
-async function createNextReel({ request, supabase, posts, automationConfig, productKey, dateKey, now, freshRenderBudget, premiumBudget }) {
+async function createNextReel({ request, supabase, posts, automationConfig, productKey, dateKey, now, freshRenderBudget, premiumBudget, eligibility }) {
   if (queuedCount(posts, productKey) >= CHANNEL_QUEUE_LIMIT) {
     return { skipped: "buffer_queue_full" };
   }
@@ -918,18 +908,8 @@ async function createNextReel({ request, supabase, posts, automationConfig, prod
     return { skipped: slotInfo.existing >= slotInfo.target ? "target_met" : "no_future_slot", ...slotInfo };
   }
 
-  const currentDayReserved = reservedRegistrations(posts, productKey, dateKey);
-  const recentReelReserved = recentBufferReelRegistrations(posts, productKey, now);
-  const excluded = [...new Set([...currentDayReserved, ...recentReelReserved])];
+  const excluded = reelExclusions(posts, productKey, dateKey, now);
   const excludedSet = new Set(excluded);
-  // A reel rendered while a van was active may be queued after that van
-  // becomes inactive. Verify ready reels against the current active stock
-  // before sending them to Buffer, not only when they were first rendered.
-  const activeRent2BuyStock = productKey === "rent2buy"
-    ? await loadVehicles(supabase, "rent2buy")
-    : null;
-  const stillAdvertised = (registration) => !activeRent2BuyStock
-    || Boolean(findVehicleByRegistration(activeRent2BuyStock, registration));
   // An already-rendered Reel may have a legacy opener. Render the designated
   // poor-credit slots fresh so the visible first frame always matches its caption.
   // Rent2Buy and Van Finance Company with the Premium Reel Engine selected and approved: the engine
@@ -938,11 +918,15 @@ async function createNextReel({ request, supabase, posts, automationConfig, prod
   const premiumBrand = PREMIUM_BRANDS[productKey];
   if (premiumBrand && premiumAutomationGate(automationConfig, premiumBrand).premium) {
     const premium = await safeStep(`${productKey} premium Reel`, () => createPremiumReel({
-      request, posts, productKey, slotInfo, excluded, stillAdvertised, supabase, premiumBudget,
+      request, posts, productKey, slotInfo, excluded, supabase, premiumBudget, eligibility,
     }));
     if (premium?.created || premium?.skipped === "no_ready_reel") return premium;
     console.warn("[buffer-facebook-automation] premium Reel unavailable; using the legacy generator", { result: premium });
   }
+  // A legacy video can remain in the tray after the van leaves advertised stock.
+  const activeRent2BuyStock = productKey === "rent2buy" ? await listBrandStock(supabase, "rent2buy") : null;
+  const stillAdvertised = (registration) => !activeRent2BuyStock ||
+    activeRent2BuyStock.some((vehicle) => vehicle.registration === registration);
   const poorCreditSlot = isVanFinancePoorCreditReelSlot(productKey, slotInfo.existing);
   const ready = poorCreditSlot ? null : (await loadReadyReels(supabase, productKey, dateKey)).find(
     (reel) => reel.registration && !excludedSet.has(reel.registration) && stillAdvertised(reel.registration),
@@ -953,9 +937,9 @@ async function createNextReel({ request, supabase, posts, automationConfig, prod
   if (!ready && (!freshRenderBudget || freshRenderBudget.remaining <= 0)) {
     return { skipped: "fresh_render_deferred", ...slotInfo };
   }
-  if (!ready) freshRenderBudget.remaining -= 1;
-  const reel = ready || (await generateOneReel(request, productKey, dateKey, slotInfo.existing, excluded));
-  if (!reel) return { skipped: "no_candidate", ...slotInfo };
+  const exclusions = Object.fromEntries(PRODUCTS.map((product) => [product, reelExclusions(posts, product, dateKey, now)]));
+  const reel = ready || (await generateOneReel(request, productKey, dateKey, slotInfo.existing, exclusions, freshRenderBudget, eligibility));
+  if (reel.skipped) return { skipped: reel.skipped, ...slotInfo };
   if (!stillAdvertised(reel.registration)) {
     return { skipped: "inactive_rent2buy_stock", registration: reel.registration, ...slotInfo };
   }
@@ -1085,6 +1069,7 @@ export default async function handler(request, response) {
           }),
         );
       }
+      const eligibility = results[productKey].reelEligibility = {};
       results[productKey].video = await safeStep(`${productKey} Reel`, () =>
         createNextReel({
           request,
@@ -1096,6 +1081,7 @@ export default async function handler(request, response) {
           now,
           premiumBudget,
           freshRenderBudget,
+          eligibility,
         }),
       );
       if (results[productKey].video?.created) {
@@ -1110,6 +1096,7 @@ export default async function handler(request, response) {
             now,
             premiumBudget,
             freshRenderBudget,
+            eligibility,
           }),
         );
       }
