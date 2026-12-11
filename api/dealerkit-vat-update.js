@@ -16,6 +16,18 @@ import { writeStockWatchActionLog, createStockWatchTraceId } from "./_stock-watc
 import { formatRetailPrice, normalizeFinanceRegistration } from "../lib/vanscoWixPrice.js";
 import { cashPriceNumber } from "../lib/vfcFinancePriceMatrix.mjs";
 import { getVfcPricingReviewHold } from "../lib/vfcPricingReviewHolds.mjs";
+import { calculatePublishedRent2BuyPricing } from "../lib/dealerKitPublishedPrice.js";
+import { pendingRent2BuySpecialDeal } from "../lib/rent2BuyProtectedSpecialDeals.mjs";
+import { rent2BuyInitialRentalLadder } from "../lib/rent2BuyFlexiblePricing.mjs";
+import {
+  extractRegistrationYear,
+  isWixStatusReservedOrHeld,
+  parseStrictVehicleMileage,
+} from "../lib/dealerKitRent2BuyPriceWatch.js";
+import {
+  loadActiveManualSpecialDeal,
+  verifyLivePublicRent2BuyCalculator,
+} from "./dealerkit-rent2buy-price-update.js";
 import {
   FINANCE_PRICE_VAT_ALLOWED_PATCH_FIELDS,
   FINANCE_RECONCILIATION_MODES,
@@ -33,6 +45,7 @@ import {
   formatDealerKitVatLabel,
   formatPublishedVatLabel,
   isFinanceVatDiscrepancy,
+  isFinanceWixStatusReservedOrHeld,
   isHighRiskUnderstatedVat,
   stripVatPendingVerificationMarker,
   targetWixVatTextForDealerKit,
@@ -42,6 +55,7 @@ import {
 const clean = (value, limit = 1000) => String(value ?? "").trim().slice(0, limit);
 const API_KEY_HEADER = "x-marketing-customer-database-key";
 const DEFAULT_PUBLIC_VFC_ORIGIN = "https://www.vanfinancecompany.co.uk";
+const DEFAULT_PUBLIC_STANDALONE_R2B_ORIGIN = "https://www.rent2buyvans.co.uk";
 const HOLD_APPROVAL_DECISIONS = Object.freeze(new Set([
   "reconcile_vat_with_verified_dealerkit_basis",
   "reconcile_price_vat_with_verified_dealerkit_basis",
@@ -220,6 +234,15 @@ export async function buildVatPreview(input, dependencies = {}) {
 
   const masterEntry = foundRows.find(({ collection }) => collection.id === "VANFINANCE-ALLVANS");
   const detailEntry = foundRows.find(({ collection }) => collection.id === "VANFINANCEPAGES");
+  const masterStatus = clean(masterEntry?.row?.data?.status, 100);
+  const detailStatus = clean(detailEntry?.row?.data?.status, 100);
+  if (isFinanceWixStatusReservedOrHeld(masterStatus) || isFinanceWixStatusReservedOrHeld(detailStatus)) {
+    throw new VatUpdateError(
+      409,
+      `Wix currently marks ${checked.registration} as reserved, deposit taken, or sold (${masterStatus || detailStatus}). Existing agreed customer quotations and holding deposits must not be altered.`,
+      { code: "vehicle_reserved_or_deposit_held", registration: checked.registration, masterStatus, detailStatus },
+    );
+  }
   const masterRetail = cashPriceNumber(masterEntry?.row?.data?.price);
   if (masterRetail === null) {
     throw new VatUpdateError(409, "VANFINANCE-ALLVANS retail price could not be parsed safely. Review Wix before updating VAT.");
@@ -265,6 +288,7 @@ export async function buildVatPreview(input, dependencies = {}) {
           targetRetailPrice: targetRetail,
           currentWixVatStatus: wixVatStatus,
           mode,
+          wasReferenceRetail: masterRetail,
         })
         : buildFinanceVatFieldPatch(collection, row.data || {}, {
           dealerVatStatus,
@@ -603,6 +627,116 @@ export async function verifyPublicWebsiteVat({
   return check;
 }
 
+/**
+ * Read-only verification of both public Rent2Buy live quote calculators
+ * (vanfinancecompany.co.uk and rent2buyvans.co.uk) after a Finance Vans price change.
+ * Never modifies Rent2Buy Wix CMS or protected specials.
+ */
+export async function verifyPostFinanceRent2BuyCalculators({
+  registration,
+  vehicle = {},
+  targetRetail,
+  config,
+  query = queryControlledRegistrationItems,
+  fetchImplementation = fetch,
+  loadManualSpecial = loadActiveManualSpecialDeal,
+  environment = process.env,
+  currentYear = new Date().getUTCFullYear(),
+} = {}) {
+  const reg = normalizeFinanceRegistration(registration);
+  let r2bRow = null;
+  try {
+    r2bRow = await readPublishedWixRow(config, "ALLRENT2BUYVANS", reg, query);
+  } catch (error) {
+    return {
+      applicable: true,
+      verified: false,
+      error: `Could not check whether ${reg} is also listed on Rent2Buy (${clean(error?.message || error, 240)}).`,
+    };
+  }
+  if (!r2bRow) {
+    return { applicable: false, verified: true, reason: "not_published_on_rent2buy" };
+  }
+  if (isWixStatusReservedOrHeld(r2bRow.data?.status)) {
+    return { applicable: false, verified: true, reason: "rent2buy_reserved_or_deposit_held" };
+  }
+  if (pendingRent2BuySpecialDeal(reg)) {
+    return { applicable: false, verified: true, reason: "protected_legacy_special" };
+  }
+  try {
+    const manualSpecial = await loadManualSpecial(reg);
+    if (manualSpecial) {
+      return { applicable: false, verified: true, reason: "approved_manual_special" };
+    }
+  } catch (error) {
+    return {
+      applicable: true,
+      verified: false,
+      error: `Could not verify Rent2Buy manual special status for ${reg} (${clean(error?.message || error, 240)}).`,
+    };
+  }
+
+  const mileage = parseStrictVehicleMileage(vehicle?.mileage);
+  const registrationYear = extractRegistrationYear({ ...(vehicle || {}), registration: vehicle?.registration || reg });
+  if (mileage === null || !registrationYear) {
+    return {
+      applicable: true,
+      verified: false,
+      error: "Could not verify live Rent2Buy quote calculators because vehicle mileage or registration year is missing or invalid.",
+    };
+  }
+
+  const pricing = calculatePublishedRent2BuyPricing({
+    retailPrice: targetRetail,
+    registrationYear,
+    mileage,
+  });
+  if (!pricing) {
+    return {
+      applicable: true,
+      verified: false,
+      error: "Could not derive expected Rent2Buy matrix pricing for live calculator verification.",
+    };
+  }
+
+  const expectedInitialLadder = rent2BuyInitialRentalLadder(targetRetail);
+  const vfcOrigin = clean(environment?.VFC_PUBLIC_SITE_ORIGIN, 300).replace(/\/+$/, "") || DEFAULT_PUBLIC_VFC_ORIGIN;
+  const standaloneOrigin = clean(environment?.RENT2BUYVANS_PUBLIC_SITE_ORIGIN, 300).replace(/\/+$/, "") || DEFAULT_PUBLIC_STANDALONE_R2B_ORIGIN;
+
+  const [vfc, standalone] = await Promise.all([
+    verifyLivePublicRent2BuyCalculator(vfcOrigin, {
+      registration: reg,
+      pricing,
+      expectedInitialLadder,
+      fetchImplementation,
+    }),
+    verifyLivePublicRent2BuyCalculator(standaloneOrigin, {
+      registration: reg,
+      pricing,
+      expectedInitialLadder,
+      fetchImplementation,
+    }),
+  ]);
+  const verified = Boolean(vfc?.ok && standalone?.ok);
+  const reasons = [];
+  if (!vfc?.ok) reasons.push(`Van Finance Company Rent2Buy calculator: ${vfc?.error || "unverified"}`);
+  if (!standalone?.ok) reasons.push(`Rent2BuyVans.co.uk calculator: ${standalone?.error || "unverified"}`);
+
+  return {
+    applicable: true,
+    verified,
+    expectedPricing: {
+      retailPrice: targetRetail,
+      monthlyExVat: pricing.monthly,
+      initialExVat: pricing.upfront,
+      termMonths: pricing.followingPayments,
+    },
+    vanfinancecompany: vfc,
+    rent2buyvans: standalone,
+    error: verified ? null : reasons.join(" | "),
+  };
+}
+
 function rowMatchesRegistration(title, targetReg) {
   if (normalizeRegistration(title) === targetReg) return true;
   const match = clean(title, 500).toUpperCase().match(REGISTRATION_EXTRACT_PATTERN);
@@ -924,7 +1058,47 @@ export async function applyVatPreview(input, preview, dependencies = {}) {
         fetchImplementation: dependencies.publicFetch || fetch,
       });
 
-    const verified = Boolean(publicWebsiteVerification?.verified === true);
+    // After any Finance retail price change, also verify read-only that both live Rent2Buy quote
+    // calculators reflect the updated underlying retail source if this van is dual-listed on Rent2Buy.
+    let rent2buyCalculatorVerification = null;
+    if (mode !== "vat_only") {
+      rent2buyCalculatorVerification = dependencies.verifyRent2BuyCalculators
+        ? await dependencies.verifyRent2BuyCalculators({
+          registration: input.registration,
+          vehicle: preview._plan.vehicle,
+          targetRetail,
+        })
+        : await verifyPostFinanceRent2BuyCalculators({
+          registration: input.registration,
+          vehicle: preview._plan.vehicle,
+          targetRetail,
+          config,
+          query,
+          fetchImplementation: dependencies.publicFetch || fetch,
+          loadManualSpecial: dependencies.loadManualSpecial || loadActiveManualSpecialDeal,
+          environment: dependencies.environment || process.env,
+        });
+    }
+
+    const rent2buyCalculatorVerified = !rent2buyCalculatorVerification?.applicable
+      || rent2buyCalculatorVerification.verified === true;
+    const verified = Boolean(
+      publicWebsiteVerification?.verified === true
+      && crmMirrorSynced === true
+      && rent2buyCalculatorVerified,
+    );
+
+    const failureReasons = [];
+    if (publicWebsiteVerification?.verified !== true) {
+      failureReasons.push(publicWebsiteVerification?.error || "Public Van Finance Company website/calculator has not yet confirmed the updated price and VAT treatment.");
+    }
+    if (!crmMirrorSynced) {
+      failureReasons.push(`CRM Finance mirror (facebook_adverts) failed to sync${crmMirrorError ? `: ${crmMirrorError}` : "."}`);
+    }
+    if (!rent2buyCalculatorVerified) {
+      failureReasons.push(rent2buyCalculatorVerification?.error || "Live Rent2Buy quote calculators have not yet confirmed the updated underlying retail price.");
+    }
+
     const pendingPublicVerification = verified
       ? null
       : {
@@ -933,7 +1107,9 @@ export async function applyVatPreview(input, preview, dependencies = {}) {
         observedApiRetail: publicWebsiteVerification?.observedApiRetail || null,
         observedApiVatStatus: publicWebsiteVerification?.observedApiVatStatus || null,
         observedDepositHelp: publicWebsiteVerification?.observedDepositHelp || null,
-        error: publicWebsiteVerification?.error || "Public Van Finance Company website/calculator has not yet confirmed the updated price and VAT treatment.",
+        crmMirrorSynced,
+        rent2buyCalculatorVerified: rent2buyCalculatorVerification?.applicable ? rent2buyCalculatorVerified : null,
+        error: failureReasons.join(" | "),
       };
 
     let pendingStatePersisted = true;
@@ -942,7 +1118,7 @@ export async function applyVatPreview(input, preview, dependencies = {}) {
       if (verified) {
         await clearPending(input.registration);
       } else {
-        // Refresh persisted pending state with observed public-site diagnostics;
+        // Refresh persisted pending state with observed public-site / CRM mirror diagnostics;
         // even if this refresh fails, the pre-write persisted marker remains safely stored.
         await persistPending(input.registration, preview._plan.vehicle, pendingPublicVerification);
       }
@@ -958,6 +1134,7 @@ export async function applyVatPreview(input, preview, dependencies = {}) {
       collections: attempted.map(({ target }) => target.collectionId),
       verifiedLive,
       publicWebsiteVerification,
+      rent2buyCalculatorVerification,
       pendingPublicVerification,
       pendingStatePersisted,
       pendingStateError: pendingStateError || null,
@@ -1029,7 +1206,71 @@ export async function runVerifyPublicAction(input, dependencies = {}) {
     expectedFinanceAfter: preview.financeAfter,
     retryDelayMs: 0,
   });
-  const verified = Boolean(publicWebsiteVerification?.verified);
+
+  let rent2buyCalculatorVerification = null;
+  if (mode !== "vat_only") {
+    if (dependencies.verifyRent2BuyCalculators) {
+      rent2buyCalculatorVerification = await dependencies.verifyRent2BuyCalculators({
+        registration: input.registration,
+        vehicle: preview._plan?.vehicle,
+        targetRetail: preview.retailPrice,
+      });
+    } else if (preview._plan?.config) {
+      rent2buyCalculatorVerification = await verifyPostFinanceRent2BuyCalculators({
+        registration: input.registration,
+        vehicle: preview._plan.vehicle,
+        targetRetail: preview.retailPrice,
+        config: preview._plan.config,
+        query: dependencies.query || queryControlledRegistrationItems,
+        fetchImplementation: dependencies.publicFetch || fetch,
+        loadManualSpecial: dependencies.loadManualSpecial || loadActiveManualSpecialDeal,
+        environment,
+      });
+    }
+  }
+  const rent2buyCalculatorVerified = !rent2buyCalculatorVerification?.applicable
+    || rent2buyCalculatorVerification.verified === true;
+
+  let crmMirrorSynced = true;
+  let crmMirrorError = "";
+  const shouldSyncMirror = allowDbWrites
+    && publicWebsiteVerification?.verified === true
+    && rent2buyCalculatorVerified
+    && (typeof dependencies.syncMirror === "function" || !dependencies.clearPendingState);
+  if (shouldSyncMirror) {
+    try {
+      const mirrorPatch = mode === "vat_only"
+        ? { vat: preview.targetWixVatText, salePrice: `FROM £${preview.monthlyPrice} P/M` }
+        : { price: preview.retailPrice, vat: preview.targetWixVatText, salePrice: `FROM £${preview.monthlyPrice} P/M` };
+      const mirror = dependencies.syncMirror
+        ? await dependencies.syncMirror(input.registration, mirrorPatch)
+        : await syncFinanceMirrorVat(input.registration, mirrorPatch);
+      crmMirrorSynced = Boolean(mirror?.synced);
+      if (!crmMirrorSynced) {
+        crmMirrorError = "CRM Finance mirror (facebook_adverts) did not confirm sync.";
+      }
+    } catch (error) {
+      crmMirrorSynced = false;
+      crmMirrorError = clean(error?.message || error, 500);
+    }
+  }
+
+  const verified = Boolean(
+    publicWebsiteVerification?.verified === true
+    && rent2buyCalculatorVerified
+    && crmMirrorSynced,
+  );
+  const failureReasons = [];
+  if (publicWebsiteVerification?.verified !== true) {
+    failureReasons.push(publicWebsiteVerification?.error || "Public Van Finance Company website/calculator has not yet confirmed the updated price and VAT treatment.");
+  }
+  if (!rent2buyCalculatorVerified) {
+    failureReasons.push(rent2buyCalculatorVerification?.error || "Live Rent2Buy quote calculators have not yet confirmed the updated underlying retail price.");
+  }
+  if (!crmMirrorSynced) {
+    failureReasons.push(`CRM Finance mirror (facebook_adverts) failed to sync${crmMirrorError ? `: ${crmMirrorError}` : "."}`);
+  }
+
   const pendingPublicVerification = verified
     ? null
     : {
@@ -1044,7 +1285,9 @@ export async function runVerifyPublicAction(input, dependencies = {}) {
       observedApiRetail: publicWebsiteVerification?.observedApiRetail || null,
       observedApiVatStatus: publicWebsiteVerification?.observedApiVatStatus || null,
       observedDepositHelp: publicWebsiteVerification?.observedDepositHelp || null,
-      error: publicWebsiteVerification?.error || "Public Van Finance Company website/calculator has not yet confirmed the updated price and VAT treatment.",
+      crmMirrorSynced,
+      rent2buyCalculatorVerified: rent2buyCalculatorVerification?.applicable ? rent2buyCalculatorVerified : null,
+      error: failureReasons.join(" | "),
     };
 
   let pendingStatePersisted = false;
@@ -1065,7 +1308,13 @@ export async function runVerifyPublicAction(input, dependencies = {}) {
           matchedRecords: 1,
           changedRecords: 0,
           failureCount: 0,
-          result: { targetWixVatText: preview.targetWixVatText, verified: true, publicWebsiteVerification },
+          result: {
+            targetWixVatText: preview.targetWixVatText,
+            verified: true,
+            crmMirrorSynced,
+            publicWebsiteVerification,
+            rent2buyCalculatorVerification,
+          },
         });
       } else {
         const saved = await persistPending(input.registration, preview._plan?.vehicle, pendingPublicVerification);
@@ -1086,7 +1335,10 @@ export async function runVerifyPublicAction(input, dependencies = {}) {
     targetWixVatText: preview.targetWixVatText,
     retailPrice: preview.retailPrice,
     monthlyPrice: preview.monthlyPrice,
+    crmMirrorSynced,
+    crmMirrorError: crmMirrorError || null,
     publicWebsiteVerification,
+    rent2buyCalculatorVerification,
     pendingPublicVerification,
     pendingStatePersisted,
   };

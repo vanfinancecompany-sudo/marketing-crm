@@ -1,6 +1,7 @@
 {
   "git": {
     "deploymentEnabled": {
+      "feature/dealerkit-price-vat-reconciliation": false,
       "codex/reel-candidate-recovery": false,
       "codex/facebook-reel-reporting": false,
       "codex/youtube-shorts": false,

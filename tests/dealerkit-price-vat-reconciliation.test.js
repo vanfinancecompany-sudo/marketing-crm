@@ -12,6 +12,7 @@ import {
   parseVatPendingVerification,
   verifyDealerKitVatPriceBasis,
 } from "../lib/dealerKitVatWatch.js";
+import { calculateVfcAdvertisedMonthly } from "../lib/vfcFinancePriceMatrix.mjs";
 import {
   RENT2BUY_ALLOWED_PATCH_FIELDS,
   buildRent2BuyMatrixBandsPreview,
@@ -20,13 +21,17 @@ import {
   encodeRent2BuyPendingVerificationInNotes,
   inferPublishedRent2BuyUnderlyingRetail,
   inspectRent2BuyPriceDifferences,
+  isWixStatusReservedOrHeld,
   parseRent2BuyPendingVerification,
+  parseStrictVehicleMileage,
   stripRent2BuyPendingVerificationMarker,
 } from "../lib/dealerKitRent2BuyPriceWatch.js";
 import {
   applyVatPreview,
   buildVatPreview,
+  runVerifyPublicAction,
   syncFinanceMirrorVat,
+  verifyPostFinanceRent2BuyCalculators,
 } from "../api/dealerkit-vat-update.js";
 import {
   applyRent2BuyPricePreview,
@@ -36,13 +41,16 @@ import {
   persistPendingRent2BuyPublicVerification,
   runRent2BuyVerifyPublicAction,
   syncRent2BuyMirrorPricing,
+  verifyLivePublicRent2BuyCalculator,
   verifyPublicRent2BuyWebsites,
 } from "../api/dealerkit-rent2buy-price-update.js";
-import { buildDealerKitComparison, safePriceDifference } from "../api/dealerkit-stock-comparison.js";
+import { loadStockWatchComparisonInputs } from "../api/_dealerkit-stock-watch-comparison.js";
+import { buildDealerKitComparison, safePriceDifference, safeRent2BuyPriceDifference } from "../api/dealerkit-stock-comparison.js";
 import { handleVanscoWatchAction } from "../api/vansco-watch-action.js";
 import { vehicleRecord } from "../api/dealerkit-stock-watch-list.js";
 import { buildStockWatchMonitorIssues } from "../api/_stock-watch-monitor.js";
 import { calculatePublishedRent2BuyPricing } from "../lib/dealerKitPublishedPrice.js";
+import { rent2BuyInitialRentalLadder } from "../lib/rent2BuyFlexiblePricing.mjs";
 
 function mockFinanceSetup({
   registration = "BJ72PLF",
@@ -195,9 +203,68 @@ function mockRent2BuySetup({
   return { rows, query, fetchDetail, input: { pipeline: "rent2buy", registration, supplierStockId: `dk-${registration}` } };
 }
 
-function mockPublicRent2BuyFetch({ vfcMonthly, vfcInitial, vfcTerm, r2bMonthly, r2bInitial, r2bTerm }) {
-  return async (url) => {
-    const isVfc = String(url).includes("vanfinancecompany.co.uk");
+function mockPublicRent2BuyFetch({
+  vfcMonthly,
+  vfcInitial,
+  vfcTerm,
+  r2bMonthly,
+  r2bInitial,
+  r2bTerm,
+  vfcCalcMonthly = vfcMonthly,
+  vfcCalcInitial = vfcInitial,
+  vfcCalcTerm = vfcTerm,
+  r2bCalcMonthly = r2bMonthly,
+  r2bCalcInitial = r2bInitial,
+  r2bCalcTerm = r2bTerm,
+  vfcCalcStatus = 200,
+  r2bCalcStatus = 200,
+  ladderRetail = 9795,
+}) {
+  return async (url, options = {}) => {
+    const urlText = String(url);
+    const isVfc = urlText.includes("vanfinancecompany.co.uk");
+    if (urlText.includes("/api/rent2buy-quote-preview")) {
+      const status = isVfc ? vfcCalcStatus : r2bCalcStatus;
+      if (status !== 200) {
+        return { ok: false, status, json: async () => ({ ok: false, error: `HTTP ${status}` }) };
+      }
+      const body = options?.body ? JSON.parse(options.body) : {};
+      const m = isVfc ? vfcCalcMonthly : r2bCalcMonthly;
+      const init = isVfc ? vfcCalcInitial : r2bCalcInitial;
+      const term = isVfc ? Number(String(vfcCalcTerm).replace(/[^0-9]/g, "")) : Number(String(r2bCalcTerm).replace(/[^0-9]/g, ""));
+      if (body.action === "choices") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            minimumInitialExVat: init,
+            initialRentalOptionsExVat: rent2BuyInitialRentalLadder(ladderRetail),
+            allowedMileageTerms: [
+              { milesPerMonth: 1000, termMonths: term === 48 ? [36, 48] : [36] },
+              { milesPerMonth: 1500, termMonths: [36] },
+            ],
+          }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          quote: {
+            pricingMode: "matrix",
+            monthlyExVat: m,
+            monthlyIncVat: Number((m * 1.2).toFixed(2)),
+            initialExVat: init,
+            initialIncVat: Number((init * 1.2).toFixed(2)),
+            termMonths: term,
+            milesPerMonth: body?.selection?.milesPerMonth || 1000,
+            sourceRevision: "rev-live-test",
+          },
+        }),
+      };
+    }
     const m = isVfc ? vfcMonthly : r2bMonthly;
     const init = isVfc ? vfcInitial : r2bInitial;
     const term = isVfc ? vfcTerm : r2bTerm;
@@ -846,10 +913,596 @@ test("post-build Stock Watch wires complete Finance Price & VAT and Rent2Buy Pri
   assert.match(financeCard, /Update Price & VAT/);
   assert.match(financeCard, /Update Price/);
   assert.match(financeCard, /Update VAT/);
+  assert.match(financeCard, /Detail page mismatch \(VANFINANCEPAGES\)/);
 
   const r2bCard = fs.readFileSync(new URL("../components/StockWatchRent2BuyPriceCard.jsx", import.meta.url), "utf8");
-  assert.match(r2bCard, /Existing underlying retail price/);
+  assert.match(r2bCard, /Confirmed prior retail price:/);
+  assert.match(r2bCard, /Estimated prior retail \(inferred from matrix\):/);
   assert.match(r2bCard, /Latest DealerKit retail price/);
   assert.match(r2bCard, /Re-check both Rent2Buy websites/);
   assert.match(r2bCard, /Confirm Update Price/);
+});
+
+// ============================================================================
+// Jasmine Independent Review Regression Tests (PR #759 Findings 1–6 + Deposits)
+// ============================================================================
+
+test("Finding 1: Rent2Buy rejects null, blank, undefined, boolean, negative, and invalid mileage instead of coercing to zero", async () => {
+  for (const invalidMileage of [null, undefined, "", "   ", false, true, -100, "unknown", "N/A", 999999]) {
+    const parsed = parseStrictVehicleMileage(invalidMileage);
+    assert.equal(parsed, null, `Expected null mileage for ${JSON.stringify(invalidMileage)}`);
+
+    // Stock comparison must never fabricate a 48m rental from coerced 0 mileage
+    const diff = safeRent2BuyPriceDifference(
+      { registration: "AB23CDE", advertisedPrice: 12995, year: 2023, mileage: invalidMileage },
+      { registration: "AB23CDE", monthly: 450, initialRental: 1650, termMonths: 36, publishStatus: "PUBLISHED" },
+    );
+    assert.equal(diff, null);
+
+    // Watch inspection must route missing/invalid mileage to ambiguousRecords, never discrepancies
+    const inspected = inspectRent2BuyPriceDifferences(
+      [{
+        supplierStockId: "dk-null-mi",
+        registration: "AB23CDE",
+        title: "Ford Transit",
+        advertisedPrice: 12995,
+        retailPrice: 12995,
+        cashPrice: 15594,
+        cashVatAmount: 2599,
+        vatStatus: "plus_vat",
+        year: 2023,
+        mileage: invalidMileage,
+        status: "available",
+      }],
+      [{ registration: "AB23CDE", monthly: 450, initialRental: 1650, termMonths: 36, publishStatus: "PUBLISHED" }],
+      { pipeline: "rent2buy", currentYear: 2026 },
+    );
+    assert.equal(inspected.discrepancies.length, 0);
+    assert.equal(inspected.ambiguousRecords.length, 1);
+    assert.equal(inspected.ambiguousRecords[0].reason, "missing_or_invalid_mileage");
+  }
+
+  // Legitimate 0 miles (brand-new delivery mileage) is accepted only when explicit numeric 0 / "0"
+  assert.equal(parseStrictVehicleMileage(0), 0);
+  assert.equal(parseStrictVehicleMileage("0"), 0);
+  assert.equal(parseStrictVehicleMileage("42,500"), 42500);
+
+  // Preview endpoint blocks null/blank mileage explicitly with rent2buy_mileage_unverified
+  const setup = mockRent2BuySetup({ registration: "AB23CDE", dealerRetail: 12995, dealerCashPrice: 15594, dealerCashVatAmount: 2599, year: 2023, mileage: null });
+  const preview = await buildRent2BuyPricePreview(setup.input, {
+    configuration: { siteId: "test", apiKey: "test" },
+    query: setup.query,
+    fetchDetail: setup.fetchDetail,
+    loadManualSpecial: async () => null,
+    currentYear: 2026,
+  });
+  assert.equal(preview.canApply, false);
+  assert.equal(preview.priceBasis.ok, false);
+  assert.ok(preview.priceBasis.blockers.some((b) => b.code === "rent2buy_mileage_unverified"));
+});
+
+test("Finding 2a: verifyPublicRent2BuyWebsites checks BOTH live quote calculators and fails closed when either calculator disagrees", async () => {
+  const pricing = calculatePublishedRent2BuyPricing({ retailPrice: 9795, mileage: 63590, registrationYear: 2020 });
+  assert.equal(pricing.monthly, 380);
+  assert.equal(pricing.upfront, 1430);
+  assert.equal(pricing.followingPayments, 36);
+
+  // SSR pages already match £380, but Rent2BuyVans.co.uk live quote calculator still returns stale £390
+  const staleCalcCheck = await verifyPublicRent2BuyWebsites({
+    registration: "CA20PVL",
+    pricing,
+    fetchImplementation: mockPublicRent2BuyFetch({
+      vfcMonthly: 380, vfcInitial: 1430, vfcTerm: "x36",
+      r2bMonthly: 380, r2bInitial: 1430, r2bTerm: "x36",
+      vfcCalcMonthly: 380, vfcCalcInitial: 1430, vfcCalcTerm: "x36",
+      r2bCalcMonthly: 390, r2bCalcInitial: 1460, r2bCalcTerm: "x36",
+    }),
+    retryDelayMs: 0,
+  });
+  assert.equal(staleCalcCheck.verified, false);
+  assert.equal(staleCalcCheck.vfcVerified, true);
+  assert.equal(staleCalcCheck.standaloneVerified, true);
+  assert.equal(staleCalcCheck.vfcCalculatorVerified, true);
+  assert.equal(staleCalcCheck.standaloneCalculatorVerified, false);
+
+  // When both SSR pages AND both live quote calculators agree, verification succeeds
+  const bothOk = await verifyPublicRent2BuyWebsites({
+    registration: "CA20PVL",
+    pricing,
+    fetchImplementation: mockPublicRent2BuyFetch({
+      vfcMonthly: 380, vfcInitial: 1430, vfcTerm: "x36",
+      r2bMonthly: 380, r2bInitial: 1430, r2bTerm: "x36",
+    }),
+    retryDelayMs: 0,
+  });
+  assert.equal(bothOk.verified, true);
+  assert.equal(bothOk.vfcCalculatorVerified, true);
+  assert.equal(bothOk.standaloneCalculatorVerified, true);
+});
+
+test("Finding 2b: Finance-only price correction verifies both live Rent2Buy quote calculators read-only when dual-listed without mutating Rent2Buy Wix", async () => {
+  const setup = mockFinanceSetup({
+    registration: "CA20PVL",
+    dealerRetail: 9795,
+    dealerCashPrice: 11754,
+    dealerCashVatAmount: 1959,
+    dealerVatStatus: "plus_vat",
+    wixPrice: "£9,995",
+    wixVat: "+VAT",
+    wixSalePrice: "FROM £210 P/M",
+    detailPriceVat: "£9,995 +VAT",
+    detailMthPrice: "£210",
+  });
+  // Also add CA20PVL to ALLRENT2BUYVANS to simulate a dual-listed van
+  setup.rows.set("ALLRENT2BUYVANS", {
+    id: "r2b-dual-1",
+    data: { _publishStatus: "PUBLISHED", title: "CA20PVL", mth: "£390 PM", weekly: "x36", initialRental2250Vat: "INITIAL RENTAL £1,460 +VAT" },
+  });
+  const dualFetchDetail = async () => ({
+    ...(await setup.fetchDetail()),
+    year: 2020,
+    mileage: 63590,
+  });
+
+  const patchedCollections = [];
+  const write = async (_config, path, { body }) => {
+    patchedCollections.push(body.dataCollectionId);
+    const row = setup.rows.get(body.dataCollectionId);
+    for (const mod of body.patch.fieldModifications) {
+      row.data[mod.fieldPath] = mod.setFieldOptions?.value;
+    }
+    return { dataItem: row };
+  };
+
+  const preview = await buildVatPreview({ ...setup.input, mode: "price_only" }, {
+    configuration: { siteId: "test", apiKey: "test" },
+    query: setup.query,
+    fetchDetail: dualFetchDetail,
+  });
+  assert.equal(preview.canApply, true);
+
+  let clearCalled = 0;
+  // Case 1: Finance website verified, CRM mirror synced, BUT Rent2BuyVans.co.uk live quote calculator still serves stale £390!
+  const pendingResult = await applyVatPreview({ ...setup.input, mode: "price_only" }, preview, {
+    query: setup.query,
+    request: write,
+    syncMirror: async () => ({ synced: true, updatedRows: 1 }),
+    persistPendingState: async () => ({ persisted: true, actionId: "act-dual-1", affectedRows: 1 }),
+    clearPendingState: async () => { clearCalled += 1; return { cleared: true }; },
+    verifyPublicWebsite: async () => ({ verified: true }),
+    loadManualSpecial: async () => null,
+    publicFetch: mockPublicRent2BuyFetch({
+      vfcMonthly: 380, vfcInitial: 1430, vfcTerm: "x36",
+      r2bMonthly: 380, r2bInitial: 1430, r2bTerm: "x36",
+      vfcCalcMonthly: 380, vfcCalcInitial: 1430, vfcCalcTerm: "x36",
+      r2bCalcMonthly: 390, r2bCalcInitial: 1460, r2bCalcTerm: "x36",
+    }),
+  });
+  assert.equal(pendingResult.wixVerified, true);
+  assert.equal(pendingResult.verified, false);
+  assert.equal(clearCalled, 0);
+  assert.equal(pendingResult.rent2buyCalculatorVerification.applicable, true);
+  assert.equal(pendingResult.rent2buyCalculatorVerification.verified, false);
+  assert.equal(pendingResult.pendingPublicVerification.rent2buyCalculatorVerified, false);
+  // Rent2Buy Wix was NEVER patched by the Finance updater
+  assert.ok(!patchedCollections.includes("ALLRENT2BUYVANS"));
+  assert.ok(!patchedCollections.includes("VANPAGES"));
+
+  // Case 2: Both live Rent2Buy quote calculators confirm £380 / £1,430 / 36m
+  const calcVerified = await verifyPostFinanceRent2BuyCalculators({
+    registration: "CA20PVL",
+    vehicle: { registration: "CA20PVL", year: 2020, mileage: 63590 },
+    targetRetail: 9795,
+    config: { siteId: "test", apiKey: "test" },
+    query: setup.query,
+    loadManualSpecial: async () => null,
+    currentYear: 2026,
+    fetchImplementation: mockPublicRent2BuyFetch({
+      vfcMonthly: 380, vfcInitial: 1430, vfcTerm: "x36",
+      r2bMonthly: 380, r2bInitial: 1430, r2bTerm: "x36",
+    }),
+  });
+  assert.equal(calcVerified.applicable, true);
+  assert.equal(calcVerified.verified, true);
+});
+
+test("Finding 3: Rent2Buy explicitly distinguishes confirmed retail changes from estimated inferred retail, legacy matrix, and term changes", () => {
+  const dealer = (overrides = {}) => ({
+    supplierStockId: `dk-${overrides.registration || "CA20PVL"}`,
+    registration: "CA20PVL",
+    title: "Citroen Berlingo",
+    advertisedPrice: 9795,
+    retailPrice: 9795,
+    cashPrice: 11754,
+    cashVatAmount: 1959,
+    vatStatus: "plus_vat",
+    year: 2020,
+    mileage: 63590,
+    status: "available",
+    ...overrides,
+  });
+  const wix = (overrides = {}) => ({ registration: "CA20PVL", monthly: 390, initialRental: 1460, termMonths: 36, publishStatus: "PUBLISHED", ...overrides });
+
+  // 1. Confirmed retail change: published Finance retail £9,995 exactly reproduces £390 / £1,460 / 36m.
+  const [confirmed] = buildRent2BuyPriceDifferences([dealer()], [wix()], {
+    pipeline: "rent2buy",
+    currentYear: 2026,
+    financeListings: [{ registration: "CA20PVL", price: 9995 }],
+  });
+  assert.equal(confirmed.priceBasisCategory, "confirmed_retail_change");
+  assert.equal(confirmed.retailPriceChangeConfirmed, true);
+  assert.equal(confirmed.confirmedPriorRetailPrice, 9995);
+  assert.equal(confirmed.estimatedPriorRetailPrice, null);
+  assert.equal(confirmed.confirmedRetailDelta, -200);
+  assert.equal(confirmed.estimatedRetailDelta, null);
+
+  // 2. Estimated drift: no stored prior retail exists, so the figure is labelled as an inferred estimate.
+  const [estimated] = buildRent2BuyPriceDifferences([dealer()], [wix()], { pipeline: "rent2buy", currentYear: 2026 });
+  assert.equal(estimated.priceBasisCategory, "estimated_retail_drift");
+  assert.equal(estimated.retailPriceChangeConfirmed, false);
+  assert.equal(estimated.confirmedPriorRetailPrice, null);
+  assert.equal(estimated.confirmedRetailDelta, null);
+  assert.ok(estimated.estimatedPriorRetailPrice !== null);
+  assert.match(estimated.existingUnderlyingRetailText, /estimated/);
+  assert.match(estimated.existingUnderlyingRetailLabel, /not an exact stored retail price/);
+
+  // 3. Legacy pre-matrix pricing (£383/m is not a Felix matrix value).
+  const [legacy] = buildRent2BuyPriceDifferences([dealer()], [wix({ monthly: 383, initialRental: 1149 })], { pipeline: "rent2buy", currentYear: 2026 });
+  assert.equal(legacy.priceBasisCategory, "legacy_matrix_difference");
+  assert.equal(legacy.retailPriceChangeConfirmed, false);
+  assert.equal(legacy.confirmedPriorRetailPrice, null);
+  assert.match(legacy.existingUnderlyingRetailLabel, /Legacy pre-matrix pricing/);
+
+  // 4. Term eligibility change: same £12,995 retail, but the van now qualifies for 48m rather than 36m.
+  const [term] = buildRent2BuyPriceDifferences(
+    [dealer({ registration: "DE23XYZ", supplierStockId: "dk-de23", advertisedPrice: 12995, retailPrice: 12995, cashPrice: 15594, cashVatAmount: 2599, year: 2023, mileage: 20000 })],
+    [wix({ registration: "DE23XYZ", monthly: 535, initialRental: 1900, termMonths: 36 })],
+    { pipeline: "rent2buy", currentYear: 2026, financeListings: [{ registration: "DE23XYZ", price: 12995 }] },
+  );
+  assert.equal(term.priceBasisCategory, "term_eligibility_change");
+  assert.equal(term.currentTermMonths, 36);
+  assert.equal(term.proposedTermMonths, 48);
+  assert.ok(term.confirmedRetailDelta === null || term.confirmedRetailDelta === 0);
+});
+
+test("Finding 4: Detail-only Finance discrepancies (MC21VRT, HY21YOE, YH73MFN) are surfaced and manually reconcilable", async () => {
+  // 1. Comparison loader enriches published VANFINANCE-ALLVANS with VANFINANCEPAGES without resurrecting drafted vans
+  const comparison = await loadStockWatchComparisonInputs("finance", {
+    loadPresence: async () => ({
+      complete: true,
+      registrations: ["MC21VRT"],
+      vehicles: [{ registration: "MC21VRT", price: 11495, vat: "+VAT", publishStatus: "PUBLISHED" }],
+      publishedListings: [{ registration: "MC21VRT", price: 11495, vat: "+VAT", publishStatus: "PUBLISHED" }],
+    }),
+    loadCms: async () => ({ items: [], refreshedAt: "2026-12-11T10:00:00Z" }),
+    loadFinanceDetail: async () => ({
+      complete: true,
+      byRegistration: new Map([
+        ["MC21VRT", { detailWixItemId: "det-mc21", detailPriceVat: "£11,995 +VAT", detailRetailPrice: 11995, detailVatStatus: "plus_vat", detailMonthlyPrice: 252 }],
+        ["DRAFT99", { detailWixItemId: "det-draft", detailPriceVat: "£10,000 +VAT", detailRetailPrice: 10000, detailVatStatus: "plus_vat", detailMonthlyPrice: 210 }],
+      ]),
+    }),
+  });
+  assert.equal(comparison.presence.publishedListings.length, 1);
+  assert.equal(comparison.presence.publishedListings[0].detailRetailPrice, 11995);
+
+  // 2. MC21VRT, HY21YOE, YH73MFN all appear in Finance Price differences even though VANFINANCE-ALLVANS matches DealerKit
+  const dealerRecords = [
+    { supplierStockId: "dk-mc21", registration: "MC21VRT", title: "Ford Transit", advertisedPrice: 11495, retailPrice: 11495, cashPrice: 13794, cashVatAmount: 2299, vatStatus: "plus_vat", status: "available" },
+    { supplierStockId: "dk-hy21", registration: "HY21YOE", title: "Vauxhall Vivaro", advertisedPrice: 12495, retailPrice: 12495, cashPrice: 14994, cashVatAmount: 2499, vatStatus: "plus_vat", status: "available" },
+    { supplierStockId: "dk-yh73", registration: "YH73MFN", title: "Ford Transit Custom", advertisedPrice: 18995, retailPrice: 18995, cashPrice: 22794, cashVatAmount: 3799, vatStatus: "plus_vat", status: "available" },
+  ];
+  const wixListings = [
+    { registration: "MC21VRT", price: 11495, vat: "+VAT", detailPriceVat: "£11,995 +VAT", detailRetailPrice: 11995, detailVatStatus: "plus_vat", detailMonthlyPrice: 252, publishStatus: "PUBLISHED" },
+    { registration: "HY21YOE", price: 12495, vat: "+VAT", detailPriceVat: "£12,995 +VAT", detailRetailPrice: 12995, detailVatStatus: "plus_vat", detailMonthlyPrice: 273, publishStatus: "PUBLISHED" },
+    { registration: "YH73MFN", price: 18995, vat: "+VAT", detailPriceVat: "£19,495 +VAT", detailRetailPrice: 19495, detailVatStatus: "plus_vat", detailMonthlyPrice: 409, publishStatus: "PUBLISHED" },
+  ];
+  const diffs = buildFinancePriceDifferences(dealerRecords, wixListings, "finance");
+  assert.deepEqual(diffs.map((d) => d.registration).sort(), ["HY21YOE", "MC21VRT", "YH73MFN"]);
+  for (const item of diffs) {
+    assert.equal(item.detailOnlyMismatch, true);
+    assert.equal(item.reconciliationMode, "price_only");
+    assert.equal(item.priceDelta, -500);
+  }
+
+  // 3. Manual reconciliation preview for MC21VRT targets ONLY VANFINANCEPAGES (listing already matches!)
+  const mcSetup = mockFinanceSetup({
+    registration: "MC21VRT",
+    dealerRetail: 11495,
+    dealerCashPrice: 13794,
+    dealerCashVatAmount: 2299,
+    dealerVatStatus: "plus_vat",
+    wixPrice: "£11,495",
+    wixVat: "+VAT",
+    wixSalePrice: "FROM £242 P/M",
+    wixWasPriceVat: "",
+    detailPriceVat: "£11,995 +VAT",
+    detailMthPrice: "£252",
+    detailWasPriceVat: "",
+  });
+  // Align FINANCE-CREWVANS with master too so only VANFINANCEPAGES differs
+  const mcMonthly = calculateVfcAdvertisedMonthly(11495);
+  for (const id of ["VANFINANCE-ALLVANS", "FINANCE-CREWVANS"]) {
+    mcSetup.rows.get(id).data.salePrice = `FROM £${mcMonthly} P/M`;
+  }
+
+  const preview = await buildVatPreview({ ...mcSetup.input, mode: "price_only" }, {
+    configuration: { siteId: "test", apiKey: "test" },
+    query: mcSetup.query,
+    fetchDetail: mcSetup.fetchDetail,
+  });
+  assert.equal(preview.canApply, true);
+  assert.deepEqual(preview.targets.map((t) => t.collectionId), ["VANFINANCEPAGES"]);
+  assert.equal(preview.targets[0].proposed.priceVat, "£11,495 +VAT");
+  assert.equal(preview.targets[0].proposed.mthPrice, `£${mcMonthly}`);
+  // A stale detail-only figure (£11,995) that was never on the listing must not become a customer-facing "Was" price.
+  assert.equal(Object.prototype.hasOwnProperty.call(preview.targets[0].proposed, "wasPriceVat"), false);
+  assert.equal(preview.listingDetailComparison.listingDetailRetailDisagrees, true);
+});
+
+test("Finding 5: Neither Finance nor Rent2Buy clears pending state when CRM mirror update fails", async () => {
+  // 1. Finance applyVatPreview preserves pending state when facebook_adverts sync fails
+  const fin = mockFinanceSetup({ registration: "BJ72PLF" });
+  const writeFin = async (_config, _path, { body }) => {
+    const row = fin.rows.get(body.dataCollectionId);
+    for (const mod of body.patch.fieldModifications) {
+      row.data[mod.fieldPath] = mod.setFieldOptions?.value;
+    }
+    return { dataItem: row };
+  };
+  const finPreview = await buildVatPreview({ ...fin.input, mode: "combined_price_and_vat" }, {
+    configuration: { siteId: "test", apiKey: "test" },
+    query: fin.query,
+    fetchDetail: fin.fetchDetail,
+  });
+  let finClears = 0;
+  let finPersistedStates = [];
+  const finResult = await applyVatPreview({ ...fin.input, mode: "combined_price_and_vat" }, finPreview, {
+    query: fin.query,
+    request: writeFin,
+    syncMirror: async () => { throw new Error("facebook_adverts write timeout"); },
+    persistPendingState: async (_r, _v, state) => { finPersistedStates.push(state); return { persisted: true, actionId: "act-f1", affectedRows: 1 }; },
+    clearPendingState: async () => { finClears += 1; return { cleared: true }; },
+    verifyPublicWebsite: async () => ({ verified: true }),
+    verifyRent2BuyCalculators: async () => ({ applicable: false, verified: true }),
+  });
+  assert.equal(finResult.wixVerified, true);
+  assert.equal(finResult.crmMirrorSynced, false);
+  assert.equal(finResult.verified, false);
+  assert.equal(finClears, 0);
+  assert.equal(finResult.pendingPublicVerification.crmMirrorSynced, false);
+  assert.equal(finPersistedStates.at(-1).crmMirrorSynced, false);
+
+  // Finance verify_public in production also preserves pending state if syncMirror fails
+  let finVerifyClears = 0;
+  const finVerify = await runVerifyPublicAction({ ...fin.input, mode: "combined_price_and_vat" }, {
+    environment: { VERCEL_ENV: "production" },
+    buildPreview: async () => ({ ...finPreview, changedRecords: 0 }),
+    verifyPublicWebsite: async () => ({ verified: true }),
+    verifyRent2BuyCalculators: async () => ({ applicable: false, verified: true }),
+    syncMirror: async () => ({ synced: false, updatedRows: 0 }),
+    clearPendingState: async () => { finVerifyClears += 1; return { cleared: true }; },
+    persistPendingState: async () => ({ persisted: true, actionId: "act-f1", affectedRows: 1 }),
+    logAction: async () => {},
+  });
+  assert.equal(finVerify.verified, false);
+  assert.equal(finVerify.crmMirrorSynced, false);
+  assert.equal(finVerifyClears, 0);
+
+  // 2. Rent2Buy applyRent2BuyPricePreview preserves pending state when rent_vehicles sync fails
+  const r2b = mockRent2BuySetup({ registration: "CA20PVL" });
+  const writeR2b = async (_config, _path, { body }) => {
+    const row = r2b.rows.get(body.dataCollectionId);
+    for (const mod of body.patch.fieldModifications) {
+      row.data[mod.fieldPath] = mod.setFieldOptions?.value;
+    }
+    return { dataItem: row };
+  };
+  const r2bPreview = await buildRent2BuyPricePreview(r2b.input, {
+    configuration: { siteId: "test", apiKey: "test" },
+    query: r2b.query,
+    fetchDetail: r2b.fetchDetail,
+    loadManualSpecial: async () => null,
+    currentYear: 2026,
+  });
+  let r2bClears = 0;
+  const r2bResult = await applyRent2BuyPricePreview(r2b.input, r2bPreview, {
+    query: r2b.query,
+    request: writeR2b,
+    syncMirror: async () => { throw new Error("rent_vehicles DB error"); },
+    persistPendingState: async () => ({ persisted: true, actionId: "act-r1", affectedRows: 1 }),
+    clearPendingState: async () => { r2bClears += 1; return { cleared: true }; },
+    publicFetch: mockPublicRent2BuyFetch({
+      vfcMonthly: 380, vfcInitial: 1430, vfcTerm: "x36",
+      r2bMonthly: 380, r2bInitial: 1430, r2bTerm: "x36",
+    }),
+  });
+  assert.equal(r2bResult.wixVerified, true);
+  assert.equal(r2bResult.crmMirrorSynced, false);
+  assert.equal(r2bResult.verified, false);
+  assert.equal(r2bClears, 0);
+  assert.equal(r2bResult.pendingPublicVerification.crmMirrorSynced, false);
+
+  // Rent2Buy verify_public in production also preserves pending state if syncMirror fails
+  let r2bVerifyClears = 0;
+  const r2bVerify = await runRent2BuyVerifyPublicAction(r2b.input, {
+    environment: { VERCEL_ENV: "production" },
+    buildPreview: async () => ({ ...r2bPreview, changedRecords: 0 }),
+    verifyPublicWebsites: async () => ({ verified: true, vfcVerified: true, standaloneVerified: true, vfcCalculatorVerified: true, standaloneCalculatorVerified: true }),
+    syncMirror: async () => { throw new Error("rent_vehicles unavailable"); },
+    clearPendingState: async () => { r2bVerifyClears += 1; return { cleared: true }; },
+    persistPendingState: async () => ({ persisted: true, actionId: "act-r1", affectedRows: 1 }),
+    logAction: async () => {},
+  });
+  assert.equal(r2bVerify.verified, false);
+  assert.equal(r2bVerify.crmMirrorSynced, false);
+  assert.equal(r2bVerifyClears, 0);
+});
+
+test("Finding 6: weeklyPrice1 legacy term field is patched and verified consistently across Rent2Buy collections", async () => {
+  assert.ok(RENT2BUY_ALLOWED_PATCH_FIELDS.has("weeklyPrice1"));
+
+  const pricing36 = calculatePublishedRent2BuyPricing({ retailPrice: 12995, mileage: 65000, registrationYear: 2023 });
+  assert.equal(pricing36.followingPayments, 36);
+
+  // When ALLRENT2BUYVANS has legacy weeklyPrice1: "x48", patch updates BOTH weekly and weeklyPrice1 to "x36"
+  const patch = buildRent2BuyMatrixFieldPatch("ALLRENT2BUYVANS", {
+    mth: "£535 PM",
+    weekly: "x48",
+    weeklyPrice1: "x48",
+    monthlyPriceNumeric: 535,
+    initialRental2250Vat: "INITIAL RENTAL £1,900 +VAT",
+  }, { pricing: pricing36 });
+  assert.equal(patch.fields.weekly, "x36");
+  assert.equal(patch.fields.weeklyPrice1, "x36");
+  assert.equal(patch.fields.mth, undefined);
+
+  // End-to-end apply updates weeklyPrice1 and verifies it live
+  const setup = mockRent2BuySetup({
+    registration: "DE23XYZ",
+    dealerRetail: 12995,
+    dealerCashPrice: 15594,
+    dealerCashVatAmount: 2599,
+    year: 2023,
+    mileage: 65000,
+    wixMth: "£535 PM",
+    wixWeekly: "x48",
+    wixInitial: "INITIAL RENTAL £1,900 +VAT",
+    wixNumeric: 535,
+    detailMonthly: "£535 +Vat (£642 INC VAT)",
+    detailInitial: "£1,900 +Vat (£2,280 INC VAT)",
+    detailMonths: "48X MONTHLY PAYMENTS",
+    detailWeeklyPrice: "£535 P/M",
+  });
+  setup.rows.get("ALLRENT2BUYVANS").data.weeklyPrice1 = "x48";
+
+  const preview = await buildRent2BuyPricePreview(setup.input, {
+    configuration: { siteId: "test", apiKey: "test" },
+    query: setup.query,
+    fetchDetail: setup.fetchDetail,
+    loadManualSpecial: async () => null,
+    currentYear: 2026,
+  });
+  assert.equal(preview.canApply, true);
+  assert.equal(preview.listingDetailComparison.listing.weeklyPrice1, "x48");
+  const masterTarget = preview.targets.find((t) => t.collectionId === "ALLRENT2BUYVANS");
+  assert.equal(masterTarget.proposed.weekly, "x36");
+  assert.equal(masterTarget.proposed.weeklyPrice1, "x36");
+
+  const write = async (_config, _path, { body }) => {
+    const row = setup.rows.get(body.dataCollectionId);
+    for (const mod of body.patch.fieldModifications) {
+      row.data[mod.fieldPath] = mod.setFieldOptions?.value;
+    }
+    return { dataItem: row };
+  };
+  const applied = await applyRent2BuyPricePreview(setup.input, preview, {
+    query: setup.query,
+    request: write,
+    syncMirror: async () => ({ synced: true, updatedRows: 1 }),
+    persistPendingState: async () => ({ persisted: true, actionId: "act-wk1", affectedRows: 1 }),
+    clearPendingState: async () => ({ cleared: true }),
+    publicFetch: mockPublicRent2BuyFetch({
+      vfcMonthly: pricing36.monthly, vfcInitial: pricing36.upfront, vfcTerm: "x36",
+      r2bMonthly: pricing36.monthly, r2bInitial: pricing36.upfront, r2bTerm: "x36",
+      ladderRetail: 12995,
+    }),
+  });
+  assert.equal(applied.verified, true);
+  assert.equal(setup.rows.get("ALLRENT2BUYVANS").data.weeklyPrice1, "x36");
+  assert.equal(applied.verifiedLive.weeklyPrice1Text, "x36");
+});
+
+test("Finding 4 (monitor): 15-minute monitor reads VANFINANCEPAGES in the same parallel pass and listing presence stays VANFINANCE-ALLVANS only", () => {
+  const monitor = fs.readFileSync(new URL("../api/stock-watch-monitor-agent.js", import.meta.url), "utf8");
+  assert.match(monitor, /FINANCE_DETAIL_COLLECTION = "VANFINANCEPAGES"/);
+  assert.match(monitor, /queryWixPublishedRegistrations\(FINANCE_DETAIL_COLLECTION/);
+  assert.match(monitor, /financeDetailOnlyDiscrepancies/);
+  assert.match(monitor, /VANFINANCEPAGES Wix detail query failed/);
+
+  const presence = fs.readFileSync(new URL("../api/stock-watch-wix-listing-presence.js", import.meta.url), "utf8");
+  assert.doesNotMatch(presence, /VANFINANCEPAGES/);
+});
+
+test("Holding-deposit & reserved vehicles (LF19YVL, NU21YTK) are excluded from repricing and blocked even if DealerKit lags Wix status", async () => {
+  assert.equal(isWixStatusReservedOrHeld("Reserved"), true);
+  assert.equal(isWixStatusReservedOrHeld("Holding Deposit Taken"), true);
+  assert.equal(isWixStatusReservedOrHeld("Deposit Paid"), true);
+  assert.equal(isWixStatusReservedOrHeld("Available"), false);
+
+  // 1. Excluded from Finance & Rent2Buy watch lists when DealerKit OR Wix indicates reserved/holding deposit
+  const lfDealer = {
+    supplierStockId: "dk-lf19",
+    registration: "LF19YVL",
+    title: "Ford Transit Custom",
+    advertisedPrice: 10995,
+    retailPrice: 10995,
+    cashPrice: 13194,
+    cashVatAmount: 2199,
+    vatStatus: "plus_vat",
+    year: 2019,
+    mileage: 72000,
+    status: "available", // simulate DealerKit briefly lagging behind Wix reserved status
+  };
+  const nuDealer = {
+    supplierStockId: "dk-nu21",
+    registration: "NU21YTK",
+    title: "Vauxhall Vivaro",
+    advertisedPrice: 11495,
+    retailPrice: 11495,
+    cashPrice: 13794,
+    cashVatAmount: 2299,
+    vatStatus: "plus_vat",
+    year: 2021,
+    mileage: 58000,
+    status: "reserved", // DealerKit already marked reserved
+  };
+
+  assert.equal(
+    buildFinancePriceDifferences(
+      [lfDealer, nuDealer],
+      [
+        { registration: "LF19YVL", price: 11495, vat: "+VAT", status: "Reserved", publishStatus: "PUBLISHED" },
+        { registration: "NU21YTK", price: 11995, vat: "+VAT", status: "Available", publishStatus: "PUBLISHED" },
+      ],
+      "finance",
+    ).length,
+    0,
+  );
+  assert.equal(
+    buildRent2BuyPriceDifferences(
+      [lfDealer, nuDealer],
+      [
+        { registration: "LF19YVL", monthly: 420, initialRental: 1550, termMonths: 36, status: "Holding Deposit", publishStatus: "PUBLISHED" },
+        { registration: "NU21YTK", monthly: 430, initialRental: 1580, termMonths: 36, status: "Available", publishStatus: "PUBLISHED" },
+      ],
+      { pipeline: "rent2buy", currentYear: 2026 },
+    ).length,
+    0,
+  );
+
+  // 2. Both Finance and Rent2Buy preview endpoints reject with HTTP 409 when Wix shows reserved/holding deposit
+  const finLf = mockFinanceSetup({ registration: "LF19YVL", dealerRetail: 10995, dealerCashPrice: 13194, dealerCashVatAmount: 2199, wixPrice: "£11,495", wixVat: "+VAT" });
+  finLf.rows.get("VANFINANCE-ALLVANS").data.status = "Reserved";
+  await assert.rejects(
+    buildVatPreview({ ...finLf.input, mode: "price_only" }, {
+      configuration: { siteId: "test", apiKey: "test" },
+      query: finLf.query,
+      fetchDetail: finLf.fetchDetail,
+    }),
+    (err) => err.status === 409 && err.details?.code === "vehicle_reserved_or_deposit_held",
+  );
+
+  const r2bNu = mockRent2BuySetup({ registration: "NU21YTK", dealerRetail: 11495, dealerCashPrice: 13794, dealerCashVatAmount: 2299, year: 2021, mileage: 58000 });
+  r2bNu.rows.get("ALLRENT2BUYVANS").data.status = "Deposit Taken";
+  await assert.rejects(
+    buildRent2BuyPricePreview(r2bNu.input, {
+      configuration: { siteId: "test", apiKey: "test" },
+      query: r2bNu.query,
+      fetchDetail: r2bNu.fetchDetail,
+      loadManualSpecial: async () => null,
+      currentYear: 2026,
+    }),
+    (err) => err.status === 409 && err.details?.code === "vehicle_reserved_or_deposit_held",
+  );
 });

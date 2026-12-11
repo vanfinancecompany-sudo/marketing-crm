@@ -5,8 +5,11 @@ import { loadStockSourceSnapshot, providerReservedRegistrations, stockSourceProv
 import { buildStockWatchMonitorIssues, summariseMonitorHealth } from "./_stock-watch-monitor.js";
 import {
   buildFinancePriceVatDiscrepancies,
+  classifyPublishedFinanceVat,
+  extractDetailCashPrice,
   parseVatPendingVerification,
 } from "../lib/dealerKitVatWatch.js";
+import { cashPriceNumber } from "../lib/vfcFinancePriceMatrix.mjs";
 import {
   inspectRent2BuyPriceDifferences,
   parseRent2BuyInitialValue,
@@ -20,6 +23,7 @@ import { dealerKitVehicleBelongsToPipeline } from "../lib/dealerKitVehicleSegmen
 const FINANCE_WIX_SITE_ID = "85f11c52-ee54-495d-aaec-a351831709b5";
 const RENT2BUY_AUTHORITY_COLLECTION = "ALLRENT2BUYVANS";
 const FINANCE_AUTHORITY_COLLECTION = "VANFINANCE-ALLVANS";
+const FINANCE_DETAIL_COLLECTION = "VANFINANCEPAGES";
 const PAGE_SIZE = 100;
 const MAX_ROWS = 2000;
 const ACTION_LOG_HOURS = 24;
@@ -96,7 +100,19 @@ async function queryWixPublishedRegistrations(collectionId, environment = proces
             title: clean(item?.data?.vanDescription || item?.data?.title || registration, 300),
             price: item?.data?.price ?? null,
             vat: clean(item?.data?.vat ?? item?.data?.vatText ?? item?.data?.vat_text ?? "", 100),
+            status: clean(item?.data?.status, 80),
             publishStatus: "PUBLISHED",
+          });
+        } else if (collectionId === FINANCE_DETAIL_COLLECTION) {
+          const detailPriceVat = clean(item?.data?.priceVat, 300);
+          vehiclesByRegistration.set(registration, {
+            registration,
+            detailPriceVat,
+            detailRetailPrice: extractDetailCashPrice(detailPriceVat),
+            detailVatStatus: classifyPublishedFinanceVat(detailPriceVat),
+            detailMonthlyPrice: cashPriceNumber(item?.data?.mthPrice),
+            detailMthPriceRaw: clean(item?.data?.mthPrice, 120),
+            detailStatus: clean(item?.data?.status, 80),
           });
         } else if (collectionId === RENT2BUY_AUTHORITY_COLLECTION) {
           vehiclesByRegistration.set(registration, {
@@ -106,6 +122,7 @@ async function queryWixPublishedRegistrations(collectionId, environment = proces
             initialRental: parseRent2BuyInitialValue(item?.data?.initialRental2250Vat ?? item?.data?.intialRentalCharge ?? item?.data?.initialRental),
             termMonths: parseRent2BuyTermValue(item?.data?.weekly ?? item?.data?.numberOfMonths ?? item?.data?.week),
             mileage: listingMileage(item?.data || {}, "rent2buy"),
+            status: clean(item?.data?.status, 80),
             publishStatus: "PUBLISHED",
           });
         }
@@ -367,10 +384,11 @@ export async function runStockWatchMonitor({ environment = process.env, fetchImp
       providerDiagnostics = error?.diagnostics && typeof error.diagnostics === "object" ? error.diagnostics : null;
     }
 
-    const [crmResult, rentWixResult, financeWixResult, actionLogResult, previousRunResult, existingIssuesResult, pendingVerifyResult, manualSpecialsResult] = await Promise.allSettled([
+    const [crmResult, rentWixResult, financeWixResult, financeDetailResult, actionLogResult, previousRunResult, existingIssuesResult, pendingVerifyResult, manualSpecialsResult] = await Promise.allSettled([
       loadCrmCounts(supabase),
       queryWixPublishedRegistrations(RENT2BUY_AUTHORITY_COLLECTION, environment, fetchImplementation),
       queryWixPublishedRegistrations(FINANCE_AUTHORITY_COLLECTION, environment, fetchImplementation),
+      queryWixPublishedRegistrations(FINANCE_DETAIL_COLLECTION, environment, fetchImplementation),
       loadRecentActionLogs(supabase, now),
       loadPreviousRun(supabase),
       loadExistingIssues(supabase),
@@ -380,7 +398,18 @@ export async function runStockWatchMonitor({ environment = process.env, fetchImp
 
     const crm = crmResult.status === "fulfilled" ? crmResult.value : { financeRows: 0, financeRegistrations: [], rent2buyRows: 0, rent2buyRegistrations: [] };
     const rentWix = rentWixResult.status === "fulfilled" ? rentWixResult.value : { registrations: [], vehicles: [], count: 0, scanned: 0 };
-    const financeWix = financeWixResult.status === "fulfilled" ? financeWixResult.value : { registrations: [], vehicles: [], count: 0, scanned: 0 };
+    const financeWixRaw = financeWixResult.status === "fulfilled" ? financeWixResult.value : { registrations: [], vehicles: [], count: 0, scanned: 0 };
+    const financeDetailByReg = new Map(
+      (financeDetailResult.status === "fulfilled" ? (financeDetailResult.value?.vehicles || []) : [])
+        .map((item) => [item.registration, item]),
+    );
+    const financeWix = {
+      ...financeWixRaw,
+      vehicles: (financeWixRaw.vehicles || []).map((vehicle) => {
+        const detail = financeDetailByReg.get(vehicle.registration);
+        return detail ? { ...vehicle, ...detail } : vehicle;
+      }),
+    };
     const actionLogs = actionLogResult.status === "fulfilled" ? actionLogResult.value : [];
     const previousRun = previousRunResult.status === "fulfilled" ? previousRunResult.value : null;
     const existingByFingerprint = existingIssuesResult.status === "fulfilled" ? existingIssuesResult.value : new Map();
@@ -404,7 +433,9 @@ export async function runStockWatchMonitor({ environment = process.env, fetchImp
       ? provider.vehicles.filter((vehicle) => dealerKitVehicleBelongsToPipeline(vehicle, "rent2buy"))
       : [];
 
-    const financeReconciliationVerified = sourceCompleteOrBaseline && financeWixResult.status === "fulfilled";
+    const financeReconciliationVerified = sourceCompleteOrBaseline
+      && financeWixResult.status === "fulfilled"
+      && financeDetailResult.status === "fulfilled";
     const rent2buyReconciliationVerified = sourceCompleteOrBaseline
       && rentWixResult.status === "fulfilled"
       && manualSpecialsResult.status === "fulfilled";
@@ -430,6 +461,8 @@ export async function runStockWatchMonitor({ environment = process.env, fetchImp
       registration: item.registration,
       title: item.title,
       wixRetailPrice: item.wixRetailPrice,
+      detailRetailPrice: item.detailRetailPrice ?? null,
+      detailOnlyMismatch: Boolean(item.detailOnlyMismatch),
       dealerRetailPrice: item.dealerRetailPrice,
       priceDelta: item.priceDelta,
       dealerVatStatus: item.dealerVatStatus,
@@ -473,7 +506,9 @@ export async function runStockWatchMonitor({ environment = process.env, fetchImp
           ? null
           : (!sourceCompleteOrBaseline
             ? (providerError || "DealerKit stock snapshot is incomplete or unavailable.")
-            : "VANFINANCE-ALLVANS Wix authority query failed."),
+            : financeWixResult.status !== "fulfilled"
+              ? "VANFINANCE-ALLVANS Wix authority query failed."
+              : "VANFINANCEPAGES Wix detail query failed."),
       },
       rent2buy: {
         verified: rent2buyReconciliationVerified,
@@ -506,6 +541,9 @@ export async function runStockWatchMonitor({ environment = process.env, fetchImp
         financeReserved: Array.from(reserved).filter((reg) => financeLiveSet.has(reg)).length,
         rent2buyReserved: Array.from(reserved).filter((reg) => rentLiveSet.has(reg)).length,
         financePriceDiscrepancies: financeReconciliationVerified ? financePriceOnly.length : null,
+        financeDetailOnlyDiscrepancies: financeReconciliationVerified
+          ? financeAllReconciliation.filter((item) => item.detailOnlyMismatch).length
+          : null,
         financeVatDiscrepancies: financeReconciliationVerified ? (financeVatOnly.length + financeCombined.length) : null,
         financeVatOnlyDiscrepancies: financeReconciliationVerified ? financeVatOnly.length : null,
         financeCombinedPriceVatDiscrepancies: financeReconciliationVerified ? financeCombined.length : null,
@@ -532,6 +570,7 @@ export async function runStockWatchMonitor({ environment = process.env, fetchImp
         crm: crmResult.status === "fulfilled" ? { ok: true } : { ok: false, pipeline: "system", error: clean(crmResult.reason?.message || crmResult.reason) },
         rent2buy: rentWixResult.status === "fulfilled" ? { ok: true, pipeline: "rent2buy", siteId: FINANCE_WIX_SITE_ID, collectionId: RENT2BUY_AUTHORITY_COLLECTION, scanned: rentWix.scanned } : { ok: false, pipeline: "rent2buy", siteId: FINANCE_WIX_SITE_ID, collectionId: RENT2BUY_AUTHORITY_COLLECTION, error: clean(rentWixResult.reason?.message || rentWixResult.reason) },
         finance: financeWixResult.status === "fulfilled" ? { ok: true, pipeline: "finance", siteId: FINANCE_WIX_SITE_ID, collectionId: FINANCE_AUTHORITY_COLLECTION, scanned: financeWix.scanned } : { ok: false, pipeline: "finance", siteId: FINANCE_WIX_SITE_ID, collectionId: FINANCE_AUTHORITY_COLLECTION, error: clean(financeWixResult.reason?.message || financeWixResult.reason) },
+        financeDetail: financeDetailResult.status === "fulfilled" ? { ok: true, pipeline: "finance", siteId: FINANCE_WIX_SITE_ID, collectionId: FINANCE_DETAIL_COLLECTION, scanned: financeDetailResult.value?.scanned || 0 } : { ok: false, pipeline: "finance", siteId: FINANCE_WIX_SITE_ID, collectionId: FINANCE_DETAIL_COLLECTION, error: clean(financeDetailResult.reason?.message || financeDetailResult.reason) },
         actionLogs: actionLogResult.status === "fulfilled" ? { ok: true } : { ok: false, pipeline: "system", error: clean(actionLogResult.reason?.message || actionLogResult.reason) },
         pendingPublicVerifications: pendingVerifyResult.status === "fulfilled" ? { ok: true } : { ok: false, pipeline: "system", error: clean(pendingVerifyResult.reason?.message || pendingVerifyResult.reason) },
         rent2buyManualSpecials: manualSpecialsResult.status === "fulfilled" ? { ok: true } : { ok: false, pipeline: "rent2buy", error: clean(manualSpecialsResult.reason?.message || manualSpecialsResult.reason) },

@@ -4,7 +4,11 @@ import { dealerKitVehicleBelongsToPipeline } from "../lib/dealerKitVehicleSegmen
 import { isFinanceVatDiscrepancy } from "../lib/dealerKitVatWatch.js";
 import { pendingRent2BuySpecialDeal } from "../lib/rent2BuyProtectedSpecialDeals.mjs";
 import { quoteRent2BuyMatrix } from "../lib/rent2BuyFlexiblePricing.mjs";
-import { parseRent2BuyMonthlyValue } from "../lib/dealerKitRent2BuyPriceWatch.js";
+import {
+  isWixStatusReservedOrHeld,
+  parseRent2BuyMonthlyValue,
+  parseStrictVehicleMileage,
+} from "../lib/dealerKitRent2BuyPriceWatch.js";
 
 const API_KEY_HEADER = "x-marketing-customer-database-key";
 const REGISTRATION_PATTERN = /\b([A-Z]{2}[0-9]{2}\s?[A-Z]{3}|[A-Z][0-9]{1,3}\s?[A-Z]{3}|[A-Z]{3}\s?[0-9]{1,3}[A-Z]|[0-9]{1,4}\s?[A-Z]{1,3})\b/i;
@@ -73,12 +77,13 @@ export function safePriceDifference(sourceVehicle, localVehicle) {
   };
 }
 
-function safeRent2BuyPriceDifference(sourceVehicle, rentRow) {
+export function safeRent2BuyPriceDifference(sourceVehicle, rentRow) {
   const registration = clean(sourceVehicle?.registration, 20);
   if (!registration || pendingRent2BuySpecialDeal(registration)) return null;
-  const sourcePrice = finiteNumber(sourceVehicle?.retailPrice);
-  const year = finiteNumber(sourceVehicle?.year);
-  const mileage = finiteNumber(sourceVehicle?.mileage);
+  if (isWixStatusReservedOrHeld(rentRow?.status)) return null;
+  const sourcePrice = finiteNumber(sourceVehicle?.retailPrice ?? sourceVehicle?.advertisedPrice);
+  const year = finiteNumber(sourceVehicle?.year ?? sourceVehicle?.registrationYear);
+  const mileage = parseStrictVehicleMileage(sourceVehicle?.mileage);
   const localMonthly = parseRent2BuyMonthlyValue(rentRow?.monthly);
   if (sourcePrice === null || year === null || mileage === null || localMonthly === null) return null;
   const matrix = quoteRent2BuyMatrix({

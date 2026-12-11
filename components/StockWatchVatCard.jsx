@@ -199,6 +199,14 @@ export default function StockWatchVatCard({ record, onApplied }) {
               Awaiting live website verification
             </span>
           ) : null}
+          {record.detailOnlyMismatch ? (
+            <span
+              className="status-pill"
+              style={{ background: "#eff6ff", color: "#1d4ed8", border: "1px solid #bfdbfe" }}
+            >
+              Detail page mismatch (VANFINANCEPAGES)
+            </span>
+          ) : null}
           {record.doubleVatRisk ? (
             <span
               className="status-pill"
@@ -211,7 +219,14 @@ export default function StockWatchVatCard({ record, onApplied }) {
         <h3>{record.title || "Untitled vehicle"}</h3>
         <div className="vehicle-card__meta">Registration: <strong>{record.registration}</strong></div>
         <div className="vehicle-card__meta"><strong>Current advertised retail:</strong> {record.wixRetailPriceText || record.retailPriceText}</div>
-        {retailDiffersFromDealerKit ? (
+        {record.detailOnlyMismatch || record.detailRetailDisagrees || record.detailMonthlyDisagrees || record.detailVatDisagrees ? (
+          <div className="vehicle-card__meta" style={{ color: "#1d4ed8" }}>
+            <strong>Detail page (VANFINANCEPAGES):</strong> {record.detailPriceVat || record.detailRetailPriceText || "blank"}
+            {record.detailMonthlyPrice ? ` · £${record.detailMonthlyPrice}/mo` : ""}
+            {record.expectedMonthlyPrice && record.detailMonthlyDisagrees ? ` (expected £${record.expectedMonthlyPrice}/mo)` : ""}
+          </div>
+        ) : null}
+        {retailDiffersFromDealerKit || record.detailRetailDisagrees ? (
           <div className="vehicle-card__meta" style={{ color: "#9a3412" }}>
             <strong>Latest DealerKit retail:</strong> {record.dealerRetailPriceText} ({record.dealerVatLabel})
             {deltaText ? ` · ${deltaText}` : ""}
@@ -275,7 +290,17 @@ export default function StockWatchVatCard({ record, onApplied }) {
                 Observed live: {pendingPublicVerify.observedApiRetail || "—"} ({pendingPublicVerify.observedApiVatStatus || "—"}) · Calculator: {pendingPublicVerify.observedDepositHelp || "not yet matched"}
               </div>
             ) : null}
-            <div style={{ fontSize: 11 }}>The discrepancy stays open until the live public Van Finance Company page and finance calculator confirm the change.</div>
+            {pendingPublicVerify.crmMirrorSynced === false ? (
+              <div style={{ fontSize: 11, fontWeight: 600 }}>
+                CRM Finance mirror (facebook_adverts): Sync failed — pending state preserved until verified.
+              </div>
+            ) : null}
+            {pendingPublicVerify.rent2buyCalculatorVerified === false ? (
+              <div style={{ fontSize: 11, fontWeight: 600 }}>
+                Live Rent2Buy quote calculators (VFC &amp; Rent2BuyVans.co.uk): Have not yet confirmed the updated underlying retail price.
+              </div>
+            ) : null}
+            <div style={{ fontSize: 11 }}>The discrepancy stays open until all required records, live public pages, and calculators confirm the change.</div>
           </div>
         ) : null}
 

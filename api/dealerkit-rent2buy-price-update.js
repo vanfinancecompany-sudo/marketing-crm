@@ -15,7 +15,7 @@ import {
 import { writeStockWatchActionLog, createStockWatchTraceId } from "./_stock-watch-action-log.js";
 import { calculatePublishedRent2BuyPricing } from "../lib/dealerKitPublishedPrice.js";
 import { pendingRent2BuySpecialDeal } from "../lib/rent2BuyProtectedSpecialDeals.mjs";
-import { approvedRent2BuySelectorChoices } from "../lib/rent2BuyQuoteChoices.mjs";
+import { rent2BuyInitialRentalLadder } from "../lib/rent2BuyFlexiblePricing.mjs";
 import { normalizeAdvertisedRent2BuyInitialRental } from "../lib/rent2BuyInitialRental.js";
 import { formatRetailPrice } from "../lib/vanscoWixPrice.js";
 import { parseRent2BuyMonthlyPrice } from "../lib/rent2buyMonthlyPriceSync.js";
@@ -29,10 +29,12 @@ import {
   encodeRent2BuyPendingVerificationInNotes,
   extractRegistrationYear,
   inferPublishedRent2BuyUnderlyingRetail,
+  isWixStatusReservedOrHeld,
   normalizeRent2BuyRegistration,
   parseRent2BuyInitialValue,
   parseRent2BuyMonthlyValue,
   parseRent2BuyTermValue,
+  parseStrictVehicleMileage,
   stripRent2BuyPendingVerificationMarker,
 } from "../lib/dealerKitRent2BuyPriceWatch.js";
 
@@ -199,12 +201,19 @@ export async function buildRent2BuyPricePreview(input, dependencies = {}) {
   const vehicle = await liveDealerKitVehicle(checked, dependencies.fetchDetail);
   const priceBasis = verifyDealerKitInternalPriceBasis(vehicle);
   const registrationYear = extractRegistrationYear(vehicle);
-  const mileage = Number(vehicle?.mileage);
+  const mileage = parseStrictVehicleMileage(vehicle?.mileage);
 
-  if (!registrationYear || !Number.isFinite(mileage) || mileage < 0) {
+  if (mileage === null) {
+    priceBasis.blockers.push({
+      code: "rent2buy_mileage_unverified",
+      message: "DealerKit mileage is missing or invalid; Felix matrix term eligibility cannot be calculated safely.",
+    });
+    priceBasis.ok = false;
+  }
+  if (!registrationYear) {
     priceBasis.blockers.push({
       code: "rent2buy_vehicle_eligibility_unverified",
-      message: "DealerKit registration year or mileage is missing/invalid; Felix matrix terms cannot be verified safely.",
+      message: "DealerKit registration year is missing or invalid; Felix matrix terms cannot be verified safely.",
     });
     priceBasis.ok = false;
   }
@@ -216,7 +225,7 @@ export async function buildRent2BuyPricePreview(input, dependencies = {}) {
     priceBasis.ok = false;
   }
 
-  const pricing = (priceBasis.dealerRetailPrice !== null && registrationYear && Number.isFinite(mileage) && mileage >= 0)
+  const pricing = (priceBasis.dealerRetailPrice !== null && registrationYear && mileage !== null)
     ? calculatePublishedRent2BuyPricing({
       retailPrice: priceBasis.dealerRetailPrice,
       registrationYear,
@@ -252,6 +261,14 @@ export async function buildRent2BuyPricePreview(input, dependencies = {}) {
 
   const masterEntry = foundRows.find(({ collection }) => collection.id === "ALLRENT2BUYVANS");
   const detailEntry = foundRows.find(({ collection }) => collection.id === "VANPAGES");
+
+  if (isWixStatusReservedOrHeld(masterEntry?.row?.data?.status) || isWixStatusReservedOrHeld(detailEntry?.row?.data?.status)) {
+    throw new Rent2BuyPriceUpdateError(
+      409,
+      `Published Rent2Buy Wix record for ${checked.registration} shows a reserved/deposit-held status. Existing agreed quotations and holding-deposit vehicles cannot be repriced.`,
+      { code: "vehicle_reserved_or_deposit_held" },
+    );
+  }
 
   const currentMonthly = parseRent2BuyMonthlyValue(masterEntry?.row?.data?.mth ?? masterEntry?.row?.data?.monthlyPriceNumeric);
   const currentInitial = parseRent2BuyInitialValue(masterEntry?.row?.data?.initialRental2250Vat ?? detailEntry?.row?.data?.intialRentalCharge);
@@ -292,9 +309,21 @@ export async function buildRent2BuyPricePreview(input, dependencies = {}) {
   }
 
   const fingerprint = fingerprintFor(checked, pricing, priceBasis, targets);
-  const retailDelta = priceBasis.dealerRetailPrice !== null && underlying.amount !== null
-    ? Number((priceBasis.dealerRetailPrice - underlying.amount).toFixed(2))
+  const confirmedRetailDelta = underlying.exact && underlying.confirmedAmount !== null && priceBasis.dealerRetailPrice !== null
+    ? Number((priceBasis.dealerRetailPrice - underlying.confirmedAmount).toFixed(2))
     : null;
+  const estimatedRetailDelta = !underlying.exact && underlying.estimatedAmount !== null && priceBasis.dealerRetailPrice !== null
+    ? Number((priceBasis.dealerRetailPrice - underlying.estimatedAmount).toFixed(2))
+    : null;
+  const retailDelta = confirmedRetailDelta ?? estimatedRetailDelta;
+  const termDiffers = currentTerm !== null && pricing?.followingPayments != null && currentTerm !== pricing.followingPayments;
+  const priceBasisCategory = underlying.legacyPreMatrix
+    ? "legacy_matrix_difference"
+    : termDiffers
+      ? "term_eligibility_change"
+      : underlying.exact
+        ? "confirmed_retail_change"
+        : "estimated_retail_drift";
 
   return {
     ok: true,
@@ -304,14 +333,22 @@ export async function buildRent2BuyPricePreview(input, dependencies = {}) {
     title: clean(vehicle?.title || detailEntry?.row?.data?.titleText || checked.registration, 400),
     registrationYear,
     mileage,
+    priceBasisCategory,
+    retailPriceChangeConfirmed: underlying.exact,
+    confirmedPriorRetailPrice: underlying.confirmedAmount,
+    estimatedPriorRetailPrice: underlying.estimatedAmount,
     existingUnderlyingRetailPrice: underlying.amount,
-    existingUnderlyingRetailText: underlying.amount !== null ? formatRetailPrice(underlying.amount) : "Not determinable",
+    existingUnderlyingRetailText: underlying.amount !== null
+      ? (underlying.exact ? formatRetailPrice(underlying.amount) : `~${formatRetailPrice(underlying.amount)} (estimated)`)
+      : "Not determinable",
     existingUnderlyingRetailLabel: underlying.label,
     legacyPreMatrix: underlying.legacyPreMatrix,
     dealerRetailPrice: priceBasis.dealerRetailPrice,
     dealerRetailPriceText: priceBasis.dealerRetailPrice !== null ? formatRetailPrice(priceBasis.dealerRetailPrice) : "Not available",
     dealerCashPrice: priceBasis.dealerCashPrice,
     dealerCashVatAmount: priceBasis.dealerCashVatAmount,
+    confirmedRetailDelta,
+    estimatedRetailDelta,
     retailPriceDelta: retailDelta,
     currentMonthlyExVat: currentMonthly,
     currentInitialExVat: currentInitial,
@@ -330,6 +367,7 @@ export async function buildRent2BuyPricePreview(input, dependencies = {}) {
         mth: clean(masterEntry?.row?.data?.mth, 100),
         monthlyPriceNumeric: masterEntry?.row?.data?.monthlyPriceNumeric ?? null,
         weekly: clean(masterEntry?.row?.data?.weekly, 100),
+        weeklyPrice1: clean(masterEntry?.row?.data?.weeklyPrice1, 100) || null,
         initialRental: clean(masterEntry?.row?.data?.initialRental2250Vat, 200),
       },
       detail: {
@@ -416,6 +454,8 @@ async function verifyCanonicalLiveRent2Buy(config, registration, pricing, query 
   const masterMonthly = parseRent2BuyMonthlyPrice(masterRow.data?.mth);
   const masterInitial = parseRent2BuyInitialValue(masterRow.data?.initialRental2250Vat);
   const masterTerm = parseRent2BuyTermValue(masterRow.data?.weekly);
+  const hasWeeklyPrice1 = Object.prototype.hasOwnProperty.call(masterRow.data || {}, "weeklyPrice1") && clean(masterRow.data?.weeklyPrice1, 100) !== "";
+  const masterWeeklyPrice1Term = hasWeeklyPrice1 ? parseRent2BuyTermValue(masterRow.data?.weeklyPrice1) : pricing.followingPayments;
   const detailMonthly = parseRent2BuyMonthlyPrice(detailRow.data?.monthlyPayments);
   const detailInitial = parseRent2BuyInitialValue(detailRow.data?.intialRentalCharge);
   const detailTerm = parseRent2BuyTermValue(detailRow.data?.numberOfMonths);
@@ -424,6 +464,7 @@ async function verifyCanonicalLiveRent2Buy(config, registration, pricing, query 
     || Number(masterRow.data?.monthlyPriceNumeric) !== pricing.monthly
     || masterInitial !== pricing.upfront
     || masterTerm !== pricing.followingPayments
+    || masterWeeklyPrice1Term !== pricing.followingPayments
     || detailMonthly !== pricing.monthly
     || detailInitial !== pricing.upfront
     || detailTerm !== pricing.followingPayments) {
@@ -434,6 +475,7 @@ async function verifyCanonicalLiveRent2Buy(config, registration, pricing, query 
     monthlyText: clean(masterRow.data?.mth, 100),
     monthlyPriceNumeric: Number(masterRow.data?.monthlyPriceNumeric),
     weekText: clean(masterRow.data?.weekly, 100),
+    weeklyPrice1Text: hasWeeklyPrice1 ? clean(masterRow.data?.weeklyPrice1, 100) : null,
     initialRentalText: clean(masterRow.data?.initialRental2250Vat, 200),
   };
 }
@@ -455,11 +497,106 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function arraysEqual(left = [], right = []) {
+  return Array.isArray(left) && Array.isArray(right)
+    && left.length === right.length
+    && left.every((val, index) => Number(val) === Number(right[index]));
+}
+
+export async function verifyLivePublicRent2BuyCalculator(
+  origin,
+  { registration, pricing, expectedInitialLadder = null, fetchImplementation = fetch } = {},
+) {
+  const reg = normalizeRent2BuyRegistration(registration);
+  const endpoint = `${clean(origin, 300).replace(/\/$/, "")}/api/rent2buy-quote-preview`;
+  try {
+    const choicesRes = await fetchImplementation(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ action: "choices", registration: reg }),
+      cache: "no-store",
+    });
+    if (!choicesRes.ok) {
+      return { endpoint, ok: false, stage: "choices", status: choicesRes.status, error: `Calculator choices returned HTTP ${choicesRes.status}` };
+    }
+    const choices = await choicesRes.json().catch(() => null);
+    if (!choices?.ok) {
+      return { endpoint, ok: false, stage: "choices", status: choicesRes.status, error: clean(choices?.error || "Calculator choices returned ok:false", 200) };
+    }
+    const band1000 = Array.isArray(choices.allowedMileageTerms)
+      ? choices.allowedMileageTerms.find((row) => Number(row?.milesPerMonth) === 1000)
+      : null;
+    const maxTerm1000 = Array.isArray(band1000?.termMonths) && band1000.termMonths.length
+      ? Math.max(...band1000.termMonths.map(Number))
+      : null;
+    const choicesInitialMatched = Number(choices.minimumInitialExVat) === Number(pricing.upfront);
+    const choicesTermMatched = maxTerm1000 === Number(pricing.followingPayments);
+    const ladderMatched = !expectedInitialLadder
+      || arraysEqual(choices.initialRentalOptionsExVat, expectedInitialLadder);
+
+    if (!choicesInitialMatched || !choicesTermMatched || !ladderMatched) {
+      return {
+        endpoint,
+        ok: false,
+        stage: "choices",
+        status: choicesRes.status,
+        observedMinimumInitial: choices.minimumInitialExVat ?? null,
+        observedMaxTerm: maxTerm1000,
+        observedLadder: choices.initialRentalOptionsExVat || null,
+        error: `Live calculator choices mismatch (observed init £${choices.minimumInitialExVat ?? "?"}, maxTerm ${maxTerm1000 ?? "?"}m; expected £${pricing.upfront}, ${pricing.followingPayments}m).`,
+      };
+    }
+
+    const issueRes = await fetchImplementation(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({
+        action: "issue",
+        registration: reg,
+        selection: {
+          termMonths: pricing.followingPayments,
+          milesPerMonth: 1000,
+          initialExVat: pricing.upfront,
+        },
+      }),
+      cache: "no-store",
+    });
+    if (!issueRes.ok) {
+      return { endpoint, ok: false, stage: "issue", status: issueRes.status, error: `Calculator quote issue returned HTTP ${issueRes.status}` };
+    }
+    const issued = await issueRes.json().catch(() => null);
+    const quote = issued?.quote || null;
+    const quoteMatched = Boolean(
+      issued?.ok
+      && quote
+      && quote.pricingMode === "matrix"
+      && Number(quote.monthlyExVat) === Number(pricing.monthly)
+      && Number(quote.initialExVat) === Number(pricing.upfront)
+      && Number(quote.termMonths) === Number(pricing.followingPayments)
+      && (pricing.monthlyIncVat == null || Math.abs(Number(quote.monthlyIncVat) - Number(pricing.monthlyIncVat)) <= 0.01),
+    );
+    return {
+      endpoint,
+      ok: quoteMatched,
+      stage: "issue",
+      status: issueRes.status,
+      observedMonthlyExVat: quote?.monthlyExVat ?? null,
+      observedInitialExVat: quote?.initialExVat ?? null,
+      observedTermMonths: quote?.termMonths ?? null,
+      sourceRevision: quote?.sourceRevision || null,
+      error: quoteMatched
+        ? null
+        : `Live calculator quote mismatch (observed £${quote?.monthlyExVat ?? "?"}/m, init £${quote?.initialExVat ?? "?"}, ${quote?.termMonths ?? "?"}m; expected £${pricing.monthly}/m, £${pricing.upfront}, ${pricing.followingPayments}m).`,
+    };
+  } catch (error) {
+    return { endpoint, ok: false, stage: "network", status: 0, error: clean(error?.message || error, 300) };
+  }
+}
+
 export async function verifyPublicRent2BuyWebsites({
   registration,
   pricing,
   vehicle = null,
-  currentYear = new Date().getUTCFullYear(),
   vfcOrigin = DEFAULT_VFC_ORIGIN,
   standaloneOrigin = DEFAULT_STANDALONE_R2B_ORIGIN,
   fetchImplementation = fetch,
@@ -467,8 +604,14 @@ export async function verifyPublicRent2BuyWebsites({
 } = {}) {
   const reg = normalizeRent2BuyRegistration(registration);
   const slug = reg.toLowerCase();
-  const vfcUrl = `${clean(vfcOrigin, 300).replace(/\/$/, "")}/guaranteed-rent2buy-vans/${encodeURIComponent(slug)}`;
-  const standaloneUrl = `${clean(standaloneOrigin, 300).replace(/\/$/, "")}/van-pages/${encodeURIComponent(slug)}`;
+  const vfcBase = clean(vfcOrigin, 300).replace(/\/$/, "");
+  const standaloneBase = clean(standaloneOrigin, 300).replace(/\/$/, "");
+  const vfcUrl = `${vfcBase}/guaranteed-rent2buy-vans/${encodeURIComponent(slug)}`;
+  const standaloneUrl = `${standaloneBase}/van-pages/${encodeURIComponent(slug)}`;
+  const retailForLadder = vehicle ? Number(vehicle.retailPrice ?? vehicle.advertisedPrice) : null;
+  const expectedInitialLadder = Number.isFinite(retailForLadder) && retailForLadder > 0
+    ? rent2BuyInitialRentalLadder(retailForLadder)
+    : null;
 
   const checkSite = async (url) => {
     try {
@@ -500,49 +643,41 @@ export async function verifyPublicRent2BuyWebsites({
 
   let vfcResult = null;
   let standaloneResult = null;
+  let vfcCalcResult = null;
+  let standaloneCalcResult = null;
   const maxAttempts = retryDelayMs > 0 ? 2 : 1;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-    [vfcResult, standaloneResult] = await Promise.all([checkSite(vfcUrl), checkSite(standaloneUrl)]);
-    if (vfcResult.ok && standaloneResult.ok) break;
+    [vfcResult, standaloneResult, vfcCalcResult, standaloneCalcResult] = await Promise.all([
+      checkSite(vfcUrl),
+      checkSite(standaloneUrl),
+      verifyLivePublicRent2BuyCalculator(vfcBase, { registration: reg, pricing, expectedInitialLadder, fetchImplementation }),
+      verifyLivePublicRent2BuyCalculator(standaloneBase, { registration: reg, pricing, expectedInitialLadder, fetchImplementation }),
+    ]);
+    if (vfcResult.ok && standaloneResult.ok && vfcCalcResult.ok && standaloneCalcResult.ok) break;
     if (attempt < maxAttempts) await sleep(retryDelayMs);
   }
 
-  let calculatorConsistent = true;
-  if (vehicle) {
-    const sourceRetailPrice = Number(vehicle.retailPrice ?? vehicle.advertisedPrice);
-    const choices = approvedRent2BuySelectorChoices({
-      vehicle: {
-        registration: reg,
-        title: vehicle.title || reg,
-        year: extractRegistrationYear(vehicle),
-        mileage: Number(vehicle.mileage),
-      },
-      sourceRetailPrice,
-    });
-    const band1000 = choices?.allowedMileageTerms?.find((row) => row.milesPerMonth === 1000);
-    const maxTerm1000 = band1000?.termMonths?.length ? Math.max(...band1000.termMonths) : null;
-    calculatorConsistent = Boolean(
-      choices?.ok
-      && choices.minimumInitialExVat === pricing.upfront
-      && maxTerm1000 === pricing.followingPayments,
-    );
-  }
-
+  const calculatorConsistent = Boolean(vfcCalcResult?.ok && standaloneCalcResult?.ok);
   const verified = Boolean(vfcResult?.ok && standaloneResult?.ok && calculatorConsistent);
   const errors = [];
-  if (!vfcResult?.ok) errors.push(`Van Finance Company Rent2Buy: ${vfcResult?.error || "not yet matched"}`);
-  if (!standaloneResult?.ok) errors.push(`Rent2BuyVans.co.uk: ${standaloneResult?.error || "not yet matched"}`);
-  if (!calculatorConsistent) errors.push("Server Felix quote matrix selector bounds did not match expected values.");
+  if (!vfcResult?.ok) errors.push(`Van Finance Company Rent2Buy page: ${vfcResult?.error || "not yet matched"}`);
+  if (!standaloneResult?.ok) errors.push(`Rent2BuyVans.co.uk page: ${standaloneResult?.error || "not yet matched"}`);
+  if (!vfcCalcResult?.ok) errors.push(`Van Finance Company live quote calculator: ${vfcCalcResult?.error || "not verified"}`);
+  if (!standaloneCalcResult?.ok) errors.push(`Rent2BuyVans.co.uk live quote calculator: ${standaloneCalcResult?.error || "not verified"}`);
 
   return {
     verified,
     pendingCacheRevalidation: !verified,
     vfcVerified: Boolean(vfcResult?.ok),
     standaloneVerified: Boolean(standaloneResult?.ok),
+    vfcCalculatorVerified: Boolean(vfcCalcResult?.ok),
+    standaloneCalculatorVerified: Boolean(standaloneCalcResult?.ok),
     calculatorConsistent,
     vfc: vfcResult,
     standalone: standaloneResult,
+    vfcCalculator: vfcCalcResult,
+    standaloneCalculator: standaloneCalcResult,
     observedVfcMonthly: vfcResult?.observedMonthly ?? null,
     observedStandaloneMonthly: standaloneResult?.observedMonthly ?? null,
     error: verified ? null : errors.join(" | "),
@@ -844,7 +979,15 @@ export async function applyRent2BuyPricePreview(input, preview, dependencies = {
         fetchImplementation: dependencies.publicFetch || fetch,
       });
 
-    const verified = Boolean(publicWebsiteVerification?.verified === true);
+    // Never clear pending state when the CRM mirror update (rent_vehicles) failed.
+    const verified = Boolean(publicWebsiteVerification?.verified === true && crmMirrorSynced === true);
+    const pendingReasons = [];
+    if (!publicWebsiteVerification?.verified) {
+      pendingReasons.push(publicWebsiteVerification?.error || "Both public Rent2Buy websites and quote calculators have not yet confirmed the updated pricing.");
+    }
+    if (!crmMirrorSynced) {
+      pendingReasons.push(`CRM rent_vehicles mirror sync failed (${crmMirrorError || "unconfirmed"}); pending state preserved until CRM record is verified.`);
+    }
     const pendingPublicVerification = verified
       ? null
       : {
@@ -852,9 +995,12 @@ export async function applyRent2BuyPricePreview(input, preview, dependencies = {
         updatedAt: new Date().toISOString(),
         vfcVerified: Boolean(publicWebsiteVerification?.vfcVerified),
         standaloneVerified: Boolean(publicWebsiteVerification?.standaloneVerified),
+        vfcCalculatorVerified: Boolean(publicWebsiteVerification?.vfcCalculatorVerified),
+        standaloneCalculatorVerified: Boolean(publicWebsiteVerification?.standaloneCalculatorVerified),
+        crmMirrorSynced,
         observedVfcMonthly: publicWebsiteVerification?.observedVfcMonthly ?? null,
         observedStandaloneMonthly: publicWebsiteVerification?.observedStandaloneMonthly ?? null,
-        error: publicWebsiteVerification?.error || "Both public Rent2Buy websites have not yet confirmed the updated pricing.",
+        error: pendingReasons.join(" | "),
       };
 
     let pendingStatePersisted = true;
@@ -915,6 +1061,7 @@ export async function runRent2BuyVerifyPublicAction(input, dependencies = {}) {
   const clearPending = dependencies.clearPendingState || ((reg) => clearPendingRent2BuyPublicVerification(reg));
   const persistPending = dependencies.persistPendingState
     || ((reg, vehicle, state) => persistPendingRent2BuyPublicVerification(reg, vehicle, state));
+  const syncMirror = dependencies.syncMirror || syncRent2BuyMirrorPricing;
   const logAction = dependencies.logAction || writeStockWatchActionLog;
 
   const preview = await buildPreview(input);
@@ -943,7 +1090,31 @@ export async function runRent2BuyVerifyPublicAction(input, dependencies = {}) {
     vehicle: preview._plan?.vehicle || null,
     retryDelayMs: 0,
   });
-  const verified = Boolean(publicWebsiteVerification?.verified);
+
+  let crmMirrorSynced = !allowDbWrites;
+  let crmMirrorError = "";
+  let pendingStatePersisted = false;
+  let verified = Boolean(publicWebsiteVerification?.verified);
+
+  // Never perform any database writes outside production.
+  if (allowDbWrites) {
+    if (publicWebsiteVerification?.verified) {
+      try {
+        const listing = preview.listingDetailComparison?.listing || {};
+        const mirror = await syncMirror(input.registration, {
+          monthly: listing.mth || `£${preview.proposedMonthlyExVat} PM`,
+          week: listing.weekly || `x${preview.proposedTermMonths}`,
+          initialRental: listing.initialRental || `INITIAL RENTAL £${Number(preview.proposedInitialExVat).toLocaleString("en-GB")} +VAT`,
+        });
+        crmMirrorSynced = Boolean(mirror?.synced);
+      } catch (mirrorError) {
+        crmMirrorSynced = false;
+        crmMirrorError = clean(mirrorError?.message || mirrorError, 500);
+      }
+      verified = Boolean(publicWebsiteVerification?.verified && crmMirrorSynced);
+    }
+  }
+
   const pendingPublicVerification = verified
     ? null
     : {
@@ -955,13 +1126,16 @@ export async function runRent2BuyVerifyPublicAction(input, dependencies = {}) {
       updatedAt: new Date().toISOString(),
       vfcVerified: Boolean(publicWebsiteVerification?.vfcVerified),
       standaloneVerified: Boolean(publicWebsiteVerification?.standaloneVerified),
+      vfcCalculatorVerified: Boolean(publicWebsiteVerification?.vfcCalculatorVerified),
+      standaloneCalculatorVerified: Boolean(publicWebsiteVerification?.standaloneCalculatorVerified),
+      crmMirrorSynced,
       observedVfcMonthly: publicWebsiteVerification?.observedVfcMonthly ?? null,
       observedStandaloneMonthly: publicWebsiteVerification?.observedStandaloneMonthly ?? null,
-      error: publicWebsiteVerification?.error || "Both public Rent2Buy websites have not yet confirmed the updated pricing.",
+      error: !publicWebsiteVerification?.verified
+        ? (publicWebsiteVerification?.error || "Both public Rent2Buy websites and quote calculators have not yet confirmed the updated pricing.")
+        : `CRM rent_vehicles mirror sync failed (${crmMirrorError || "unconfirmed"}); pending state preserved until CRM record is verified.`,
     };
 
-  let pendingStatePersisted = false;
-  // Never perform any database writes outside production.
   if (allowDbWrites) {
     try {
       if (verified) {
@@ -982,6 +1156,7 @@ export async function runRent2BuyVerifyPublicAction(input, dependencies = {}) {
             proposedMonthlyExVat: preview.proposedMonthlyExVat,
             proposedInitialExVat: preview.proposedInitialExVat,
             verified: true,
+            crmMirrorSynced,
             publicWebsiteVerification,
           },
         });
@@ -998,6 +1173,8 @@ export async function runRent2BuyVerifyPublicAction(input, dependencies = {}) {
     ok: true,
     wixVerified: true,
     verified,
+    crmMirrorSynced,
+    crmMirrorError: crmMirrorError || null,
     previewOnly: !allowDbWrites,
     writesEnabled: allowDbWrites,
     registration: input.registration,

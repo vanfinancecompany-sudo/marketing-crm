@@ -19,15 +19,46 @@ function formatFieldSummary(fields = {}) {
     .join(" · ");
 }
 
-function formatRetailChange(delta, direction, legacyPreMatrix) {
-  if (legacyPreMatrix) return "Legacy pre-matrix pricing → Felix matrix";
-  const num = Number(delta);
-  if (!Number.isFinite(num) || Math.abs(num) < 25) {
-    return direction === "term_realignment" ? "Term / matrix realignment" : "Matrix realignment";
+function formatPriceBasisBadge(record = {}) {
+  const category = record.priceBasisCategory || "";
+  if (category === "confirmed_retail_change") {
+    const num = Number(record.confirmedRetailDelta ?? record.retailPriceDelta);
+    if (Number.isFinite(num) && Math.abs(num) >= 1) {
+      return num < 0
+        ? `Confirmed retail reduction (-${wholeMoney(Math.abs(num))})`
+        : `Confirmed retail increase (+${wholeMoney(num)})`;
+    }
+    return "Confirmed retail change";
   }
-  return num < 0
-    ? `-${wholeMoney(Math.abs(num))} retail reduction`
-    : `+${wholeMoney(num)} retail increase`;
+  if (category === "legacy_matrix_difference" || record.legacyPreMatrix) {
+    return "Legacy pre-matrix pricing";
+  }
+  if (category === "term_eligibility_change") {
+    return record.currentTermMonths && record.proposedTermMonths
+      ? `Term eligibility change (${record.currentTermMonths}m → ${record.proposedTermMonths}m)`
+      : "Term eligibility change";
+  }
+  if (category === "estimated_retail_drift") {
+    const num = Number(record.estimatedRetailDelta ?? record.retailPriceDelta);
+    if (Number.isFinite(num) && Math.abs(num) >= 25) {
+      return `Estimated retail drift (${num < 0 ? "-" : "+"}${wholeMoney(Math.abs(num))} inferred)`;
+    }
+    return "Estimated retail drift (inferred)";
+  }
+  return "Matrix realignment";
+}
+
+function existingRetailHeading(record = {}) {
+  if (record.retailPriceChangeConfirmed || record.priceBasisCategory === "confirmed_retail_change") {
+    return "Confirmed prior retail price:";
+  }
+  if (record.priceBasisCategory === "legacy_matrix_difference" || record.legacyPreMatrix) {
+    return "Prior retail basis:";
+  }
+  if (record.priceBasisCategory === "term_eligibility_change") {
+    return "Existing retail / term basis:";
+  }
+  return "Estimated prior retail (inferred from matrix):";
 }
 
 export default function StockWatchRent2BuyPriceCard({ record, onApplied }) {
@@ -107,7 +138,14 @@ export default function StockWatchRent2BuyPriceCard({ record, onApplied }) {
     && priceBasisOk
     && normalizedTyped === record.registration,
   );
-  const changeLabel = formatRetailChange(record.retailPriceDelta, record.retailPriceDirection, record.legacyPreMatrix);
+  const changeLabel = formatPriceBasisBadge(record);
+  const retailHeading = existingRetailHeading(record);
+  const confirmedDelta = record.retailPriceChangeConfirmed
+    ? Number(record.confirmedRetailDelta ?? record.retailPriceDelta)
+    : null;
+  const estimatedDelta = !record.retailPriceChangeConfirmed && record.priceBasisCategory === "estimated_retail_drift"
+    ? Number(record.estimatedRetailDelta ?? record.retailPriceDelta)
+    : null;
 
   return (
     <article
@@ -137,13 +175,15 @@ export default function StockWatchRent2BuyPriceCard({ record, onApplied }) {
         <h3>{record.title || "Untitled vehicle"}</h3>
         <div className="vehicle-card__meta">Registration: <strong>{record.registration}</strong></div>
         <div className="vehicle-card__meta">
-          <strong>Existing underlying retail price:</strong> {record.existingUnderlyingRetailLabel || record.existingUnderlyingRetailText}
+          <strong>{retailHeading}</strong> {record.existingUnderlyingRetailLabel || record.existingUnderlyingRetailText}
         </div>
         <div className="vehicle-card__meta">
           <strong>Latest DealerKit retail price:</strong> {record.dealerRetailPriceText}
-          {record.retailPriceDelta && Math.abs(record.retailPriceDelta) >= 25
-            ? ` (${record.retailPriceDelta < 0 ? "-" : "+"}${wholeMoney(Math.abs(record.retailPriceDelta))})`
-            : ""}
+          {Number.isFinite(confirmedDelta) && Math.abs(confirmedDelta) >= 1
+            ? ` (confirmed ${confirmedDelta < 0 ? "-" : "+"}${wholeMoney(Math.abs(confirmedDelta))})`
+            : Number.isFinite(estimatedDelta) && Math.abs(estimatedDelta) >= 25
+              ? ` (estimated ${estimatedDelta < 0 ? "-" : "+"}${wholeMoney(Math.abs(estimatedDelta))} vs inferred matrix retail)`
+              : ""}
         </div>
         <div className="vehicle-card__meta">
           <strong>Monthly rental (+VAT):</strong> {wholeMoney(record.currentMonthlyExVat)}/mo → <strong>{wholeMoney(record.proposedMonthlyExVat)}/mo</strong>
@@ -202,8 +242,11 @@ export default function StockWatchRent2BuyPriceCard({ record, onApplied }) {
             <strong>Rent2Buy Wix CMS updated &amp; verified — awaiting live verification on both websites</strong>
             <div>{pendingPublicVerify.error || "Van Finance Company Rent2Buy and Rent2BuyVans.co.uk have not both confirmed the new pricing yet."}</div>
             <div style={{ fontSize: 11 }}>
-              Van Finance Rent2Buy: {pendingPublicVerify.vfcVerified ? "Verified" : `Observed £${pendingPublicVerify.observedVfcMonthly ?? "?"}/mo`}
-              {" · "}Rent2BuyVans.co.uk: {pendingPublicVerify.standaloneVerified ? "Verified" : `Observed £${pendingPublicVerify.observedStandaloneMonthly ?? "?"}/mo`}
+              VFC page: {pendingPublicVerify.vfcVerified ? "Verified" : `Observed £${pendingPublicVerify.observedVfcMonthly ?? "?"}/mo`}
+              {" · "}VFC calculator: {pendingPublicVerify.vfcCalculatorVerified ? "Verified" : "Unverified"}
+              {" · "}Rent2BuyVans page: {pendingPublicVerify.standaloneVerified ? "Verified" : `Observed £${pendingPublicVerify.observedStandaloneMonthly ?? "?"}/mo`}
+              {" · "}Rent2BuyVans calculator: {pendingPublicVerify.standaloneCalculatorVerified ? "Verified" : "Unverified"}
+              {pendingPublicVerify.crmMirrorSynced === false ? " · CRM rent_vehicles mirror: Failed (pending retry)" : ""}
             </div>
           </div>
         ) : null}
@@ -227,7 +270,7 @@ export default function StockWatchRent2BuyPriceCard({ record, onApplied }) {
             </strong>
             <div style={{ display: "grid", gap: 3 }}>
               <div>
-                Existing underlying retail: <strong>{preview.existingUnderlyingRetailLabel || preview.existingUnderlyingRetailText}</strong>
+                {existingRetailHeading(preview)} <strong>{preview.existingUnderlyingRetailLabel || preview.existingUnderlyingRetailText}</strong>
                 {" · "}Latest verified DealerKit retail: <strong>{preview.dealerRetailPriceText}</strong>
               </div>
               <div>
@@ -256,7 +299,9 @@ export default function StockWatchRent2BuyPriceCard({ record, onApplied }) {
               <div style={{ padding: 8, borderRadius: 8, background: "#f8fafc", border: "1px solid #e2e8f0", fontSize: 11, display: "grid", gap: 3 }}>
                 <strong>Live Shared Rent2Buy Wix CMS (Listing vs Detail)</strong>
                 <div>
-                  ALLRENT2BUYVANS: {preview.listingDetailComparison.listing.mth || "blank"} · {preview.listingDetailComparison.listing.weekly || "blank"} · {preview.listingDetailComparison.listing.initialRental || "blank"}
+                  ALLRENT2BUYVANS: {preview.listingDetailComparison.listing.mth || "blank"} · {preview.listingDetailComparison.listing.weekly || "blank"}
+                  {preview.listingDetailComparison.listing.weeklyPrice1 ? ` · weeklyPrice1: ${preview.listingDetailComparison.listing.weeklyPrice1}` : ""}
+                  {" · "}{preview.listingDetailComparison.listing.initialRental || "blank"}
                 </div>
                 <div>
                   VANPAGES: {preview.listingDetailComparison.detail.monthlyPayments || "blank"} · {preview.listingDetailComparison.detail.numberOfMonths || "blank"} · {preview.listingDetailComparison.detail.intialRentalCharge || "blank"}
