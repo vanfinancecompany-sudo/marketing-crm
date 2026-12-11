@@ -665,6 +665,7 @@ test("failing to persist pending verification before Wix mutation blocks the upd
   const preview = await buildVatPreview(input, { query, fetchDetail, configuration: {} });
   let wixWrites = 0;
 
+  // 1. Throw from Supabase persistence blocks Wix writes.
   await assert.rejects(
     applyVatPreview(input, preview, {
       query,
@@ -674,6 +675,88 @@ test("failing to persist pending verification before Wix mutation blocks the upd
     (error) => error.status === 503 && error.details?.code === "pending_state_persist_failed",
   );
   assert.equal(wixWrites, 0);
+
+  // 2. Unconfirmed / 0-row persistence (persisted: true without actionId or affectedRows, or persisted: false) also blocks Wix writes.
+  for (const unconfirmed of [
+    { persisted: false, actionId: null, affectedRows: 0 },
+    { persisted: true, actionId: null, affectedRows: 0 },
+  ]) {
+    await assert.rejects(
+      applyVatPreview(input, preview, {
+        query,
+        request: async () => { wixWrites += 1; return {}; },
+        persistPendingState: async () => unconfirmed,
+      }),
+      (error) => error.status === 503 && error.details?.code === "pending_state_persist_failed",
+    );
+  }
+  assert.equal(wixWrites, 0);
+
+  // 3. persistPendingVatPublicVerification returns persisted: false / affectedRows: 0 when update affects 0 rows.
+  const zeroRowUpdateSupabase = {
+    from() {
+      return {
+        select() {
+          const chain = {
+            eq() { return chain; },
+            limit() { return { maybeSingle: async () => ({ data: { id: "watch-gone", notes: "" }, error: null }) }; },
+          };
+          return chain;
+        },
+        update() {
+          return {
+            eq() {
+              return {
+                select() {
+                  return { maybeSingle: async () => ({ data: null, error: null }) };
+                },
+              };
+            },
+          };
+        },
+      };
+    },
+  };
+  const zeroUpdateResult = await persistPendingVatPublicVerification(
+    "BW69XHF",
+    { title: "Ford Transit Connect" },
+    { targetWixVatText: "+VAT", dealerVatStatus: "plus_vat", retailPrice: 10495 },
+    { getSupabase: () => zeroRowUpdateSupabase },
+  );
+  assert.equal(zeroUpdateResult.persisted, false);
+  assert.equal(zeroUpdateResult.affectedRows, 0);
+
+  // 4. persistPendingVatPublicVerification returns persisted: false / affectedRows: 0 when insert returns no record.
+  const zeroRowInsertSupabase = {
+    from() {
+      return {
+        select() {
+          const chain = {
+            eq() { return chain; },
+            limit() { return { maybeSingle: async () => ({ data: null, error: null }) }; },
+          };
+          return chain;
+        },
+        insert() {
+          return {
+            select() {
+              return {
+                limit() { return { maybeSingle: async () => ({ data: null, error: null }) }; },
+              };
+            },
+          };
+        },
+      };
+    },
+  };
+  const zeroInsertResult = await persistPendingVatPublicVerification(
+    "BW69XHF",
+    { title: "Ford Transit Connect" },
+    { targetWixVatText: "+VAT", dealerVatStatus: "plus_vat", retailPrice: 10495 },
+    { getSupabase: () => zeroRowInsertSupabase },
+  );
+  assert.equal(zeroInsertResult.persisted, false);
+  assert.equal(zeroInsertResult.affectedRows, 0);
 });
 
 test("ordinary stock note edits and workflow resets in vansco-watch-action preserve persisted pending VAT verification", async () => {
@@ -765,6 +848,46 @@ test("ordinary stock note edits and workflow resets in vansco-watch-action prese
   assert.equal(resetRes.body.record.notes, "Re-opened note");
   assert.equal(resetRes.body.record.vatPublicVerificationPending.targetWixVatText, "+VAT");
   assert.match(storedRow.notes, /VAT_PUBLIC_VERIFY_PENDING/);
+
+  // 3. Lookup failure on workflow reset ("new") MUST fail closed (HTTP 500) and NEVER proceed to deletion.
+  for (const lookupFailure of [
+    async () => ({ data: null, error: { message: "Database lookup timed out" } }),
+    async () => { throw new Error("Network failure during lookup"); },
+  ]) {
+    let errorPathDeletes = 0;
+    const failingLookupSupabase = {
+      from() {
+        return {
+          select() {
+            const chain = {
+              eq() { return chain; },
+              maybeSingle: lookupFailure,
+            };
+            return chain;
+          },
+          delete() {
+            errorPathDeletes += 1;
+            return { eq() { return this; }, select: async () => ({ data: [], error: null }) };
+          },
+        };
+      },
+    };
+    const errRes = makeRes();
+    await handleVanscoWatchAction({
+      method: "POST",
+      headers: { "x-marketing-customer-database-key": "test-key" },
+      body: {
+        pipeline: "finance",
+        workflowStatus: "new",
+        notes: "",
+        record: { registration: "BW69XHF", watchActionId: storedRow.id, title: "Ford Transit Connect" },
+      },
+    }, errRes, { environment: env, getSupabase: () => failingLookupSupabase });
+
+    assert.equal(errRes.statusCode, 500);
+    assert.equal(errRes.body.ok, false);
+    assert.equal(errorPathDeletes, 0, "Lookup failure must never proceed to deletion");
+  }
 });
 
 test("verify_public performs zero database writes outside production and updates state only in production", async () => {
@@ -879,7 +1002,12 @@ test("persisted pending public verification in vansco_stock_watch keeps unverifi
             eq(_col, id) {
               const target = actionRows.find((row) => row.id === id);
               if (target) Object.assign(target, patch);
-              return Promise.resolve({ error: null });
+              return {
+                select() {
+                  return { maybeSingle: async () => ({ data: target ? { id: target.id } : null, error: null }) };
+                },
+                then: (resolve) => resolve({ error: null }),
+              };
             },
           };
         },
@@ -988,7 +1116,7 @@ test("timed-out Wix PATCH that actually committed is detected, rolled back, and 
       query,
       request,
       syncMirror: async () => ({ synced: true }),
-      persistPendingState: async () => { persistCalls += 1; return { persisted: true }; },
+      persistPendingState: async () => { persistCalls += 1; return { persisted: true, actionId: "act-1", affectedRows: 1 }; },
       clearPendingState: async () => { clearCalls += 1; return { cleared: true }; },
     });
   } catch (error) {
@@ -1035,7 +1163,7 @@ test("rollback never silently overwrites a concurrent external edit made during 
       query,
       request,
       syncMirror: async () => ({ synced: true }),
-      persistPendingState: async () => ({ persisted: true }),
+      persistPendingState: async () => ({ persisted: true, actionId: "act-1", affectedRows: 1 }),
       clearPendingState: async () => { throw new Error("must not clear pending state on failure"); },
     });
   } catch (error) {

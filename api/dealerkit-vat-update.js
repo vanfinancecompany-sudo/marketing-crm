@@ -561,12 +561,17 @@ export async function persistPendingVatPublicVerification(
   const now = new Date().toISOString();
 
   if (existing?.id) {
-    const { error: updateError } = await supabase
+    const { data: updated, error: updateError } = await supabase
       .from(WATCH_TABLE)
       .update({ notes: nextNotes, updated_at: now })
-      .eq("id", existing.id);
+      .eq("id", existing.id)
+      .select("id")
+      .maybeSingle();
     if (updateError) throw new Error(updateError.message || "Could not persist pending public VAT verification.");
-    return { persisted: true, actionId: existing.id, mode: "updated" };
+    if (!updated?.id) {
+      return { persisted: false, actionId: null, affectedRows: 0, mode: "updated" };
+    }
+    return { persisted: true, actionId: updated.id, affectedRows: 1, mode: "updated" };
   }
 
   const insertPayload = cacheRowToActionPayload("finance", {
@@ -588,7 +593,10 @@ export async function persistPendingVatPublicVerification(
     .limit(1)
     .maybeSingle();
   if (insertError) throw new Error(insertError.message || "Could not create Finance Stock Watch action record for pending VAT verification.");
-  return { persisted: true, actionId: inserted?.id || null, mode: "inserted" };
+  if (!inserted?.id) {
+    return { persisted: false, actionId: null, affectedRows: 0, mode: "inserted" };
+  }
+  return { persisted: true, actionId: inserted.id, affectedRows: 1, mode: "inserted" };
 }
 
 export async function clearPendingVatPublicVerification(registration, { getSupabase = getSupabaseServiceAdmin } = {}) {
@@ -769,10 +777,14 @@ export async function applyVatPreview(input, preview, dependencies = {}) {
       { code: "pending_state_persist_failed", cause: clean(persistError?.message || persistError, 500) },
     );
   }
-  if (!preWritePersistResult?.persisted) {
+  const persistedRowConfirmed = Boolean(
+    preWritePersistResult?.persisted === true
+    && (preWritePersistResult?.actionId || Number(preWritePersistResult?.affectedRows || 0) > 0),
+  );
+  if (!persistedRowConfirmed) {
     throw new VatUpdateError(
       503,
-      "Could not confirm persisted pending verification state before updating Wix. Nothing was changed.",
+      "Could not confirm a persisted pending verification database record before updating Wix. Nothing was changed.",
       { code: "pending_state_persist_failed" },
     );
   }

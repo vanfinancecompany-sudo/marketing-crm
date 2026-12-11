@@ -179,16 +179,11 @@ async function removeExistingAction({ supabase, pipeline, registration, stockUrl
   return deleted;
 }
 
-async function findExistingActionIfQueryable({ supabase, pipeline, registration, stockUrl, actionId }) {
-  try {
-    const probe = supabase.from(WATCH_TABLE);
-    if (!probe || typeof probe.select !== "function") return null;
-    const selected = probe.select("*");
-    if (!selected || typeof selected.eq !== "function") return null;
-    return await findExistingAction({ supabase, pipeline, registration, stockUrl, actionId });
-  } catch {
-    return null;
-  }
+function canQueryExistingAction(supabase) {
+  const probe = supabase?.from?.(WATCH_TABLE);
+  if (!probe || typeof probe.select !== "function") return false;
+  const selected = probe.select("*");
+  return Boolean(selected && typeof selected.eq === "function");
 }
 
 export async function handleVanscoWatchAction(
@@ -221,7 +216,16 @@ export async function handleVanscoWatchAction(
     const payload = safeActionPayload(pipeline, record, workflowStatus, notes);
 
     if (requestedWorkflowStatus === "new") {
-      const existingForReset = await findExistingActionIfQueryable({ supabase, pipeline, registration, stockUrl, actionId });
+      // Fail closed on any existing-action lookup error: never proceed to deletion
+      // when we cannot verify whether pending VAT verification state is stored.
+      const existingForReset = canQueryExistingAction(supabase)
+        ? await findExistingAction({ supabase, pipeline, registration, stockUrl, actionId })
+        : null;
+      const incomingPendingVat = parseVatPendingVerification(record?.notes || "")
+        || (record?.vatPublicVerificationPending?.targetWixVatText ? record.vatPublicVerificationPending : null);
+      if (!existingForReset && incomingPendingVat && !canQueryExistingAction(supabase)) {
+        throw new Error("Could not verify existing Stock Watch action record before reset.");
+      }
       const pendingVat = parseVatPendingVerification(existingForReset?.notes || "");
       if (existingForReset?.id && pendingVat) {
         const preservedNotes = encodeVatPendingVerificationInNotes(notes, pendingVat);
