@@ -6,6 +6,11 @@ import {
   normalizeRegistration,
   normalizeUrl,
 } from "./_vansco-cache-utils.js";
+import {
+  encodeVatPendingVerificationInNotes,
+  parseVatPendingVerification,
+  stripVatPendingVerificationMarker,
+} from "../lib/dealerKitVatWatch.js";
 
 const ALLOWED_MATCH_STATUSES = new Set([
   "missing",
@@ -174,6 +179,18 @@ async function removeExistingAction({ supabase, pipeline, registration, stockUrl
   return deleted;
 }
 
+async function findExistingActionIfQueryable({ supabase, pipeline, registration, stockUrl, actionId }) {
+  try {
+    const probe = supabase.from(WATCH_TABLE);
+    if (!probe || typeof probe.select !== "function") return null;
+    const selected = probe.select("*");
+    if (!selected || typeof selected.eq !== "function") return null;
+    return await findExistingAction({ supabase, pipeline, registration, stockUrl, actionId });
+  } catch {
+    return null;
+  }
+}
+
 export async function handleVanscoWatchAction(
   request,
   response,
@@ -204,6 +221,28 @@ export async function handleVanscoWatchAction(
     const payload = safeActionPayload(pipeline, record, workflowStatus, notes);
 
     if (requestedWorkflowStatus === "new") {
+      const existingForReset = await findExistingActionIfQueryable({ supabase, pipeline, registration, stockUrl, actionId });
+      const pendingVat = parseVatPendingVerification(existingForReset?.notes || "");
+      if (existingForReset?.id && pendingVat) {
+        const preservedNotes = encodeVatPendingVerificationInNotes(notes, pendingVat);
+        const { data: savedReset, error: resetError } = await supabase
+          .from(WATCH_TABLE)
+          .update({ workflow_status: "new", notes: preservedNotes, updated_at: new Date().toISOString() })
+          .eq("id", existingForReset.id)
+          .select("*")
+          .single();
+        if (resetError) throw resetError;
+        const normalizedReset = normalizeActionRecord(savedReset);
+        response.status(200).json({
+          ok: true,
+          record: {
+            ...normalizedReset,
+            notes: stripVatPendingVerificationMarker(normalizedReset.notes),
+            vatPublicVerificationPending: parseVatPendingVerification(savedReset?.notes || ""),
+          },
+        });
+        return;
+      }
       await removeExistingAction({ supabase, pipeline, registration, stockUrl, actionId });
       response.status(200).json({
         ok: true,
@@ -219,6 +258,12 @@ export async function handleVanscoWatchAction(
     }
 
     const existing = await findExistingAction({ supabase, pipeline, registration, stockUrl, actionId });
+    const existingPendingVat = parseVatPendingVerification(existing?.notes || "")
+      || parseVatPendingVerification(record?.notes || "")
+      || (record?.vatPublicVerificationPending?.targetWixVatText ? record.vatPublicVerificationPending : null);
+    if (existingPendingVat) {
+      payload.notes = encodeVatPendingVerificationInNotes(payload.notes, existingPendingVat);
+    }
 
     const query = existing
       ? supabase.from(WATCH_TABLE).update(payload).eq("id", existing.id).select("*").single()
@@ -227,7 +272,15 @@ export async function handleVanscoWatchAction(
     const { data: saved, error: saveError } = await query;
     if (saveError) throw saveError;
 
-    response.status(200).json({ ok: true, record: normalizeActionRecord(saved) });
+    const normalized = normalizeActionRecord(saved);
+    response.status(200).json({
+      ok: true,
+      record: {
+        ...normalized,
+        notes: stripVatPendingVerificationMarker(normalized.notes),
+        vatPublicVerificationPending: parseVatPendingVerification(saved?.notes || ""),
+      },
+    });
   } catch (error) {
     response.status(500).json({ ok: false, message: error?.message || "Could not save Vansco Stock Watch action." });
   }

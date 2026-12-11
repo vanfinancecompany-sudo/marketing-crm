@@ -22,11 +22,13 @@ import handler, {
   clearPendingVatPublicVerification,
   isVatWriteEnvironmentAllowed,
   persistPendingVatPublicVerification,
+  runVerifyPublicAction,
   syncFinanceMirrorVat,
   verifyHeldVatReview,
   verifyPublicWebsiteVat,
 } from "../api/dealerkit-vat-update.js";
 import { vehicleRecord } from "../api/dealerkit-stock-watch-list.js";
+import { handleVanscoWatchAction } from "../api/vansco-watch-action.js";
 import { buildStockWatchMonitorIssues } from "../api/_stock-watch-monitor.js";
 
 function mockPublicSiteFetch({ retail = "£10,495 +VAT", vatStatus = "Plus VAT", monthly = "£221", plusVat = true, cashText = "£12,594.00", depositText = "£2,099.00" } = {}) {
@@ -130,7 +132,7 @@ test("net/gross price basis verifier blocks double-VAT traps, DealerKit internal
   assert.equal(sf70.ok, true);
   assert.equal(sf70.doubleVatRisk, false);
 
-  // Clean verified basis (+VAT net £10,495 + £2,099 VAT = £12,594 gross).
+  // Clean verified basis (+VAT net £10,495 + £2,099 VAT = £12,594 gross, and penny-rounded £9,999.99).
   const cleanPlusVat = verifyDealerKitVatPriceBasis(
     { retailPrice: 10495, cashPrice: 12594, cashVatAmount: 2099, vatStatus: "plus_vat" },
     10495,
@@ -138,6 +140,38 @@ test("net/gross price basis verifier blocks double-VAT traps, DealerKit internal
   );
   assert.equal(cleanPlusVat.ok, true);
   assert.equal(cleanPlusVat.expectedGrossPrice, 12594);
+
+  const pennyRounded = verifyDealerKitVatPriceBasis(
+    { retailPrice: 9999.99, cashPrice: 11999.99, cashVatAmount: 2000.00, vatStatus: "plus_vat" },
+    9999.99,
+    "no_vat",
+  );
+  assert.equal(pennyRounded.ok, true);
+
+  // Penny-level tolerance rejects discrepancies > £0.01 that would have passed under 1% or £5 tolerance.
+  const twoPenceOffGross = verifyDealerKitVatPriceBasis(
+    { retailPrice: 10495, cashPrice: 12594.02, cashVatAmount: 2099, vatStatus: "plus_vat" },
+    10495,
+    "no_vat",
+  );
+  assert.equal(twoPenceOffGross.ok, false);
+  assert.ok(twoPenceOffGross.blockers.some((item) => item.code === "dealerkit_net_gross_mismatch"));
+
+  const fivePenceOffVat = verifyDealerKitVatPriceBasis(
+    { retailPrice: 10495, cashPrice: 12594, cashVatAmount: 2099.05, vatStatus: "plus_vat" },
+    10495,
+    "no_vat",
+  );
+  assert.equal(fivePenceOffVat.ok, false);
+  assert.ok(fivePenceOffVat.blockers.some((item) => item.code === "dealerkit_vat_amount_mismatch"));
+
+  const fiftyPenceOffNoVat = verifyDealerKitVatPriceBasis(
+    { retailPrice: 18495, cashPrice: 18495.50, cashVatAmount: 0, vatStatus: "no_vat" },
+    18495,
+    "plus_vat",
+  );
+  assert.equal(fiftyPenceOffNoVat.ok, false);
+  assert.ok(fiftyPenceOffNoVat.blockers.some((item) => item.code === "dealerkit_net_gross_mismatch"));
 
   // Fail closed when net/gross pricing evidence is missing or invalid.
   const missingCash = verifyDealerKitVatPriceBasis(
@@ -512,14 +546,25 @@ test("applyVatPreview patches VAT fields only, verifies Wix AND public Van Finan
     return {};
   };
 
+  const eventOrder = [];
   const result = await applyVatPreview(input, preview, {
     query,
-    request,
+    request: async (cfg, url, opts) => {
+      eventOrder.push("wix_patch");
+      return request(cfg, url, opts);
+    },
     syncMirror: async (reg, patch) => {
       mirrorCalls.push({ reg, patch });
       return { synced: true, updatedRows: 1 };
     },
-    clearPendingState: async () => ({ cleared: true, updatedRows: 0 }),
+    persistPendingState: async () => {
+      eventOrder.push("persist_pending");
+      return { persisted: true, actionId: "act-pre" };
+    },
+    clearPendingState: async () => {
+      eventOrder.push("clear_pending");
+      return { cleared: true, updatedRows: 1 };
+    },
     publicFetch: mockPublicSiteFetch({
       retail: "£10,495 +VAT",
       vatStatus: "Plus VAT",
@@ -529,6 +574,10 @@ test("applyVatPreview patches VAT fields only, verifies Wix AND public Van Finan
       depositText: "£2,099.00",
     }),
   });
+  // Pending state MUST be persisted BEFORE the first Wix PATCH, and cleared ONLY after live verification.
+  assert.equal(eventOrder[0], "persist_pending");
+  assert.equal(eventOrder[1], "wix_patch");
+  assert.equal(eventOrder.at(-1), "clear_pending");
 
   assert.equal(result.wixVerified, true);
   assert.equal(result.verified, true);
@@ -601,14 +650,191 @@ test("public Van Finance website & calculator verification keeps discrepancy ope
       return { persisted: true, actionId: "act-1" };
     },
   });
-  // Wix is verified, public website is NOT yet verified -> top-level verified must be false AND pending state persisted.
+  // Wix is verified, public website is NOT yet verified -> top-level verified must be false AND pending state persisted before & after.
   assert.equal(applied.wixVerified, true);
   assert.equal(applied.verified, false);
   assert.equal(applied.pendingStatePersisted, true);
-  assert.equal(persistedCalls.length, 1);
+  assert.equal(persistedCalls.length, 2);
   assert.equal(persistedCalls[0].reg, "BW69XHF");
-  assert.equal(persistedCalls[0].pendingState.targetWixVatText, "+VAT");
+  assert.equal(persistedCalls[1].pendingState.targetWixVatText, "+VAT");
   assert.equal(rows.get("VANFINANCE-ALLVANS").data.vat, "+VAT");
+});
+
+test("failing to persist pending verification before Wix mutation blocks the update with zero Wix writes", async () => {
+  const { query, fetchDetail, input } = mockFinanceWixSetup();
+  const preview = await buildVatPreview(input, { query, fetchDetail, configuration: {} });
+  let wixWrites = 0;
+
+  await assert.rejects(
+    applyVatPreview(input, preview, {
+      query,
+      request: async () => { wixWrites += 1; return {}; },
+      persistPendingState: async () => { throw new Error("Supabase unavailable"); },
+    }),
+    (error) => error.status === 503 && error.details?.code === "pending_state_persist_failed",
+  );
+  assert.equal(wixWrites, 0);
+});
+
+test("ordinary stock note edits and workflow resets in vansco-watch-action preserve persisted pending VAT verification", async () => {
+  const initialNotes = encodeVatPendingVerificationInNotes("Initial note", {
+    targetWixVatText: "+VAT",
+    dealerVatStatus: "plus_vat",
+    wixVatRaw: "N/A",
+    retailPrice: 10495,
+    monthlyPrice: 221,
+    error: "Awaiting live site refresh",
+  });
+  const storedRow = {
+    id: "11111111-1111-4111-8111-111111111111",
+    pipeline: "finance",
+    registration: "BW69XHF",
+    workflow_status: "new",
+    match_status: "listed",
+    source_status: "available",
+    notes: initialNotes,
+  };
+  let deleteCalls = 0;
+  const fakeSupabase = {
+    from() {
+      return {
+        select() {
+          const filters = {};
+          const chain = {
+            eq(k, v) { filters[k] = v; return chain; },
+            maybeSingle: async () => {
+              const hit = Object.entries(filters).every(([k, v]) => storedRow[k] === v) ? { ...storedRow } : null;
+              return { data: hit, error: null };
+            },
+          };
+          return chain;
+        },
+        update(patch) {
+          return {
+            eq(_k, id) {
+              if (id === storedRow.id) Object.assign(storedRow, patch);
+              return {
+                select() {
+                  return { single: async () => ({ data: { ...storedRow }, error: null }) };
+                },
+              };
+            },
+          };
+        },
+        delete() { deleteCalls += 1; return { eq() { return this; }, select: async () => ({ data: [], error: null }) }; },
+      };
+    },
+  };
+  const makeRes = () => ({ statusCode: 0, body: null, headers: {}, setHeader() {}, status(c) { this.statusCode = c; return this; }, json(b) { this.body = b; return this; } });
+  const env = { MARKETING_CUSTOMER_DATABASE_API_KEY: "test-key" };
+
+  // 1. Ordinary stock note edit (saving "Spoke with buyer") must preserve pending VAT marker.
+  const editRes = makeRes();
+  await handleVanscoWatchAction({
+    method: "POST",
+    headers: { "x-marketing-customer-database-key": "test-key" },
+    body: {
+      pipeline: "finance",
+      workflowStatus: "ignored",
+      notes: "Spoke with buyer",
+      record: { registration: "BW69XHF", watchActionId: storedRow.id, title: "Ford Transit Connect" },
+    },
+  }, editRes, { environment: env, getSupabase: () => fakeSupabase });
+
+  assert.equal(editRes.statusCode, 200);
+  assert.equal(editRes.body.record.notes, "Spoke with buyer");
+  assert.equal(editRes.body.record.vatPublicVerificationPending.targetWixVatText, "+VAT");
+  assert.match(storedRow.notes, /Spoke with buyer/);
+  assert.match(storedRow.notes, /VAT_PUBLIC_VERIFY_PENDING/);
+
+  // 2. Workflow reset ("new") must NOT delete the row while pending VAT verification is active.
+  const resetRes = makeRes();
+  await handleVanscoWatchAction({
+    method: "POST",
+    headers: { "x-marketing-customer-database-key": "test-key" },
+    body: {
+      pipeline: "finance",
+      workflowStatus: "new",
+      notes: "Re-opened note",
+      record: { registration: "BW69XHF", watchActionId: storedRow.id, title: "Ford Transit Connect" },
+    },
+  }, resetRes, { environment: env, getSupabase: () => fakeSupabase });
+
+  assert.equal(resetRes.statusCode, 200);
+  assert.equal(deleteCalls, 0);
+  assert.equal(resetRes.body.record.notes, "Re-opened note");
+  assert.equal(resetRes.body.record.vatPublicVerificationPending.targetWixVatText, "+VAT");
+  assert.match(storedRow.notes, /VAT_PUBLIC_VERIFY_PENDING/);
+});
+
+test("verify_public performs zero database writes outside production and updates state only in production", async () => {
+  const readyPreview = {
+    registration: "BW69XHF",
+    changedRecords: 0,
+    retailPrice: 10495,
+    monthlyPrice: 221,
+    dealerVatStatus: "plus_vat",
+    wixVatRaw: "+VAT",
+    targetWixVatText: "+VAT",
+    financeAfter: calculateFinanceIllustrationForVat(10495, "plus_vat"),
+    _plan: { vehicle: { title: "Ford Transit Connect" } },
+  };
+
+  for (const env of [{ VERCEL_ENV: "preview" }, { VERCEL_ENV: "development" }, {}]) {
+    for (const verified of [true, false]) {
+      let dbWrites = 0;
+      const result = await runVerifyPublicAction(
+        { registration: "BW69XHF", pipeline: "finance", supplierStockId: "s1" },
+        {
+          environment: env,
+          buildPreview: async () => readyPreview,
+          verifyPublicWebsite: async () => ({ verified, error: verified ? null : "Stale cache" }),
+          clearPendingState: async () => { dbWrites += 1; return { cleared: true }; },
+          persistPendingState: async () => { dbWrites += 1; return { persisted: true }; },
+          logAction: async () => { dbWrites += 1; },
+        },
+      );
+      assert.equal(result.ok, true);
+      assert.equal(result.previewOnly, true);
+      assert.equal(result.writesEnabled, false);
+      assert.equal(result.verified, verified);
+      assert.equal(result.pendingStatePersisted, false);
+      assert.equal(dbWrites, 0, `Expected 0 DB writes in VERCEL_ENV=${env.VERCEL_ENV || "unset"} (verified=${verified})`);
+    }
+  }
+
+  let prodClears = 0;
+  let prodLogs = 0;
+  const prodVerified = await runVerifyPublicAction(
+    { registration: "BW69XHF", pipeline: "finance", supplierStockId: "s1" },
+    {
+      environment: { VERCEL_ENV: "production" },
+      buildPreview: async () => readyPreview,
+      verifyPublicWebsite: async () => ({ verified: true }),
+      clearPendingState: async () => { prodClears += 1; return { cleared: true }; },
+      persistPendingState: async () => { throw new Error("should not persist when verified"); },
+      logAction: async () => { prodLogs += 1; },
+    },
+  );
+  assert.equal(prodVerified.verified, true);
+  assert.equal(prodVerified.previewOnly, false);
+  assert.equal(prodClears, 1);
+  assert.equal(prodLogs, 1);
+
+  let prodPersists = 0;
+  const prodPending = await runVerifyPublicAction(
+    { registration: "BW69XHF", pipeline: "finance", supplierStockId: "s1" },
+    {
+      environment: { VERCEL_ENV: "production" },
+      buildPreview: async () => readyPreview,
+      verifyPublicWebsite: async () => ({ verified: false, error: "Still stale" }),
+      clearPendingState: async () => { throw new Error("should not clear when unverified"); },
+      persistPendingState: async () => { prodPersists += 1; return { persisted: true }; },
+      logAction: async () => { throw new Error("should not log completion when unverified"); },
+    },
+  );
+  assert.equal(prodPending.verified, false);
+  assert.equal(prodPersists, 1);
 });
 
 test("persisted pending public verification in vansco_stock_watch keeps unverified correction open across Stock Watch refresh", async () => {
@@ -754,15 +980,26 @@ test("timed-out Wix PATCH that actually committed is detected, rolled back, and 
     return {};
   };
 
+  let clearCalls = 0;
+  let persistCalls = 0;
   let caught = null;
   try {
-    await applyVatPreview(input, preview, { query, request, syncMirror: async () => ({ synced: true }) });
+    await applyVatPreview(input, preview, {
+      query,
+      request,
+      syncMirror: async () => ({ synced: true }),
+      persistPendingState: async () => { persistCalls += 1; return { persisted: true }; },
+      clearPendingState: async () => { clearCalls += 1; return { cleared: true }; },
+    });
   } catch (error) {
     caught = error;
   }
   assert.ok(caught);
   assert.equal(caught.status, 502);
   assert.equal(caught.details.rollbackFullyVerified, true);
+  assert.equal(caught.details.pendingStatePreserved, true);
+  assert.equal(clearCalls, 0);
+  assert.ok(persistCalls >= 1);
   const detailRollback = caught.details.rollback.find((item) => item.collectionId === "VANFINANCEPAGES");
   assert.equal(detailRollback.outcome, "timed_out_commit_reverted_and_verified");
   assert.equal(detailRollback.restored, true);
@@ -794,13 +1031,20 @@ test("rollback never silently overwrites a concurrent external edit made during 
 
   let caught = null;
   try {
-    await applyVatPreview(input, preview, { query, request, syncMirror: async () => ({ synced: true }) });
+    await applyVatPreview(input, preview, {
+      query,
+      request,
+      syncMirror: async () => ({ synced: true }),
+      persistPendingState: async () => ({ persisted: true }),
+      clearPendingState: async () => { throw new Error("must not clear pending state on failure"); },
+    });
   } catch (error) {
     caught = error;
   }
   assert.ok(caught);
   assert.equal(caught.status, 502);
   assert.equal(caught.details.rollbackFullyVerified, false);
+  assert.equal(caught.details.pendingStatePreserved, true);
 
   const masterRollback = caught.details.rollback.find((item) => item.collectionId === "VANFINANCE-ALLVANS");
   const crewRollback = caught.details.rollback.find((item) => item.collectionId === "FINANCE-CREWVANS");

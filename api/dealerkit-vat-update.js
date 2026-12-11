@@ -737,6 +737,46 @@ export async function applyVatPreview(input, preview, dependencies = {}) {
   }
   const query = dependencies.query || queryControlledRegistrationItems;
   const write = dependencies.request || controlledWixRequest;
+  const persistPending = dependencies.persistPendingState
+    || ((reg, vehicle, state) => persistPendingVatPublicVerification(reg, vehicle, state));
+  const clearPending = dependencies.clearPendingState
+    || ((reg) => clearPendingVatPublicVerification(reg));
+
+  // Persist pending verification state BEFORE any Wix mutation.
+  // If persistence fails, block the update completely so an unverified correction
+  // can never be silently dropped across failures or Stock Watch refreshes.
+  const initialPendingState = {
+    targetWixVatText,
+    dealerVatStatus: preview._plan.dealerVatStatus,
+    wixVatRaw: preview.wixVatRaw || "",
+    retailPrice: masterRetail,
+    monthlyPrice,
+    traceId: clean(input.traceId, 120),
+    updatedAt: new Date().toISOString(),
+    observedApiRetail: null,
+    observedApiVatStatus: null,
+    observedDepositHelp: null,
+    error: "Finance Vans VAT update started; awaiting live Wix and public website verification.",
+  };
+
+  let preWritePersistResult = null;
+  try {
+    preWritePersistResult = await persistPending(input.registration, preview._plan.vehicle, initialPendingState);
+  } catch (persistError) {
+    throw new VatUpdateError(
+      503,
+      "Could not persist pending public verification state before updating Wix. Nothing was changed.",
+      { code: "pending_state_persist_failed", cause: clean(persistError?.message || persistError, 500) },
+    );
+  }
+  if (!preWritePersistResult?.persisted) {
+    throw new VatUpdateError(
+      503,
+      "Could not confirm persisted pending verification state before updating Wix. Nothing was changed.",
+      { code: "pending_state_persist_failed" },
+    );
+  }
+
   const attempted = [];
 
   try {
@@ -795,12 +835,7 @@ export async function applyVatPreview(input, preview, dependencies = {}) {
     const pendingPublicVerification = verified
       ? null
       : {
-        targetWixVatText,
-        dealerVatStatus: preview._plan.dealerVatStatus,
-        wixVatRaw: preview.wixVatRaw || "",
-        retailPrice: masterRetail,
-        monthlyPrice,
-        traceId: clean(input.traceId, 120),
+        ...initialPendingState,
         updatedAt: new Date().toISOString(),
         observedApiRetail: publicWebsiteVerification?.observedApiRetail || null,
         observedApiVatStatus: publicWebsiteVerification?.observedApiVatStatus || null,
@@ -808,19 +843,15 @@ export async function applyVatPreview(input, preview, dependencies = {}) {
         error: publicWebsiteVerification?.error || "Public Van Finance Company website/calculator has not yet confirmed the updated VAT treatment.",
       };
 
-    let pendingStatePersisted = false;
+    let pendingStatePersisted = true;
     let pendingStateError = "";
     try {
       if (verified) {
-        const cleared = dependencies.clearPendingState
-          ? await dependencies.clearPendingState(input.registration)
-          : await clearPendingVatPublicVerification(input.registration);
-        pendingStatePersisted = Boolean(cleared?.cleared);
+        await clearPending(input.registration);
       } else {
-        const saved = dependencies.persistPendingState
-          ? await dependencies.persistPendingState(input.registration, preview._plan.vehicle, pendingPublicVerification)
-          : await persistPendingVatPublicVerification(input.registration, preview._plan.vehicle, pendingPublicVerification);
-        pendingStatePersisted = Boolean(saved?.persisted);
+        // Refresh persisted pending state with observed public-site diagnostics;
+        // even if this refresh fails, the pre-write persisted marker remains safely stored.
+        await persistPending(input.registration, preview._plan.vehicle, pendingPublicVerification);
       }
     } catch (error) {
       pendingStateError = clean(error?.message || error, 500);
@@ -845,14 +876,122 @@ export async function applyVatPreview(input, preview, dependencies = {}) {
       rollback.push(await safeRollbackTarget(config, input.registration, entry, { query, write }));
     }
     const rollbackFullyVerified = rollback.every((item) => item.restored === true);
+    // Preserve pending verification state through failures (never clear on error or rollback).
+    try {
+      await persistPending(input.registration, preview._plan.vehicle, {
+        ...initialPendingState,
+        updatedAt: new Date().toISOString(),
+        error: rollbackFullyVerified
+          ? `VAT update did not complete (${clean(error?.message, 180)}). Wix rollback verified; review before retrying.`
+          : `VAT update did not complete and rollback requires manual Wix verification (${clean(error?.message, 160)}).`,
+      });
+    } catch {
+      // Pre-write pending state is already persisted in vansco_stock_watch.
+    }
     throw new VatUpdateError(
       502,
       rollbackFullyVerified
         ? "VAT update did not complete and all affected Wix records were verified back in their original state. The discrepancy remains open."
         : "VAT update did not complete and one or more Wix records could not be verified as restored (or had concurrent edits). Review Wix manually before retrying.",
-      { cause: clean(error?.message, 1000), rollback, rollbackFullyVerified },
+      { cause: clean(error?.message, 1000), rollback, rollbackFullyVerified, pendingStatePreserved: true },
     );
   }
+}
+
+export async function runVerifyPublicAction(input, dependencies = {}) {
+  const environment = dependencies.environment || process.env;
+  const allowDbWrites = isVatWriteEnvironmentAllowed(environment);
+  const startedAt = dependencies.startedAt || new Date();
+  const buildPreview = dependencies.buildPreview || buildVatPreview;
+  const verifyPublic = dependencies.verifyPublicWebsite || verifyPublicWebsiteVat;
+  const clearPending = dependencies.clearPendingState || ((reg) => clearPendingVatPublicVerification(reg));
+  const persistPending = dependencies.persistPendingState
+    || ((reg, vehicle, state) => persistPendingVatPublicVerification(reg, vehicle, state));
+  const logAction = dependencies.logAction || writeStockWatchActionLog;
+
+  const preview = await buildPreview(input);
+  if (preview.changedRecords > 0) {
+    return {
+      ok: true,
+      wixVerified: false,
+      verified: false,
+      previewOnly: !allowDbWrites,
+      writesEnabled: allowDbWrites,
+      registration: input.registration,
+      targetWixVatText: preview.targetWixVatText,
+      message: "Published Wix collections do not yet match DealerKit VAT status.",
+      publicWebsiteVerification: null,
+      pendingStatePersisted: false,
+    };
+  }
+
+  const publicWebsiteVerification = await verifyPublic({
+    registration: input.registration,
+    retailPrice: preview.retailPrice,
+    targetWixVatText: preview.targetWixVatText,
+    monthlyPrice: preview.monthlyPrice,
+    expectedFinanceAfter: preview.financeAfter,
+    retryDelayMs: 0,
+  });
+  const verified = Boolean(publicWebsiteVerification?.verified);
+  const pendingPublicVerification = verified
+    ? null
+    : {
+      targetWixVatText: preview.targetWixVatText,
+      dealerVatStatus: preview.dealerVatStatus,
+      wixVatRaw: preview.wixVatRaw || "",
+      retailPrice: preview.retailPrice,
+      monthlyPrice: preview.monthlyPrice,
+      updatedAt: new Date().toISOString(),
+      observedApiRetail: publicWebsiteVerification?.observedApiRetail || null,
+      observedApiVatStatus: publicWebsiteVerification?.observedApiVatStatus || null,
+      observedDepositHelp: publicWebsiteVerification?.observedDepositHelp || null,
+      error: publicWebsiteVerification?.error || "Public Van Finance Company website/calculator has not yet confirmed the updated VAT treatment.",
+    };
+
+  let pendingStatePersisted = false;
+  // Never perform any database writes outside production.
+  if (allowDbWrites) {
+    try {
+      if (verified) {
+        const cleared = await clearPending(input.registration);
+        pendingStatePersisted = Boolean(cleared?.cleared);
+        await logAction({
+          traceId: createStockWatchTraceId(),
+          pipeline: "finance",
+          action: "vat_public_verify",
+          registration: input.registration,
+          authority: "Van Finance Company public website & calculator",
+          status: "completed",
+          startedAt,
+          matchedRecords: 1,
+          changedRecords: 0,
+          failureCount: 0,
+          result: { targetWixVatText: preview.targetWixVatText, verified: true, publicWebsiteVerification },
+        });
+      } else {
+        const saved = await persistPending(input.registration, preview._plan?.vehicle, pendingPublicVerification);
+        pendingStatePersisted = Boolean(saved?.persisted);
+      }
+    } catch (persistError) {
+      console.warn("VAT PENDING STATE UPDATE FAILED", { registration: input.registration, message: clean(persistError?.message || persistError, 500) });
+    }
+  }
+
+  return {
+    ok: true,
+    wixVerified: true,
+    verified,
+    previewOnly: !allowDbWrites,
+    writesEnabled: allowDbWrites,
+    registration: input.registration,
+    targetWixVatText: preview.targetWixVatText,
+    retailPrice: preview.retailPrice,
+    monthlyPrice: preview.monthlyPrice,
+    publicWebsiteVerification,
+    pendingPublicVerification,
+    pendingStatePersisted,
+  };
 }
 
 function publicPreview(preview, environment = process.env) {
@@ -883,77 +1022,7 @@ export default async function handler(request, response) {
     }
 
     if (action === "verify_public") {
-      const preview = await buildVatPreview(input);
-      if (preview.changedRecords > 0) {
-        return response.status(200).json({
-          ok: true,
-          wixVerified: false,
-          verified: false,
-          registration: input.registration,
-          targetWixVatText: preview.targetWixVatText,
-          message: "Published Wix collections do not yet match DealerKit VAT status.",
-          publicWebsiteVerification: null,
-        });
-      }
-      const publicWebsiteVerification = await verifyPublicWebsiteVat({
-        registration: input.registration,
-        retailPrice: preview.retailPrice,
-        targetWixVatText: preview.targetWixVatText,
-        monthlyPrice: preview.monthlyPrice,
-        expectedFinanceAfter: preview.financeAfter,
-        retryDelayMs: 0,
-      });
-      const verified = Boolean(publicWebsiteVerification.verified);
-      let pendingPublicVerification = null;
-      let pendingStatePersisted = false;
-      try {
-        if (verified) {
-          const cleared = await clearPendingVatPublicVerification(input.registration);
-          pendingStatePersisted = Boolean(cleared?.cleared);
-          await writeStockWatchActionLog({
-            traceId: createStockWatchTraceId(),
-            pipeline: "finance",
-            action: "vat_public_verify",
-            registration: input.registration,
-            authority: "Van Finance Company public website & calculator",
-            status: "completed",
-            startedAt,
-            matchedRecords: 1,
-            changedRecords: 0,
-            failureCount: 0,
-            result: { targetWixVatText: preview.targetWixVatText, verified: true, publicWebsiteVerification },
-          });
-        } else {
-          pendingPublicVerification = {
-            targetWixVatText: preview.targetWixVatText,
-            dealerVatStatus: preview.dealerVatStatus,
-            wixVatRaw: preview.wixVatRaw || "",
-            retailPrice: preview.retailPrice,
-            monthlyPrice: preview.monthlyPrice,
-            updatedAt: new Date().toISOString(),
-            observedApiRetail: publicWebsiteVerification?.observedApiRetail || null,
-            observedApiVatStatus: publicWebsiteVerification?.observedApiVatStatus || null,
-            observedDepositHelp: publicWebsiteVerification?.observedDepositHelp || null,
-            error: publicWebsiteVerification?.error || "Public Van Finance Company website/calculator has not yet confirmed the updated VAT treatment.",
-          };
-          const saved = await persistPendingVatPublicVerification(input.registration, preview._plan.vehicle, pendingPublicVerification);
-          pendingStatePersisted = Boolean(saved?.persisted);
-        }
-      } catch (persistError) {
-        console.warn("VAT PENDING STATE UPDATE FAILED", { registration: input.registration, message: clean(persistError?.message || persistError, 500) });
-      }
-      return response.status(200).json({
-        ok: true,
-        wixVerified: true,
-        verified,
-        registration: input.registration,
-        targetWixVatText: preview.targetWixVatText,
-        retailPrice: preview.retailPrice,
-        monthlyPrice: preview.monthlyPrice,
-        publicWebsiteVerification,
-        pendingPublicVerification,
-        pendingStatePersisted,
-      });
+      return response.status(200).json(await runVerifyPublicAction(input, { startedAt }));
     }
 
     if (action === "apply") {
