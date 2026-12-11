@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { buildMarketingAccessHeaders } from "../services/marketingAccess.js";
 
 const HOLD_APPROVAL_DECISION = "reconcile_vat_with_verified_dealerkit_basis";
@@ -45,9 +45,13 @@ export default function StockWatchVatCard({ record, onApplied }) {
   const [preview, setPreview] = useState(null);
   const [typedReg, setTypedReg] = useState("");
   const [holdConfirmed, setHoldConfirmed] = useState(false);
-  const [pendingPublicVerify, setPendingPublicVerify] = useState(null);
+  const [pendingPublicVerify, setPendingPublicVerify] = useState(record.pendingPublicVerification || null);
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
+
+  useEffect(() => {
+    setPendingPublicVerify(record.pendingPublicVerification || null);
+  }, [record.registration, record.pendingPublicVerification]);
 
   async function requestVat(action, options = {}) {
     setBusy(action);
@@ -82,15 +86,17 @@ export default function StockWatchVatCard({ record, onApplied }) {
         setSuccess(
           `Verified live on Wix and Van Finance Company website (${payload.targetWixVatText}). Refreshing Stock Watch...`,
         );
-        if (onApplied) await onApplied();
+        if (onApplied) await onApplied(record.registration, payload);
         return;
       }
 
       if (payload.wixVerified === true) {
-        setPreview(null);
-        setPendingPublicVerify(payload.publicWebsiteVerification || {
+        const pendingState = payload.pendingPublicVerification || payload.publicWebsiteVerification || {
           error: "Public Van Finance Company website/calculator has not yet confirmed the change.",
-        });
+        };
+        setPreview(null);
+        setPendingPublicVerify(pendingState);
+        if (onApplied) await onApplied(record.registration, { ...payload, pendingPublicVerification: pendingState });
         return;
       }
 
@@ -142,6 +148,14 @@ export default function StockWatchVatCard({ record, onApplied }) {
               style={{ background: "#fef2f2", color: "#991b1b", border: "1px solid #fecaca" }}
             >
               Advertised without + VAT
+            </span>
+          ) : null}
+          {pendingPublicVerify ? (
+            <span
+              className="status-pill"
+              style={{ background: "#fffbeb", color: "#92400e", border: "1px solid #fde68a" }}
+            >
+              Awaiting live website verification
             </span>
           ) : null}
           {record.doubleVatRisk ? (

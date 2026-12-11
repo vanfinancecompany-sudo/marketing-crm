@@ -118,10 +118,42 @@ replaceOnce(
   "Finance-only explanatory note",
 );
 
+// Keep in-memory Finance VAT pending verification synchronized with persisted stock action records.
+replaceOnce(
+  '  function handleRecordSaved(originalRecord, actionRecord) {',
+  `  async function handleVatUpdateState(registration, payload) {
+    const normalized = normalizeWatchRegistration(registration);
+    if (!normalized) return;
+    const nextPending = payload?.verified === true ? null : (payload?.pendingPublicVerification || null);
+    setRecordsByPipeline((prev) => ({
+      ...prev,
+      finance: (prev.finance || []).map((item) => (
+        normalizeWatchRegistration(item.registration) === normalized
+          ? { ...item, vatPublicVerificationPending: nextPending }
+          : item
+      )),
+    }));
+    const session = sessionCacheRef.current?.peek?.();
+    if (session?.lanes?.finance?.records) {
+      session.lanes.finance.records = session.lanes.finance.records.map((item) => (
+        normalizeWatchRegistration(item.registration) === normalized
+          ? { ...item, vatPublicVerificationPending: nextPending }
+          : item
+      ));
+    }
+    if (payload?.verified === true) {
+      await handleReloadComparison();
+    }
+  }
+
+  function handleRecordSaved(originalRecord, actionRecord) {`,
+  "VAT verification state sync handler",
+);
+
 // Render StockWatchVatCard for vat_discrepancy records.
 replaceOnce(
   'record.displayStatus === "mileage_difference" ? <StockWatchMileageCard key={record.id} record={record} onApplied={handleReloadComparison} /> : ',
-  'record.displayStatus === "vat_discrepancy" ? <StockWatchVatCard key={record.id} record={record} onApplied={handleReloadComparison} /> : record.displayStatus === "mileage_difference" ? <StockWatchMileageCard key={record.id} record={record} onApplied={handleReloadComparison} /> : ',
+  'record.displayStatus === "vat_discrepancy" ? <StockWatchVatCard key={record.id} record={record} onApplied={handleVatUpdateState} /> : record.displayStatus === "mileage_difference" ? <StockWatchMileageCard key={record.id} record={record} onApplied={handleReloadComparison} /> : ',
   "VAT discrepancy card rendering",
 );
 

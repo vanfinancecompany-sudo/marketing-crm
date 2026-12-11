@@ -16,6 +16,10 @@ import {
   dealerKitVehicleBelongsToPipeline,
   summariseDealerKitSegments,
 } from "../lib/dealerKitVehicleSegmentation.js";
+import {
+  parseVatPendingVerification,
+  stripVatPendingVerificationMarker,
+} from "../lib/dealerKitVatWatch.js";
 
 const API_KEY_HEADER = "x-marketing-customer-database-key";
 const RECENT_SOURCE_STATE_DAYS = 14;
@@ -288,6 +292,8 @@ export function vehicleRecord(vehicle, action = null) {
     imageCount: Math.max(0, Number(vehicle.imageCount || vehicle.images?.length || 0)),
     advertisedPrice: Number.isFinite(Number(vehicle.retailPrice)) ? Number(vehicle.retailPrice) : null,
     advertisedPriceText: Number.isFinite(Number(vehicle.retailPrice)) ? `£${Number(vehicle.retailPrice).toLocaleString("en-GB", { maximumFractionDigits: 2 })}` : "",
+    cashPrice: vehicle.cashPrice === null || vehicle.cashPrice === undefined || vehicle.cashPrice === "" ? null : Number.isFinite(Number(vehicle.cashPrice)) ? Number(vehicle.cashPrice) : null,
+    cashVatAmount: vehicle.cashVatAmount === null || vehicle.cashVatAmount === undefined || vehicle.cashVatAmount === "" ? null : Number.isFinite(Number(vehicle.cashVatAmount)) ? Number(vehicle.cashVatAmount) : null,
     vatStatus: clean(vehicle.vatStatus, 50) || "unknown",
     sourceVatStatus: clean(vehicle.sourceVatStatus, 100) || null,
     sourceStatus: workflowSourceStatus(vehicle),
@@ -307,7 +313,8 @@ export function vehicleRecord(vehicle, action = null) {
     workflowStatus,
     workflow_status: workflowStatus,
     watchActionId: clean(action?.id || action?.watchActionId, 100),
-    notes: action?.notes ?? "",
+    notes: stripVatPendingVerificationMarker(action?.notes ?? ""),
+    vatPublicVerificationPending: parseVatPendingVerification(action?.notes ?? ""),
     actionMatched: Boolean(action),
     make: clean(vehicle.make, 200),
     model: clean(vehicle.model, 300),

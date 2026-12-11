@@ -6,7 +6,12 @@ import {
   queryControlledRegistrationItems,
 } from "./_dealerkit-controlled-publish-state.js";
 import { wixItemPublishStatus } from "../lib/dealerKitControlledPublishPlan.js";
-import { getSupabaseServiceAdmin, normalizeRegistration } from "./_vansco-cache-utils.js";
+import {
+  WATCH_TABLE,
+  cacheRowToActionPayload,
+  getSupabaseServiceAdmin,
+  normalizeRegistration,
+} from "./_vansco-cache-utils.js";
 import { writeStockWatchActionLog, createStockWatchTraceId } from "./_stock-watch-action-log.js";
 import { formatRetailPrice, normalizeFinanceRegistration } from "../lib/vanscoWixPrice.js";
 import { cashPriceNumber } from "../lib/vfcFinancePriceMatrix.mjs";
@@ -19,9 +24,11 @@ import {
   calculateFinanceIllustrationForVat,
   classifyDealerKitVat,
   classifyPublishedFinanceVat,
+  encodeVatPendingVerificationInNotes,
   formatDealerKitVatLabel,
   formatPublishedVatLabel,
   isHighRiskUnderstatedVat,
+  stripVatPendingVerificationMarker,
   targetWixVatTextForDealerKit,
   verifyDealerKitVatPriceBasis,
 } from "../lib/dealerKitVatWatch.js";
@@ -532,6 +539,85 @@ function rowMatchesRegistration(title, targetReg) {
   return Boolean(match && normalizeRegistration(match[1]) === targetReg);
 }
 
+export async function persistPendingVatPublicVerification(
+  registration,
+  vehicle = {},
+  pendingState = {},
+  { getSupabase = getSupabaseServiceAdmin } = {},
+) {
+  const reg = normalizeRegistration(registration);
+  if (!reg) return { persisted: false, actionId: null };
+  const supabase = getSupabase();
+  const { data: existing, error: readError } = await supabase
+    .from(WATCH_TABLE)
+    .select("id,notes,workflow_status,match_status,source_status")
+    .eq("pipeline", "finance")
+    .eq("registration", reg)
+    .limit(1)
+    .maybeSingle();
+  if (readError) throw new Error(readError.message || "Could not read Finance Stock Watch action record.");
+
+  const nextNotes = encodeVatPendingVerificationInNotes(existing?.notes || "", pendingState);
+  const now = new Date().toISOString();
+
+  if (existing?.id) {
+    const { error: updateError } = await supabase
+      .from(WATCH_TABLE)
+      .update({ notes: nextNotes, updated_at: now })
+      .eq("id", existing.id);
+    if (updateError) throw new Error(updateError.message || "Could not persist pending public VAT verification.");
+    return { persisted: true, actionId: existing.id, mode: "updated" };
+  }
+
+  const insertPayload = cacheRowToActionPayload("finance", {
+    registration: reg,
+    title: vehicle?.title || reg,
+    stockUrl: vehicle?.sourceUrl || vehicle?.stockUrl || "",
+    imageUrl: vehicle?.primaryImage?.url || vehicle?.imageUrl || "",
+    price: pendingState?.retailPrice != null ? String(pendingState.retailPrice) : "",
+    sourceStatus: "available",
+    matchStatus: "listed",
+  }, "new", nextNotes);
+  insertPayload.source_status = "available";
+  insertPayload.match_status = "listed";
+
+  const { data: inserted, error: insertError } = await supabase
+    .from(WATCH_TABLE)
+    .insert(insertPayload)
+    .select("id")
+    .limit(1)
+    .maybeSingle();
+  if (insertError) throw new Error(insertError.message || "Could not create Finance Stock Watch action record for pending VAT verification.");
+  return { persisted: true, actionId: inserted?.id || null, mode: "inserted" };
+}
+
+export async function clearPendingVatPublicVerification(registration, { getSupabase = getSupabaseServiceAdmin } = {}) {
+  const reg = normalizeRegistration(registration);
+  if (!reg) return { cleared: false, updatedRows: 0 };
+  const supabase = getSupabase();
+  const { data: rows, error: readError } = await supabase
+    .from(WATCH_TABLE)
+    .select("id,notes")
+    .eq("pipeline", "finance")
+    .eq("registration", reg)
+    .limit(10);
+  if (readError) throw new Error(readError.message || "Could not read Finance Stock Watch action record.");
+
+  let updatedRows = 0;
+  const now = new Date().toISOString();
+  for (const row of rows || []) {
+    const cleaned = stripVatPendingVerificationMarker(row?.notes || "");
+    if (cleaned === String(row?.notes ?? "").trim()) continue;
+    const { error: updateError } = await supabase
+      .from(WATCH_TABLE)
+      .update({ notes: cleaned, updated_at: now })
+      .eq("id", row.id);
+    if (updateError) throw new Error(updateError.message || "Could not clear pending public VAT verification.");
+    updatedRows += 1;
+  }
+  return { cleared: true, updatedRows };
+}
+
 export async function syncFinanceMirrorVat(registration, { vat, salePrice }, { getSupabase = getSupabaseServiceAdmin } = {}) {
   const reg = normalizeRegistration(registration);
   if (!reg || !vat) return { synced: false, updatedRows: 0 };
@@ -705,13 +791,51 @@ export async function applyVatPreview(input, preview, dependencies = {}) {
         fetchImplementation: dependencies.publicFetch || fetch,
       });
 
+    const verified = Boolean(publicWebsiteVerification?.verified === true);
+    const pendingPublicVerification = verified
+      ? null
+      : {
+        targetWixVatText,
+        dealerVatStatus: preview._plan.dealerVatStatus,
+        wixVatRaw: preview.wixVatRaw || "",
+        retailPrice: masterRetail,
+        monthlyPrice,
+        traceId: clean(input.traceId, 120),
+        updatedAt: new Date().toISOString(),
+        observedApiRetail: publicWebsiteVerification?.observedApiRetail || null,
+        observedApiVatStatus: publicWebsiteVerification?.observedApiVatStatus || null,
+        observedDepositHelp: publicWebsiteVerification?.observedDepositHelp || null,
+        error: publicWebsiteVerification?.error || "Public Van Finance Company website/calculator has not yet confirmed the updated VAT treatment.",
+      };
+
+    let pendingStatePersisted = false;
+    let pendingStateError = "";
+    try {
+      if (verified) {
+        const cleared = dependencies.clearPendingState
+          ? await dependencies.clearPendingState(input.registration)
+          : await clearPendingVatPublicVerification(input.registration);
+        pendingStatePersisted = Boolean(cleared?.cleared);
+      } else {
+        const saved = dependencies.persistPendingState
+          ? await dependencies.persistPendingState(input.registration, preview._plan.vehicle, pendingPublicVerification)
+          : await persistPendingVatPublicVerification(input.registration, preview._plan.vehicle, pendingPublicVerification);
+        pendingStatePersisted = Boolean(saved?.persisted);
+      }
+    } catch (error) {
+      pendingStateError = clean(error?.message || error, 500);
+    }
+
     return {
       wixVerified: true,
-      verified: Boolean(publicWebsiteVerification?.verified === true),
+      verified,
       changedRecords: attempted.length,
       collections: attempted.map(({ target }) => target.collectionId),
       verifiedLive,
       publicWebsiteVerification,
+      pendingPublicVerification,
+      pendingStatePersisted,
+      pendingStateError: pendingStateError || null,
       crmMirrorSynced,
       crmMirrorError: crmMirrorError || null,
     };
@@ -779,15 +903,56 @@ export default async function handler(request, response) {
         expectedFinanceAfter: preview.financeAfter,
         retryDelayMs: 0,
       });
+      const verified = Boolean(publicWebsiteVerification.verified);
+      let pendingPublicVerification = null;
+      let pendingStatePersisted = false;
+      try {
+        if (verified) {
+          const cleared = await clearPendingVatPublicVerification(input.registration);
+          pendingStatePersisted = Boolean(cleared?.cleared);
+          await writeStockWatchActionLog({
+            traceId: createStockWatchTraceId(),
+            pipeline: "finance",
+            action: "vat_public_verify",
+            registration: input.registration,
+            authority: "Van Finance Company public website & calculator",
+            status: "completed",
+            startedAt,
+            matchedRecords: 1,
+            changedRecords: 0,
+            failureCount: 0,
+            result: { targetWixVatText: preview.targetWixVatText, verified: true, publicWebsiteVerification },
+          });
+        } else {
+          pendingPublicVerification = {
+            targetWixVatText: preview.targetWixVatText,
+            dealerVatStatus: preview.dealerVatStatus,
+            wixVatRaw: preview.wixVatRaw || "",
+            retailPrice: preview.retailPrice,
+            monthlyPrice: preview.monthlyPrice,
+            updatedAt: new Date().toISOString(),
+            observedApiRetail: publicWebsiteVerification?.observedApiRetail || null,
+            observedApiVatStatus: publicWebsiteVerification?.observedApiVatStatus || null,
+            observedDepositHelp: publicWebsiteVerification?.observedDepositHelp || null,
+            error: publicWebsiteVerification?.error || "Public Van Finance Company website/calculator has not yet confirmed the updated VAT treatment.",
+          };
+          const saved = await persistPendingVatPublicVerification(input.registration, preview._plan.vehicle, pendingPublicVerification);
+          pendingStatePersisted = Boolean(saved?.persisted);
+        }
+      } catch (persistError) {
+        console.warn("VAT PENDING STATE UPDATE FAILED", { registration: input.registration, message: clean(persistError?.message || persistError, 500) });
+      }
       return response.status(200).json({
         ok: true,
         wixVerified: true,
-        verified: Boolean(publicWebsiteVerification.verified),
+        verified,
         registration: input.registration,
         targetWixVatText: preview.targetWixVatText,
         retailPrice: preview.retailPrice,
         monthlyPrice: preview.monthlyPrice,
         publicWebsiteVerification,
+        pendingPublicVerification,
+        pendingStatePersisted,
       });
     }
 
@@ -863,7 +1028,7 @@ export default async function handler(request, response) {
       },
     });
 
-    const result = await applyVatPreview(input, preview);
+    const result = await applyVatPreview({ ...input, traceId }, preview);
     await writeStockWatchActionLog({
       traceId,
       pipeline: "finance",

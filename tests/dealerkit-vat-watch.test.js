@@ -10,17 +10,23 @@ import {
   calculateFinanceIllustrationForVat,
   classifyDealerKitVat,
   classifyPublishedFinanceVat,
+  encodeVatPendingVerificationInNotes,
   isFinanceVatDiscrepancy,
+  parseVatPendingVerification,
+  stripVatPendingVerificationMarker,
   verifyDealerKitVatPriceBasis,
 } from "../lib/dealerKitVatWatch.js";
 import handler, {
   applyVatPreview,
   buildVatPreview,
+  clearPendingVatPublicVerification,
   isVatWriteEnvironmentAllowed,
+  persistPendingVatPublicVerification,
   syncFinanceMirrorVat,
   verifyHeldVatReview,
   verifyPublicWebsiteVat,
 } from "../api/dealerkit-vat-update.js";
+import { vehicleRecord } from "../api/dealerkit-stock-watch-list.js";
 import { buildStockWatchMonitorIssues } from "../api/_stock-watch-monitor.js";
 
 function mockPublicSiteFetch({ retail = "£10,495 +VAT", vatStatus = "Plus VAT", monthly = "£221", plusVat = true, cashText = "£12,594.00", depositText = "£2,099.00" } = {}) {
@@ -132,6 +138,52 @@ test("net/gross price basis verifier blocks double-VAT traps, DealerKit internal
   );
   assert.equal(cleanPlusVat.ok, true);
   assert.equal(cleanPlusVat.expectedGrossPrice, 12594);
+
+  // Fail closed when net/gross pricing evidence is missing or invalid.
+  const missingCash = verifyDealerKitVatPriceBasis(
+    { retailPrice: 10495, cashPrice: null, cashVatAmount: null, vatStatus: "plus_vat" },
+    10495,
+    "no_vat",
+  );
+  assert.equal(missingCash.ok, false);
+  assert.ok(missingCash.blockers.some((item) => item.code === "dealerkit_net_gross_evidence_missing"));
+  assert.ok(missingCash.blockers.some((item) => item.code === "dealerkit_vat_amount_missing"));
+
+  const missingVatOnPlus = verifyDealerKitVatPriceBasis(
+    { retailPrice: 10495, cashPrice: 12594, cashVatAmount: null, vatStatus: "plus_vat" },
+    10495,
+    "no_vat",
+  );
+  assert.equal(missingVatOnPlus.ok, false);
+  assert.ok(missingVatOnPlus.blockers.some((item) => item.code === "dealerkit_vat_amount_missing"));
+
+  const missingCashOnNoVat = verifyDealerKitVatPriceBasis(
+    { retailPrice: 18495, vatStatus: "no_vat" },
+    18495,
+    "plus_vat",
+  );
+  assert.equal(missingCashOnNoVat.ok, false);
+  assert.ok(missingCashOnNoVat.blockers.some((item) => item.code === "dealerkit_net_gross_evidence_missing"));
+
+  for (const invalidCash of [0, -100, "TBC", NaN, false]) {
+    const res = verifyDealerKitVatPriceBasis(
+      { retailPrice: 10495, cashPrice: invalidCash, cashVatAmount: 2099, vatStatus: "plus_vat" },
+      10495,
+      "no_vat",
+    );
+    assert.equal(res.ok, false, `Expected fail-closed for cashPrice=${String(invalidCash)}`);
+    assert.ok(res.blockers.some((item) => item.code === "dealerkit_cash_price_invalid"));
+  }
+
+  for (const invalidVat of [-50, "unknown", NaN, true]) {
+    const res = verifyDealerKitVatPriceBasis(
+      { retailPrice: 10495, cashPrice: 12594, cashVatAmount: invalidVat, vatStatus: "plus_vat" },
+      10495,
+      "no_vat",
+    );
+    assert.equal(res.ok, false, `Expected fail-closed for cashVatAmount=${String(invalidVat)}`);
+    assert.ok(res.blockers.some((item) => item.code === "dealerkit_vat_amount_invalid"));
+  }
 });
 
 test("BW69XHF investigation example: detects mismatches across +VAT, No VAT, and VAT included and reconciles cleanly", () => {
@@ -467,6 +519,7 @@ test("applyVatPreview patches VAT fields only, verifies Wix AND public Van Finan
       mirrorCalls.push({ reg, patch });
       return { synced: true, updatedRows: 1 };
     },
+    clearPendingState: async () => ({ cleared: true, updatedRows: 0 }),
     publicFetch: mockPublicSiteFetch({
       retail: "£10,495 +VAT",
       vatStatus: "Plus VAT",
@@ -537,16 +590,149 @@ test("public Van Finance website & calculator verification keeps discrepancy ope
     }
     return {};
   };
+  const persistedCalls = [];
   const applied = await applyVatPreview(input, preview, {
     query,
     request,
     syncMirror: async () => ({ synced: true, updatedRows: 1 }),
     verifyPublicWebsite: async () => staleCheck,
+    persistPendingState: async (reg, vehicle, pendingState) => {
+      persistedCalls.push({ reg, vehicle, pendingState });
+      return { persisted: true, actionId: "act-1" };
+    },
   });
-  // Wix is verified, public website is NOT yet verified -> top-level verified must be false (discrepancy stays open).
+  // Wix is verified, public website is NOT yet verified -> top-level verified must be false AND pending state persisted.
   assert.equal(applied.wixVerified, true);
   assert.equal(applied.verified, false);
+  assert.equal(applied.pendingStatePersisted, true);
+  assert.equal(persistedCalls.length, 1);
+  assert.equal(persistedCalls[0].reg, "BW69XHF");
+  assert.equal(persistedCalls[0].pendingState.targetWixVatText, "+VAT");
   assert.equal(rows.get("VANFINANCE-ALLVANS").data.vat, "+VAT");
+});
+
+test("persisted pending public verification in vansco_stock_watch keeps unverified correction open across Stock Watch refresh", async () => {
+  // 1. Notes marker round-trip preserves existing human notes.
+  const encoded = encodeVatPendingVerificationInNotes("Checked with Stuart", {
+    targetWixVatText: "+VAT",
+    dealerVatStatus: "plus_vat",
+    wixVatRaw: "N/A",
+    retailPrice: 10495,
+    monthlyPrice: 221,
+    error: "Awaiting cache refresh",
+  });
+  assert.equal(stripVatPendingVerificationMarker(encoded), "Checked with Stuart");
+  const parsed = parseVatPendingVerification(encoded);
+  assert.equal(parsed.targetWixVatText, "+VAT");
+  assert.equal(parsed.retailPrice, 10495);
+
+  // 2. Persist & clear against mock vansco_stock_watch table.
+  const actionRows = [
+    { id: "watch-1", pipeline: "finance", registration: "BW69XHF", workflow_status: "new", match_status: "listed", source_status: "available", notes: "Checked with Stuart" },
+  ];
+  const fakeSupabase = {
+    from(table) {
+      assert.equal(table, "vansco_stock_watch");
+      return {
+        select() {
+          const filters = {};
+          const chain = {
+            eq(col, val) { filters[col] = val; return chain; },
+            limit() {
+              const matched = actionRows.filter((row) => Object.entries(filters).every(([k, v]) => row[k] === v));
+              return {
+                maybeSingle: async () => ({ data: matched[0] || null, error: null }),
+                then: (resolve) => resolve({ data: matched, error: null }),
+              };
+            },
+          };
+          return chain;
+        },
+        update(patch) {
+          return {
+            eq(_col, id) {
+              const target = actionRows.find((row) => row.id === id);
+              if (target) Object.assign(target, patch);
+              return Promise.resolve({ error: null });
+            },
+          };
+        },
+        insert(payload) {
+          const row = { id: "watch-new", ...payload };
+          actionRows.push(row);
+          return {
+            select() {
+              return {
+                limit() {
+                  return { maybeSingle: async () => ({ data: row, error: null }) };
+                },
+              };
+            },
+          };
+        },
+      };
+    },
+  };
+
+  const saved = await persistPendingVatPublicVerification(
+    "BW69 XHF",
+    { title: "Ford Transit Connect", sourceUrl: "https://www.vansco.co.uk/bw69" },
+    { targetWixVatText: "+VAT", dealerVatStatus: "plus_vat", wixVatRaw: "N/A", retailPrice: 10495, monthlyPrice: 221, error: "Still showing N/A" },
+    { getSupabase: () => fakeSupabase },
+  );
+  assert.equal(saved.persisted, true);
+  assert.equal(saved.mode, "updated");
+  assert.match(actionRows[0].notes, /Checked with Stuart/);
+  assert.match(actionRows[0].notes, /VAT_PUBLIC_VERIFY_PENDING/);
+
+  // 3. Simulate a full Stock Watch refresh where Wix ALREADY shows +VAT (matching DealerKit):
+  // the persisted stock action record must keep BW69XHF visible in VAT Discrepancies until verified!
+  const refreshedRecord = vehicleRecord({
+    supplierStockId: "c500e0856b096b3d943d2",
+    registration: "BW69XHF",
+    title: "Ford Transit Connect",
+    retailPrice: 10495,
+    cashPrice: 12594,
+    cashVatAmount: 2099,
+    vatStatus: "plus_vat",
+    status: "available",
+    isCurrentDealerKitBulkRecord: true,
+  }, actionRows[0]);
+  assert.equal(refreshedRecord.notes, "Checked with Stuart");
+  assert.equal(refreshedRecord.vatPublicVerificationPending.targetWixVatText, "+VAT");
+
+  const liveWixMatching = [{
+    registration: "BW69XHF",
+    vehicleDescription: "Ford Transit Connect",
+    price: 10495,
+    vat: "+VAT",
+    publishStatus: "PUBLISHED",
+  }];
+  const stillPending = buildFinanceVatDiscrepancies([refreshedRecord], liveWixMatching, "finance");
+  assert.equal(stillPending.length, 1);
+  assert.equal(stillPending[0].registration, "BW69XHF");
+  assert.equal(stillPending[0].verificationStatus, "pending_public_website");
+  assert.equal(stillPending[0].pendingPublicVerification.targetWixVatText, "+VAT");
+
+  // 4. Once public website verification succeeds, clearing the action record removes the discrepancy on refresh while keeping human notes.
+  const cleared = await clearPendingVatPublicVerification("BW69XHF", { getSupabase: () => fakeSupabase });
+  assert.equal(cleared.cleared, true);
+  assert.equal(cleared.updatedRows, 1);
+  assert.equal(actionRows[0].notes, "Checked with Stuart");
+
+  const postClearRecord = vehicleRecord({
+    supplierStockId: "c500e0856b096b3d943d2",
+    registration: "BW69XHF",
+    title: "Ford Transit Connect",
+    retailPrice: 10495,
+    cashPrice: 12594,
+    cashVatAmount: 2099,
+    vatStatus: "plus_vat",
+    status: "available",
+    isCurrentDealerKitBulkRecord: true,
+  }, actionRows[0]);
+  assert.equal(postClearRecord.vatPublicVerificationPending, null);
+  assert.deepEqual(buildFinanceVatDiscrepancies([postClearRecord], liveWixMatching, "finance"), []);
 });
 
 test("timed-out Wix PATCH that actually committed is detected, rolled back, and verified during recovery", async () => {
