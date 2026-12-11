@@ -14,6 +14,7 @@ import {
 } from "../lib/seoRankingConfig.js";
 import {
   assertBackfillEligibility,
+  derivePostImportOutcome,
   evaluateStorageCapacity,
   measureLiveStorage,
   parseStrictStorageNumber,
@@ -473,6 +474,45 @@ test("server-side backfill approval gate enforces property verification, sample 
     1,
   );
   assert.equal(passed.storage.ok, true);
+});
+
+test("failed post-import storage capacity check never reports success", () => {
+  const failedRpcPost = derivePostImportOutcome({
+    pausedByBudget: false,
+    incompleteReason: "",
+    postCheck: evaluateStorageCapacity({ ok: false, error: "RPC unavailable" }, { mode: "daily" }),
+    datesProcessed: 7,
+    plannedDates: 7,
+    mode: "daily",
+  });
+  assert.equal(failedRpcPost.finalStatus, "paused_budget");
+  assert.equal(failedRpcPost.lastErrorKind, "storage_budget");
+  assert.equal(failedRpcPost.recordSuccessAt, false);
+  assert.match(failedRpcPost.lastError, /fail-closed/i);
+
+  const criticalDbPost = derivePostImportOutcome({
+    pausedByBudget: false,
+    incompleteReason: "",
+    postCheck: evaluateStorageCapacity({ ok: true, seo_total_mb: 80, database_total_gib: 7.96 }, { mode: "daily" }),
+    datesProcessed: 7,
+    plannedDates: 7,
+    mode: "daily",
+  });
+  assert.equal(criticalDbPost.finalStatus, "paused_budget");
+  assert.equal(criticalDbPost.recordSuccessAt, false);
+
+  const backfillPostOver = derivePostImportOutcome({
+    pausedByBudget: false,
+    incompleteReason: "",
+    postCheck: evaluateStorageCapacity({ ok: true, seo_total_mb: 151, database_total_gib: 7.75 }, { budgetMb: 150, mode: "backfill" }),
+    datesProcessed: 5,
+    plannedDates: 5,
+    mode: "backfill",
+    backfillCursorReachedEarliest: true,
+  });
+  assert.equal(backfillPostOver.finalStatus, "paused_budget");
+  assert.equal(backfillPostOver.backfillStatus, "paused_budget");
+  assert.equal(backfillPostOver.backfillComplete, false);
 });
 
 test("cron telemetry never reports incomplete or budget-paused SEO sync as fully successful", () => {
