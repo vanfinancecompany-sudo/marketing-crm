@@ -61,8 +61,8 @@ export function authorizeSeoCentre(request, environment = process.env) {
   return safeEqual(header, expected) || safeEqual(bearer, expected);
 }
 
-function getSupabase(environment = process.env) {
-  const { url, serviceRoleKey } = resolveSupabaseCredentials(environment);
+function getSupabase(environment = process.env, { forWrite = false } = {}) {
+  const { url, serviceRoleKey } = resolveSupabaseCredentials(environment, { forWrite });
   if (!url || !serviceRoleKey) {
     throw new Error("Supabase server credentials are not configured.");
   }
@@ -382,9 +382,8 @@ export default async function handler(request, response) {
   }
 
   try {
-    const db = getSupabase();
-
     if (request.method === "GET") {
+      const db = getSupabase(process.env, { forWrite: false });
       const action = clean(request.query?.action || "overview", 40);
       if (action === "verify") {
         const storage = await measureLiveStorage(db);
@@ -449,8 +448,9 @@ export default async function handler(request, response) {
       return response.status(400).json({ ok: false, error: `Unsupported SEO Ranking Centre action: ${action}` });
     }
 
-    // ALL POST mutations enforce Preview write protection
+    // ALL POST mutations enforce Preview write protection and never fall back to production credentials
     assertDatabaseWriteAllowed(process.env);
+    const db = getSupabase(process.env, { forWrite: true });
 
     const body = parseBody(request);
     const action = clean(body.action, 50);

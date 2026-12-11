@@ -15,6 +15,8 @@ import {
 import {
   assertBackfillEligibility,
   evaluateStorageCapacity,
+  measureLiveStorage,
+  parseStrictStorageNumber,
 } from "../lib/seoRankingSync.js";
 import { classifyReceipt } from "../lib/cronHealthTelemetry.js";
 import {
@@ -308,7 +310,7 @@ test("migration enforces RLS, revokes public/anon access, wires /seo-ranking-cen
   assert.ok(app.includes('case "SEO Ranking Centre":'));
 });
 
-test("Preview write protection blocks mutations against shared production Supabase", () => {
+test("Preview write protection requires distinct URL and distinct credentials with zero fallback to production", () => {
   const sharedPreviewEnv = {
     VERCEL_ENV: "preview",
     SUPABASE_URL: "https://prod.supabase.co",
@@ -316,15 +318,38 @@ test("Preview write protection blocks mutations against shared production Supaba
   };
   assert.equal(isPreviewWriteBlocked(sharedPreviewEnv), true);
   assert.throws(() => assertDatabaseWriteAllowed(sharedPreviewEnv), /Database writes are blocked in Vercel Preview/);
+  assert.throws(() => resolveSupabaseCredentials(sharedPreviewEnv, { forWrite: true }), /Refusing to fall back to production/);
 
-  // Same URL even with flag set must still block
-  assert.equal(isPreviewWriteBlocked({
+  // Distinct URL WITHOUT distinct Preview service key must still block and never fall back to prod credentials
+  const urlWithoutKey = {
+    ...sharedPreviewEnv,
+    SEO_ALLOW_PREVIEW_DB_WRITES: "true",
+    SEO_PREVIEW_SUPABASE_URL: "https://preview-isolated.supabase.co",
+  };
+  assert.equal(isPreviewWriteBlocked(urlWithoutKey), true);
+  assert.throws(() => assertDatabaseWriteAllowed(urlWithoutKey), /Database writes are blocked in Vercel Preview/);
+  assert.throws(() => resolveSupabaseCredentials(urlWithoutKey, { forWrite: false }), /Refusing to fall back to production/);
+  assert.throws(() => resolveSupabaseCredentials(urlWithoutKey, { forWrite: true }), /Refusing to fall back to production/);
+
+  // Distinct URL WITH production service key reused must still block
+  const reusedProdKey = {
+    ...urlWithoutKey,
+    SEO_PREVIEW_SUPABASE_SERVICE_ROLE_KEY: "prod-key",
+  };
+  assert.equal(isPreviewWriteBlocked(reusedProdKey), true);
+  assert.throws(() => resolveSupabaseCredentials(reusedProdKey, { forWrite: true }), /Refusing to fall back to production/);
+
+  // Same URL even with distinct key must still block
+  const sameUrl = {
     ...sharedPreviewEnv,
     SEO_ALLOW_PREVIEW_DB_WRITES: "true",
     SEO_PREVIEW_SUPABASE_URL: "https://prod.supabase.co",
-  }), true);
+    SEO_PREVIEW_SUPABASE_SERVICE_ROLE_KEY: "preview-key",
+  };
+  assert.equal(isPreviewWriteBlocked(sameUrl), true);
+  assert.throws(() => resolveSupabaseCredentials(sameUrl, { forWrite: true }), /Refusing to fall back to production/);
 
-  // Distinct isolated Preview DB + explicit allow flag permits writes and routes credentials to isolated DB
+  // Distinct isolated Preview DB URL + distinct matching key + explicit allow flag permits writes
   const isolatedPreviewEnv = {
     ...sharedPreviewEnv,
     SEO_ALLOW_PREVIEW_DB_WRITES: "true",
@@ -333,17 +358,48 @@ test("Preview write protection blocks mutations against shared production Supaba
   };
   assert.equal(isPreviewWriteBlocked(isolatedPreviewEnv), false);
   assert.equal(assertDatabaseWriteAllowed(isolatedPreviewEnv), true);
-  assert.equal(resolveSupabaseCredentials(isolatedPreviewEnv).url, "https://preview-isolated.supabase.co");
+  const resolved = resolveSupabaseCredentials(isolatedPreviewEnv, { forWrite: true });
+  assert.equal(resolved.url, "https://preview-isolated.supabase.co");
+  assert.equal(resolved.serviceRoleKey, "preview-key");
+  assert.equal(resolved.isolatedPreview, true);
   assert.equal(isPreviewWriteBlocked({ VERCEL_ENV: "production", SUPABASE_URL: "https://prod.supabase.co" }), false);
 });
 
-test("storage protection fails closed on measurement errors, projected writes, and overall DB ceiling", () => {
+test("storage protection fails closed on null, missing, empty, boolean, negative, or zero-DB measurements", async () => {
+  // Strict number parser rejects JS coercible falsy/negative/non-numeric values before Number()
+  for (const bad of [null, undefined, "", "   ", false, true, -1, -0.01, NaN, Infinity, {}, [], "12abc"]) {
+    assert.equal(parseStrictStorageNumber(bad), null, `Expected null for ${JSON.stringify(bad)}`);
+  }
+  assert.equal(parseStrictStorageNumber(0, { positive: false }), 0);
+  assert.equal(parseStrictStorageNumber(0, { positive: true }), null);
+  assert.equal(parseStrictStorageNumber("12.5", { positive: true }), 12.5);
+
+  // measureLiveStorage fails closed on null, missing, negative, empty string, or zero total DB size
+  const badPayloads = [
+    null,
+    {},
+    { seo_total_bytes: null, seo_total_mb: 5, database_total_bytes: 1000, database_total_gib: 7.65 },
+    { seo_total_bytes: "", seo_total_mb: "", database_total_bytes: 1000, database_total_gib: 7.65 },
+    { seo_total_bytes: false, seo_total_mb: 0, database_total_bytes: 1000, database_total_gib: 7.65 },
+    { seo_total_bytes: -10, seo_total_mb: -1, database_total_bytes: 1000, database_total_gib: 7.65 },
+    { seo_total_bytes: 100, seo_total_mb: 0.1, database_total_bytes: 0, database_total_gib: 0 },
+  ];
+  for (const payload of badPayloads) {
+    const res = await measureLiveStorage({ rpc: async () => ({ data: payload, error: null }) });
+    assert.equal(res.ok, false, `Expected fail-closed for payload ${JSON.stringify(payload)}`);
+  }
+
+  // evaluateStorageCapacity also fails closed if malformed values are passed directly
+  assert.equal(evaluateStorageCapacity({ ok: true, seo_total_mb: null, database_total_gib: 7.65 }, { mode: "backfill" }).allowed, false);
+  assert.equal(evaluateStorageCapacity({ ok: true, seo_total_mb: -5, database_total_gib: 7.65 }, { mode: "backfill" }).allowed, false);
+  assert.equal(evaluateStorageCapacity({ ok: true, seo_total_mb: 10, database_total_gib: 0 }, { mode: "backfill" }).allowed, false);
+
   // Measurement failure must halt backfill fail-closed (never coerce to 0)
   const failed = evaluateStorageCapacity({ ok: false, error: "RPC timeout" }, { mode: "backfill" });
   assert.equal(failed.allowed, false);
   assert.match(failed.reason, /fail-closed/i);
 
-  // Projected next chunk pushing SEO tables over budget must halt backfill
+  // Projected next chunk pushing SEO tables over 150 MiB ceiling must halt backfill
   const seoOver = evaluateStorageCapacity(
     { ok: true, seo_total_mb: 149.2, database_total_gib: 7.70 },
     { budgetMb: 150, maxDbGib: 7.90, projectedWriteMb: 1.5, mode: "backfill" },

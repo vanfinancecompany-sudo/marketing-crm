@@ -42,7 +42,7 @@ export function authorizeSeoSync(request, environment = process.env) {
 }
 
 function getSupabase(environment = process.env) {
-  const { url, serviceRoleKey } = resolveSupabaseCredentials(environment);
+  const { url, serviceRoleKey } = resolveSupabaseCredentials(environment, { forWrite: true });
   if (!url || !serviceRoleKey) {
     throw new Error("Supabase server credentials are not configured.");
   }
