@@ -162,6 +162,9 @@
     "api/dealerkit-stock-detail.js": {
       "maxDuration": 60
     },
+    "api/dealerkit-vat-update.js": {
+      "maxDuration": 60
+    },
     "api/buffer-facebook-automation-worker.js": {
       "maxDuration": 300
     },

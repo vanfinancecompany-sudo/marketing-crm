@@ -31,7 +31,7 @@ export function classifyLocalVat(value) {
   if (typeof value === "boolean") return value ? "plus_vat" : "no_vat";
   const text = clean(value, 100).toUpperCase();
   if (!text) return "unknown";
-  if (/NO\s*VAT|VAT\s*FREE|MARGIN|\bFALSE\b|^0$/.test(text)) return "no_vat";
+  if (/NO\s*VAT|NON[\s-]*VAT|VAT\s*FREE|MARGIN|^N\/?A$|\bFALSE\b|^0$/.test(text)) return "no_vat";
   if (/VAT\s*INCLUDED|INCLUDING\s*VAT|INC\s*VAT/.test(text)) return "inc_vat";
   if (/\+\s*VAT|PLUS\s*VAT|EX\s*VAT|EXCLUDING\s*VAT|\bTRUE\b|\bYES\b|^1$|^VAT$/.test(text)) return "plus_vat";
   return "unknown";

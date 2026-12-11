@@ -3,6 +3,8 @@ import { randomUUID } from "node:crypto";
 import { getSupabaseServiceAdmin, normalizeRegistration } from "./_vansco-cache-utils.js";
 import { loadStockSourceSnapshot, providerReservedRegistrations, stockSourceProviderConfig } from "./_stock-source-provider.js";
 import { buildStockWatchMonitorIssues, summariseMonitorHealth } from "./_stock-watch-monitor.js";
+import { buildFinanceVatDiscrepancies } from "../lib/dealerKitVatWatch.js";
+import { dealerKitVehicleBelongsToPipeline } from "../lib/dealerKitVehicleSegmentation.js";
 
 const FINANCE_WIX_SITE_ID = "85f11c52-ee54-495d-aaec-a351831709b5";
 const RENT2BUY_AUTHORITY_COLLECTION = "ALLRENT2BUYVANS";
@@ -29,8 +31,21 @@ function isAuthorised(request, environment = process.env) {
   return Boolean(expected && (header === expected || bearer === expected));
 }
 
-function isCronRequest(request) {
-  return clean(request.headers?.["x-vercel-cron"], 20) === "1";
+export function isCronRequest(request, environment = process.env) {
+  const schedule = clean(request.headers?.["x-vercel-cron-schedule"], 100);
+  const userAgent = clean(request.headers?.["user-agent"], 200).toLowerCase();
+  const expectedSecret = clean(environment.CRON_SECRET, 2000);
+  const authorization = clean(request.headers?.authorization, 2200);
+
+  // Vercel Cron sends the deployed schedule in x-vercel-cron-schedule. When a
+  // CRON_SECRET is configured Vercel also sends it as a Bearer token; require it.
+  // The schedule + Vercel cron user-agent fallback keeps existing projects working
+  // safely enough until a CRON_SECRET is configured.
+  const isExpectedSchedule = schedule === "*/15 * * * *";
+  const isVercelCronAgent = /vercel-cron/.test(userAgent);
+  if (!isExpectedSchedule || !isVercelCronAgent) return false;
+  if (expectedSecret) return authorization === `Bearer ${expectedSecret}`;
+  return true;
 }
 
 function wixHeaders(environment = process.env) {
@@ -42,6 +57,7 @@ function wixHeaders(environment = process.env) {
 
 async function queryWixPublishedRegistrations(collectionId, environment = process.env, fetchImplementation = fetch) {
   const registrations = new Set();
+  const vehiclesByRegistration = new Map();
   let scanned = 0;
   for (let offset = 0; offset < MAX_ROWS; offset += PAGE_SIZE) {
     const response = await fetchImplementation("https://www.wixapis.com/wix-data/v2/items/query", {
@@ -61,11 +77,27 @@ async function queryWixPublishedRegistrations(collectionId, environment = proces
       const status = clean(item?.data?._publishStatus || item?._publishStatus, 50).toUpperCase();
       if (status && status !== "PUBLISHED") continue;
       const registration = normalizeRegistration(item?.data?.title || item?.data?.registration || item?.data?.reg || "");
-      if (registration) registrations.add(registration);
+      if (registration) {
+        registrations.add(registration);
+        if (collectionId === FINANCE_AUTHORITY_COLLECTION) {
+          vehiclesByRegistration.set(registration, {
+            registration,
+            title: clean(item?.data?.vanDescription || item?.data?.title || registration, 300),
+            price: item?.data?.price ?? null,
+            vat: clean(item?.data?.vat ?? item?.data?.vatText ?? item?.data?.vat_text ?? "", 100),
+            publishStatus: "PUBLISHED",
+          });
+        }
+      }
     }
     if (page.length < PAGE_SIZE) break;
   }
-  return { registrations: Array.from(registrations).sort(), count: registrations.size, scanned };
+  return {
+    registrations: Array.from(registrations).sort(),
+    vehicles: Array.from(vehiclesByRegistration.values()),
+    count: registrations.size,
+    scanned,
+  };
 }
 
 async function loadCrmCounts(supabase) {
@@ -281,7 +313,7 @@ export async function runStockWatchMonitor({ environment = process.env, fetchImp
 
     const crm = crmResult.status === "fulfilled" ? crmResult.value : { financeRows: 0, financeRegistrations: [], rent2buyRows: 0, rent2buyRegistrations: [] };
     const rentWix = rentWixResult.status === "fulfilled" ? rentWixResult.value : { registrations: [], count: 0, scanned: 0 };
-    const financeWix = financeWixResult.status === "fulfilled" ? financeWixResult.value : { registrations: [], count: 0, scanned: 0 };
+    const financeWix = financeWixResult.status === "fulfilled" ? financeWixResult.value : { registrations: [], vehicles: [], count: 0, scanned: 0 };
     const actionLogs = actionLogResult.status === "fulfilled" ? actionLogResult.value : [];
     const previousRun = previousRunResult.status === "fulfilled" ? previousRunResult.value : null;
     const existingByFingerprint = existingIssuesResult.status === "fulfilled" ? existingIssuesResult.value : new Map();
@@ -289,6 +321,23 @@ export async function runStockWatchMonitor({ environment = process.env, fetchImp
     const reserved = provider ? providerReservedRegistrations(provider) : new Set();
     const rentLiveSet = new Set(rentWix.registrations || []);
     const financeLiveSet = new Set(financeWix.registrations || []);
+    const financeSourceVehicles = provider && config.kind === "dealerkit" && Array.isArray(provider.vehicles)
+      ? provider.vehicles.filter((vehicle) => dealerKitVehicleBelongsToPipeline(vehicle, "finance"))
+      : [];
+    const vatDiscrepancies = provider && !providerError && financeWixResult.status === "fulfilled" && config.kind === "dealerkit"
+      ? buildFinanceVatDiscrepancies(financeSourceVehicles, financeWix.vehicles || [], "finance")
+          .slice(0, 50)
+          .map((item) => ({
+            registration: item.registration,
+            title: item.title,
+            retailPrice: item.retailPrice,
+            dealerVatStatus: item.dealerVatStatus,
+            wixVatStatus: item.wixVatStatus,
+            wixVatRaw: item.wixVatRaw,
+            priority: item.priority,
+            highRiskUnderstatedVat: item.highRiskUnderstatedVat,
+          }))
+      : [];
     const snapshot = {
       generatedAt: now.toISOString(),
       providerId: config.id,
@@ -307,8 +356,11 @@ export async function runStockWatchMonitor({ environment = process.env, fetchImp
         rent2buyLive: rentWix.count || 0,
         financeReserved: Array.from(reserved).filter((reg) => financeLiveSet.has(reg)).length,
         rent2buyReserved: Array.from(reserved).filter((reg) => rentLiveSet.has(reg)).length,
+        financeVatDiscrepancies: vatDiscrepancies.length,
+        financeHighRiskVatDiscrepancies: vatDiscrepancies.filter((item) => item.highRiskUnderstatedVat).length,
         recentActionLogs: actionLogs.length,
       },
+      vatDiscrepancies,
       registrations: {
         financeLive: financeWix.registrations || [],
         rent2buyLive: rentWix.registrations || [],
@@ -408,7 +460,7 @@ export async function getStockWatchMonitorStatus() {
 
 async function handler(request, response) {
   response.setHeader("Cache-Control", "no-store, max-age=0");
-  const cron = request.method === "GET" && isCronRequest(request);
+  const cron = request.method === "GET" && isCronRequest(request, process.env);
   if (!cron && !isAuthorised(request)) return response.status(401).json({ ok: false, message: "Marketing CRM access is required." });
 
   try {

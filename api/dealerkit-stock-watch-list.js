@@ -289,6 +289,7 @@ export function vehicleRecord(vehicle, action = null) {
     advertisedPrice: Number.isFinite(Number(vehicle.retailPrice)) ? Number(vehicle.retailPrice) : null,
     advertisedPriceText: Number.isFinite(Number(vehicle.retailPrice)) ? `£${Number(vehicle.retailPrice).toLocaleString("en-GB", { maximumFractionDigits: 2 })}` : "",
     vatStatus: clean(vehicle.vatStatus, 50) || "unknown",
+    sourceVatStatus: clean(vehicle.sourceVatStatus, 100) || null,
     sourceStatus: workflowSourceStatus(vehicle),
     sourceLifecycleStatus: lifecycleStatus,
     sourceResolution: clean(vehicle.sourceResolution, 100),

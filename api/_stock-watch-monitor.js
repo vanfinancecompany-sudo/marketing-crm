@@ -7,6 +7,17 @@ function millis(value) {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
+function isIntentionalSafetyStop(entry = {}) {
+  const status = clean(entry.status).toLowerCase();
+  if (["blocked", "safety_blocked"].includes(status)) return true;
+  if (entry?.result?.safetyBlocked === true) return true;
+
+  const message = [entry?.error, entry?.result?.message].map((value) => clean(value, 4000).toLowerCase()).filter(Boolean).join(" ");
+  const reservedGuard = message.includes("reserved") && message.includes("sold") && message.includes("deposit taken");
+  const noMutation = message.includes("nothing was changed") || message.includes("safety stop") || message.includes("safety-stopped") || message.includes("did not") || message.includes("no longer shows");
+  return reservedGuard && noMutation;
+}
+
 function issue({ severity, code, pipeline = "system", title, evidence = {}, likelyCause, lookHere, directions = [], registration = "" }) {
   const reg = clean(registration, 20).toUpperCase();
   return {
@@ -59,7 +70,7 @@ export function buildStockWatchMonitorIssues({ snapshot, previousSnapshot = null
       severity: "critical",
       code: "STOCK_SOURCE_UNAVAILABLE",
       title: "Stock source could not be read",
-      evidence: { providerId: snapshot.providerId, error: snapshot.providerError },
+      evidence: { providerId: snapshot.providerId, error: snapshot.providerError, diagnostics: snapshot.providerDiagnostics || null },
       likelyCause: "The supplier adapter, credentials, source endpoint, or normalized source mapping is unavailable.",
       lookHere: "api/_stock-source-provider.js and the configured STOCK_SOURCE_PROVIDER_* environment variables",
       directions: [
@@ -206,7 +217,7 @@ export function buildStockWatchMonitorIssues({ snapshot, previousSnapshot = null
     }));
   }
 
-  const recentFailures = actionLogs.filter((entry) => ["failed", "partial_failure"].includes(clean(entry.status).toLowerCase()) || Number(entry.failure_count || 0) > 0);
+  const recentFailures = actionLogs.filter((entry) => !isIntentionalSafetyStop(entry) && (["failed", "partial_failure"].includes(clean(entry.status).toLowerCase()) || Number(entry.failure_count || 0) > 0));
   if (recentFailures.length) {
     const byPipeline = new Map();
     for (const entry of recentFailures) {
@@ -260,6 +271,41 @@ export function buildStockWatchMonitorIssues({ snapshot, previousSnapshot = null
       likelyCause: "A stale mirror/category source republished the registration, the wrong live authority is being read, or an external sync republished it after the Draft action.",
       lookHere: entry.pipeline === "rent2buy" ? "VAN FINANCE Wix / ALLRENT2BUYVANS and the draft-action trace" : "VAN FINANCE Wix / VANFINANCE-ALLVANS and the draft-action trace",
       directions: ["Verify the registration's current publish status in the canonical collection.", "Inspect the action trace and the timestamp of any later stock sync.", "Check for a republish/import job after the successful Draft action."],
+    }));
+  }
+
+  const vatDiscrepancies = Array.isArray(snapshot?.vatDiscrepancies) ? snapshot.vatDiscrepancies : [];
+  if (providerHealthy && financeAuthorityHealthy && vatDiscrepancies.length > 0) {
+    const highRisk = vatDiscrepancies.filter((item) => item.priority === "high" || item.highRiskUnderstatedVat === true);
+    const severity = highRisk.length > 0 ? "critical" : "warning";
+    const plural = vatDiscrepancies.length === 1 ? "y" : "ies";
+    issues.push(issue({
+      severity,
+      code: "FINANCE_VAT_DISCREPANCY",
+      pipeline: "finance",
+      title: highRisk.length > 0
+        ? `${vatDiscrepancies.length} Finance Van VAT discrepanc${plural} detected (${highRisk.length} advertised without + VAT)`
+        : `${vatDiscrepancies.length} Finance Van VAT discrepanc${plural} detected`,
+      evidence: {
+        count: vatDiscrepancies.length,
+        highRiskCount: highRisk.length,
+        registrations: vatDiscrepancies.slice(0, 20).map((item) => item.registration),
+        vehicles: vatDiscrepancies.slice(0, 15).map((item) => ({
+          registration: item.registration,
+          retailPrice: item.retailPrice ?? null,
+          dealerVatStatus: item.dealerVatStatus,
+          wixVatStatus: item.wixVatStatus,
+          wixVatRaw: item.wixVatRaw || "",
+          priority: item.priority || "standard",
+        })),
+      },
+      likelyCause: "Published Van Finance Wix listings disagree with live DealerKit VAT treatment, risking incorrect displayed prices and finance calculator VAT deposits.",
+      lookHere: "DealerKit Stock Watch -> Finance Vans -> VAT Discrepancies (VANFINANCE-ALLVANS & VANFINANCEPAGES)",
+      directions: [
+        "Open DealerKit Stock Watch in the Finance Vans view and select VAT Discrepancies.",
+        "Compare live DealerKit VAT status against Van Finance Company's published VAT status for each flagged registration.",
+        "Use Update VAT to preview, manually approve, and verify the live Wix correction.",
+      ],
     }));
   }
 
