@@ -33,7 +33,7 @@ export async function loadRent2BuyPricingSource(registration,{
   getDetail=(id)=>fetchDealerKitStockDetail(id,{specifications:false}),
 }={}){
   const target=reg(registration);
-  if(!/^[A-Z]{2}[0-9]{2}[A-Z]{3}$/.test(target))reject("invalid_registration");
+  if(!/^(?:[A-Z]{2}[0-9]{2}[A-Z]{3}|[A-Z][0-9]{1,3}[A-Z]{3}|[A-Z]{3}[0-9]{1,3}[A-Z]|[A-Z]{1,3}[0-9]{1,4}|[0-9]{1,4}[A-Z]{1,3})$/.test(target))reject("invalid_registration");
   // Isolate issued quotes to the protected rehearsal branch and its test signer.
   if(environment.VERCEL_ENV==="preview"&&environment.VERCEL_GIT_COMMIT_REF==="feature/askme-lean-backend-20261121"&&environment.ASKME_HOSTED_REHEARSAL==="true"){
     if(target!=="ZZ25XYZ")reject("rehearsal_vehicle_unavailable");
