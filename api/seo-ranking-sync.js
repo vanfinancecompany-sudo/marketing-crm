@@ -17,6 +17,7 @@ import {
 import {
   assertBackfillEligibility,
   runSeoSync,
+  summarizeSyncOutcomeError,
 } from "../lib/seoRankingSync.js";
 
 export const config = { maxDuration: 300 };
@@ -117,10 +118,16 @@ async function handler(request, response) {
       const anyFailed = dailyResult.state === "failed" || backfillResult?.state === "failed";
       const status = anyFailed ? 500 : complete ? 200 : 207;
 
+      const combinedError = [
+        dailyResult.error || summarizeSyncOutcomeError(dailyResult.sites),
+        backfillResult ? (backfillResult.error || summarizeSyncOutcomeError(backfillResult.sites)) : "",
+      ].filter(Boolean).join(" · ");
+
       return response.status(status).json({
         ok: ok && complete,
         complete,
         state: anyFailed ? "failed" : complete ? "success" : "partial",
+        ...(combinedError ? { error: combinedError } : {}),
         daily: dailyResult,
         backfill: backfillResult,
       });
@@ -162,7 +169,11 @@ async function handler(request, response) {
       deadlineMs: sharedDeadlineMs,
     });
     const status = result.state === "failed" ? 500 : result.complete ? 200 : 207;
-    return response.status(status).json(result);
+    const topError = result.error || summarizeSyncOutcomeError(result.sites);
+    return response.status(status).json({
+      ...result,
+      ...(topError ? { error: topError, message: topError } : {}),
+    });
   } catch (error) {
     const code = Number(error?.status) || 500;
     console.error("[seo-ranking-sync] failed", { status: code, message: String(error?.message || error).slice(0, 250) });

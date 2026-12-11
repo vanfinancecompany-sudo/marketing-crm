@@ -66,6 +66,23 @@ function fmtLondon(iso) {
   return new Date(iso).toLocaleString("en-GB", { timeZone: "Europe/London" });
 }
 
+function fmtCoverageSpan(coverage) {
+  if (!coverage || !coverage.imported_finalized_days) return "No finalised dates imported yet";
+  if (coverage.earliest_finalized_date && coverage.latest_finalized_date) {
+    if (coverage.earliest_finalized_date === coverage.latest_finalized_date) {
+      return `${coverage.latest_finalized_date} (1 finalised day)`;
+    }
+    return `${coverage.earliest_finalized_date} – ${coverage.latest_finalized_date} (${coverage.imported_finalized_days}d)`;
+  }
+  return `${coverage.imported_finalized_days} finalised day(s)`;
+}
+
+function window28ShortLabel(coverage) {
+  const d = Number(coverage?.days_in_28d_window || 0);
+  if (d <= 0) return "28d";
+  return d >= 28 ? "28d" : `${d}/28d`;
+}
+
 function MovementCell({ delta, status, isDaily = false, lastObservedDelta = null, lastObservedGapDays = null, isStale = false, daysSinceObserved = null }) {
   if (isDaily && status === "new") {
     return <span className="seo-move seo-move--new">NEW</span>;
@@ -346,15 +363,19 @@ export default function SeoRankingCentrePage() {
     try {
       const res = await postSeoAction({ action: "manualRefresh", site: siteKey });
       const info = res.sites?.[0];
-      setStatusMessage(
-        info?.status === "success"
-          ? `Refreshed ${info.dates_processed} day(s) (${fmtInt(info.rows_written)} records). Latest finalised Google date: ${info.latest_finalized_date}.`
-          : `Refresh finished with status: ${info?.status || "unknown"} ${info?.error || ""}`,
-      );
-      await loadOverview();
-      await loadKeywords();
+      if (info?.status === "success" || info?.status === "warning") {
+        setStatusMessage(
+          `Refreshed ${info.dates_processed} day(s) (${fmtInt(info.rows_written)} records). Latest finalised Google date: ${info.latest_finalized_date}.${info.storage_warning ? ` ${info.storage_warning}` : ""}`,
+        );
+      } else {
+        setError(
+          res.error || info?.error || `Refresh finished with status: ${info?.status || "unknown"}`,
+        );
+      }
+      await Promise.all([loadOverview(), loadKeywords()]);
     } catch (err) {
-      setError(err.message);
+      setError(err.message || "Could not refresh Google Search Console rankings.");
+      await Promise.all([loadOverview(), loadKeywords()]).catch(() => {});
     } finally {
       setBusyAction("");
     }
@@ -367,15 +388,23 @@ export default function SeoRankingCentrePage() {
     try {
       const res = await verifyGscAndMeasureSample();
       setVerifyReport(res);
-      setStatusMessage(
-        res.verification?.all_properties_verified
-          ? "Verified direct Google Search Console access for both websites and measured 7-day sample storage projections."
-          : "Verification completed with warnings — review property access details below.",
-      );
+      const persistedCount = Array.isArray(res.persisted_sites) ? res.persisted_sites.length : 0;
+      const persistErrs = Array.isArray(res.persistence_errors) ? res.persistence_errors : [];
+      if (res.preview_read_only) {
+        setStatusMessage("Verified live Google Search Console access in Preview Read-Only Mode (database persistence blocked to protect production).");
+      } else if (persistErrs.length) {
+        setError(`Sample verification completed with issues: ${persistErrs.map((e) => `${e.site_key}: ${e.error}`).join(" · ")}`);
+      } else if (res.verification?.all_properties_verified) {
+        setStatusMessage(
+          `Verified direct Google Search Console access and persisted 7-day sample projections for ${persistedCount || 2} website(s). Historical backfill remains disabled.`,
+        );
+      } else {
+        setStatusMessage("Verification completed with warnings — review property access details below.");
+      }
       setActiveTab("categories");
       await loadOverview();
     } catch (err) {
-      setError(err.message);
+      setError(err.message || "Could not verify Google Search Console access.");
     } finally {
       setBusyAction("");
     }
@@ -484,21 +513,35 @@ export default function SeoRankingCentrePage() {
   }
 
   const headline = overview?.headline || {};
+  const coverage = overview?.coverage || {};
   const sync = overview?.sync || {};
   const storage = overview?.storage || null;
   const categories = overview?.categories || [];
   const totalDist = (headline.pos_1_3 || 0) + (headline.pos_4_10 || 0) + (headline.pos_11_20 || 0) + (headline.pos_21_50 || 0) + (headline.pos_51_100 || 0);
+  const window28Label = window28ShortLabel(coverage);
+  const is28dPartial = Number(coverage.imported_finalized_days || 0) > 0 && !coverage.is_28d_complete;
+  const isRangePartial = Number(coverage.imported_finalized_days || 0) > 0 && !coverage.is_selected_range_complete;
+  const freshObserved = headline.fresh_observed_keywords !== undefined
+    ? Number(headline.fresh_observed_keywords || 0)
+    : Math.max(0, Number(headline.total_observed_keywords || 0) - Number(headline.stale_keywords || 0));
+  const staleObserved = Number(headline.stale_keywords || 0);
+  const displayedSampleProperties = verifyReport?.verification?.properties?.length
+    ? verifyReport.verification.properties
+    : (overview?.persisted_samples || []);
+  const oppCoverage = oppData?.coverage || coverage;
+  const oppWindow28Label = window28ShortLabel(oppCoverage);
+  const needsPrev28BaselineTab = ["disappeared_keywords", "pages_losing_traffic", "sustained_declines"].includes(oppTab);
+  const syncStatusClass = sync.last_status === "success"
+    ? "seo-pill--good"
+    : ["failed", "auth_failed"].includes(sync.last_status)
+      ? "seo-pill--bad"
+      : "seo-pill--warn";
 
   return (
     <div className="seo-page">
-      {/* Top website switcher + device/date controls */}
-      <section className="panel" style={{ padding: 18 }}>
-        <div className="seo-header-bar">
-          <div>
-            <div className="eyebrow">Google Search Console · UK Organic Search</div>
-            <h2 style={{ margin: "4px 0 0" }}>SEO Ranking Centre</h2>
-          </div>
-
+      {/* Unified compact command bar: website selector, filters, actions, sync & coverage status */}
+      <section className="seo-command-bar" aria-label="Website selector and synchronisation status">
+        <div className="seo-command-bar__top">
           <div className="seo-site-tabs" role="tablist" aria-label="Select website">
             {SITES.map((s) => (
               <button
@@ -509,6 +552,8 @@ export default function SeoRankingCentrePage() {
                 className={`seo-site-tab${siteKey === s.key ? " is-active" : ""}`}
                 onClick={() => {
                   setSiteKey(s.key);
+                  setError("");
+                  setStatusMessage("");
                   setKwFilters((p) => ({ ...p, category: "all", page: 1 }));
                   setSelectedKeywordId(null);
                 }}
@@ -535,62 +580,82 @@ export default function SeoRankingCentrePage() {
             >
               {RANGES.map((r) => <option key={r.days} value={r.days}>{r.label}</option>)}
             </select>
+            <button type="button" className="seo-btn" disabled={Boolean(busyAction)} onClick={handleVerifyAndMeasure}>
+              {busyAction === "verify" ? "Verifying…" : "Verify Sample"}
+            </button>
+            <button type="button" className="seo-btn seo-btn--primary" disabled={Boolean(busyAction)} onClick={handleManualRefresh}>
+              {busyAction === "refresh" ? "Refreshing…" : "Refresh now"}
+            </button>
           </div>
         </div>
 
-        <div className="seo-disclosure" style={{ marginTop: 14 }}>
-          <span>
-            <strong>Verified property:</strong> <code>{activeSiteMeta.property}</code> · Country: <strong>UK (GBR)</strong> ·{" "}
-            Google Search Console reports impression-weighted average position — not an exact live SERP rank. Finalised dashboards exclude unfinalised provisional records.
-          </span>
-          {overview?.preview_read_only && (
-            <span className="seo-pill seo-pill--warn">
-              Preview Read-Only Mode: database writes blocked to protect production
-            </span>
-          )}
-          {overview?.provisional_latest && (
-            <span className="seo-pill seo-pill--warn">
-              Provisional (excluded from finalised totals): {overview.provisional_latest.date} · {fmtInt(overview.provisional_latest.clicks)} clicks / {fmtInt(overview.provisional_latest.impressions)} impr
-            </span>
-          )}
-        </div>
-      </section>
-
-      {/* Sync status + manual refresh + storage strip */}
-      <section className="seo-sync-strip">
-        <div className="seo-sync-pills">
-          <span className={`seo-pill ${sync.last_status === "success" ? "seo-pill--good" : sync.last_status === "failed" || sync.last_status === "auth_failed" ? "seo-pill--bad" : "seo-pill--warn"}`}>
+        <div className="seo-command-bar__meta">
+          <span className={`seo-pill ${syncStatusClass}`} title={sync.last_error || ""}>
             Sync: {sync.last_status || "not run"}
           </span>
+          <span className="seo-pill seo-pill--good">
+            Latest Google date: {coverage.latest_finalized_date || sync.latest_finalized_date || "Awaiting import"}
+          </span>
+          <span
+            className={`seo-pill ${is28dPartial ? "seo-pill--warn" : Number(coverage.imported_finalized_days || 0) > 0 ? "seo-pill--new" : ""}`}
+            title="Actual finalised Google Search Console dates stored in Supabase (historical backfill disabled)"
+          >
+            Imported: {fmtCoverageSpan(coverage)}{is28dPartial ? " · 28d partial" : ""}
+          </span>
+          {staleObserved > 0 && (
+            <button
+              type="button"
+              className="seo-pill seo-pill--warn seo-pill--btn"
+              title="Keywords observed in the last 14 finalised days, but not on the latest finalised date. Click to inspect."
+              onClick={() => {
+                setKwFilters((p) => ({ ...p, movement: "stale", page: 1 }));
+                setActiveTab("keywords");
+              }}
+            >
+              {fmtInt(staleObserved)} stale obs.
+            </button>
+          )}
           <span className="seo-pill">Last sync: {fmtLondon(sync.last_success_at)}</span>
-          <span className="seo-pill seo-pill--good">Finalised Google date: {sync.latest_finalized_date || "Awaiting first import"}</span>
-          <span className="seo-pill">Next daily run: 06:00 UTC</span>
-          {storage && (
+          <span className="seo-pill">Daily: 06:00 UTC</span>
+          {storage && storage.ok !== false && (
             <span className={`seo-pill ${Number(storage.database_total_gib) > 7.9 ? "seo-pill--bad" : "seo-pill--new"}`}>
-              SEO tables: {storage.seo_total_mb} MiB · DB: {storage.database_total_gib} GiB / 8.0 GiB
+              SEO: {storage.seo_total_mb} / {overview?.site?.storage_budget_mb || 150} MiB · DB: {storage.database_total_gib} GiB
             </span>
           )}
         </div>
-        <div className="seo-controls-row">
-          <button type="button" className="seo-btn" disabled={Boolean(busyAction)} onClick={handleVerifyAndMeasure}>
-            {busyAction === "verify" ? "Verifying…" : "Verify GSC & Measure Sample"}
-          </button>
-          <button type="button" className="seo-btn seo-btn--primary" disabled={Boolean(busyAction)} onClick={handleManualRefresh}>
-            {busyAction === "refresh" ? "Refreshing…" : "Refresh now"}
-          </button>
+
+        <div className="seo-command-bar__note">
+          <span>
+            <strong>Property:</strong> <code>{activeSiteMeta.property}</code> · UK (GBR) · Impression-weighted GSC averages (not exact live SERP ranks); finalised totals exclude provisional days.
+          </span>
+          <span style={{ display: "inline-flex", flexWrap: "wrap", gap: 6 }}>
+            {overview?.preview_read_only && (
+              <span className="seo-pill seo-pill--warn">Preview Read-Only: DB writes blocked</span>
+            )}
+            {overview?.provisional_latest && (
+              <span className="seo-pill seo-pill--warn">
+                Provisional (excluded): {overview.provisional_latest.date} · {fmtInt(overview.provisional_latest.clicks)} clicks / {fmtInt(overview.provisional_latest.impressions)} impr
+              </span>
+            )}
+          </span>
         </div>
       </section>
 
-      {error && <div className="seo-pill seo-pill--bad" style={{ padding: "10px 14px", borderRadius: 12 }}>{error}</div>}
-      {statusMessage && <div className="seo-pill seo-pill--good" style={{ padding: "10px 14px", borderRadius: 12 }}>{statusMessage}</div>}
+      {error && <div className="seo-banner seo-banner--error" role="alert">{error}</div>}
+      {!error && sync.last_error && ["failed", "auth_failed", "incomplete", "paused_budget", "rate_limited"].includes(sync.last_status) && (
+        <div className="seo-banner seo-banner--error" role="alert">
+          Last {activeSiteMeta.label} sync issue ({sync.last_error_kind || sync.last_status}): {sync.last_error}
+        </div>
+      )}
+      {statusMessage && <div className="seo-banner seo-banner--good" role="status">{statusMessage}</div>}
 
       {/* Section navigation */}
       <div className="seo-subtabs" role="tablist">
         {[
-          { id: "overview", label: "Overview & Commercial Watchlists" },
+          { id: "overview", label: "Overview & Watchlists" },
           { id: "keywords", label: `All Keywords (${fmtInt(kwData.total)})` },
           { id: "opportunities", label: "Opportunities & Warnings (9)" },
-          { id: "categories", label: "Categories, Backfill & Cost Control" },
+          { id: "categories", label: "Categories, Sample & Backfill" },
         ].map((tab) => (
           <button
             key={tab.id}
@@ -606,17 +671,124 @@ export default function SeoRankingCentrePage() {
       {/* OVERVIEW + COMMERCIAL WATCHLISTS */}
       {activeTab === "overview" && (
         <>
-          {/* Stuart's Daily Commercial Watchlists */}
-          <section className="panel" style={{ padding: 18 }}>
-            <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 12, alignItems: "center", marginBottom: 12 }}>
-              <div>
-                <div className="eyebrow">Daily Commercial Priority</div>
-                <h3 style={{ margin: "4px 0 0" }}>Commercial Keyword Watchlists — {activeSiteMeta.label}</h3>
+          {/* Headline KPI Cards placed FIRST so useful keyword statistics appear immediately above the fold */}
+          <section className="seo-kpi-grid" aria-label="Headline SEO metrics">
+            <div className="seo-kpi-card">
+              <div className="seo-kpi-card__head">
+                <span className="seo-kpi-card__label">Observed Keywords</span>
+                {staleObserved > 0 && <span className="seo-kpi-card__badge">{fmtInt(staleObserved)} stale</span>}
               </div>
-              <form onSubmit={handleAddTargetKeyword} style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+              <span className="seo-kpi-card__value">{overviewLoading ? "…" : fmtInt(headline.total_observed_keywords)}</span>
+              <span className="seo-kpi-card__sub">
+                {fmtInt(freshObserved)} on latest day · {fmtInt(staleObserved)} stale (1–14d)
+              </span>
+            </div>
+            <div className="seo-kpi-card">
+              <span className="seo-kpi-card__label">Positions 1–3</span>
+              <span className="seo-kpi-card__value" style={{ color: "#15803d" }}>{fmtInt(headline.pos_1_3)}</span>
+              <span className="seo-kpi-card__sub">Top podium (incl. stale)</span>
+            </div>
+            <div className="seo-kpi-card">
+              <span className="seo-kpi-card__label">Positions 4–10</span>
+              <span className="seo-kpi-card__value" style={{ color: "#1d4ed8" }}>{fmtInt(headline.pos_4_10)}</span>
+              <span className="seo-kpi-card__sub">Page one (incl. stale)</span>
+            </div>
+            <div className="seo-kpi-card">
+              <span className="seo-kpi-card__label">Positions 11–20</span>
+              <span className="seo-kpi-card__value" style={{ color: "#b45309" }}>{fmtInt(headline.pos_11_20)}</span>
+              <span className="seo-kpi-card__sub">Striking distance</span>
+            </div>
+            <div className="seo-kpi-card">
+              <span className="seo-kpi-card__label">Positions 21–50</span>
+              <span className="seo-kpi-card__value">{fmtInt(headline.pos_21_50)}</span>
+              <span className="seo-kpi-card__sub">Pages 3–5</span>
+            </div>
+            <div className="seo-kpi-card">
+              <span className="seo-kpi-card__label">Positions 51–100</span>
+              <span className="seo-kpi-card__value">{fmtInt(headline.pos_51_100)}</span>
+              <span className="seo-kpi-card__sub">Deep tail</span>
+            </div>
+            <div className="seo-kpi-card">
+              <span className="seo-kpi-card__label">Improved</span>
+              <span className="seo-kpi-card__value" style={{ color: "#15803d" }}>▲ {fmtInt(headline.improved_keywords)}</span>
+              <span className="seo-kpi-card__sub">
+                {coverage.has_consecutive_prior_day === false ? "Needs consecutive prior day" : "Consecutive day ≥ 0.3 pos"}
+              </span>
+            </div>
+            <div className="seo-kpi-card">
+              <span className="seo-kpi-card__label">Declining</span>
+              <span className="seo-kpi-card__value" style={{ color: "#b91c1c" }}>▼ {fmtInt(headline.declining_keywords)}</span>
+              <span className="seo-kpi-card__sub">
+                {coverage.has_consecutive_prior_day === false ? "Needs consecutive prior day" : "Consecutive day ≤ -0.3 pos"}
+              </span>
+            </div>
+            <div className="seo-kpi-card">
+              <div className="seo-kpi-card__head">
+                <span className="seo-kpi-card__label">Newly Discovered</span>
+                {Number(coverage.imported_finalized_days || 0) > 0 && Number(coverage.imported_finalized_days || 0) < 14 && (
+                  <span className="seo-kpi-card__badge">Short history</span>
+                )}
+              </div>
+              <span className="seo-kpi-card__value" style={{ color: "#1d4ed8" }}>{fmtInt(headline.newly_discovered_keywords)}</span>
+              <span className="seo-kpi-card__sub">
+                {Number(coverage.imported_finalized_days || 0) > 0 && Number(coverage.imported_finalized_days || 0) < 14
+                  ? `New within ${coverage.imported_finalized_days}d imported`
+                  : "First seen last 7d"}
+              </span>
+            </div>
+            <div className="seo-kpi-card">
+              <div className="seo-kpi-card__head">
+                <span className="seo-kpi-card__label">No Longer Observed</span>
+                {Number(coverage.imported_finalized_days || 0) > 0 && !coverage.has_prev_28d_baseline && (
+                  <span className="seo-kpi-card__badge">No baseline</span>
+                )}
+              </div>
+              <span className="seo-kpi-card__value" style={{ color: "#64748b" }}>
+                {Number(coverage.imported_finalized_days || 0) > 0 && !coverage.has_prev_28d_baseline
+                  ? "—"
+                  : fmtInt(headline.disappeared_keywords)}
+              </span>
+              <span className="seo-kpi-card__sub">
+                {Number(coverage.imported_finalized_days || 0) > 0 && !coverage.has_prev_28d_baseline
+                  ? "Needs >28d imported history"
+                  : "Seen prior 28d only"}
+              </span>
+            </div>
+            <div className="seo-kpi-card">
+              <div className="seo-kpi-card__head">
+                <span className="seo-kpi-card__label">Clicks &amp; Impr ({window28Label})</span>
+                {is28dPartial && <span className="seo-kpi-card__badge">Partial</span>}
+              </div>
+              <span className="seo-kpi-card__value">{fmtInt(headline.total_clicks_28d)}</span>
+              <span className="seo-kpi-card__sub">
+                {fmtInt(headline.total_impressions_28d)} impr{is28dPartial ? ` · ${coverage.days_in_28d_window} of 28d imported` : ""}
+              </span>
+            </div>
+            <div className="seo-kpi-card">
+              <div className="seo-kpi-card__head">
+                <span className="seo-kpi-card__label">Avg Pos &amp; CTR ({window28Label})</span>
+                {is28dPartial && <span className="seo-kpi-card__badge">Partial</span>}
+              </div>
+              <span className="seo-kpi-card__value">{fmtPos(headline.overall_avg_position)}</span>
+              <span className="seo-kpi-card__sub">CTR {fmtCtr(headline.overall_ctr)} · weighted</span>
+            </div>
+          </section>
+
+          {/* Commercial Keyword Watchlists */}
+          <section className="panel">
+            <div className="seo-section-head">
+              <div>
+                <h3>Commercial Keyword Watchlists — {activeSiteMeta.label}</h3>
+                {is28dPartial && (
+                  <div style={{ fontSize: 11.5, color: "#92400e", marginTop: 2 }}>
+                    Incomplete 28-day period: category clicks &amp; impressions reflect {coverage.days_in_28d_window} imported finalised days ({coverage.earliest_finalized_date} – {coverage.latest_finalized_date}).
+                  </div>
+                )}
+              </div>
+              <form onSubmit={handleAddTargetKeyword} style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
                 <input
                   className="seo-input"
-                  placeholder="Add target keyword to track…"
+                  placeholder="Add target keyword…"
                   value={newTargetQuery}
                   onChange={(e) => setNewTargetQuery(e.target.value)}
                 />
@@ -625,7 +797,7 @@ export default function SeoRankingCentrePage() {
                   value={newTargetCategory}
                   onChange={(e) => setNewTargetCategory(e.target.value)}
                 >
-                  <option value="">Auto-classify category</option>
+                  <option value="">Auto-classify</option>
                   {categories.map((c) => <option key={c.slug} value={c.slug}>{c.label}</option>)}
                 </select>
                 <button type="submit" className="seo-btn seo-btn--primary" disabled={busyAction === "addTarget"}>
@@ -645,26 +817,31 @@ export default function SeoRankingCentrePage() {
                     setActiveTab("keywords");
                   }}
                 >
-                  <div style={{ display: "flex", justifyContent: "space-between", gap: 8, alignItems: "center" }}>
-                    <strong style={{ fontSize: 14, color: "#0f172a" }}>{cat.label}</strong>
+                  <div style={{ display: "flex", justifyContent: "space-between", gap: 6, alignItems: "center" }}>
+                    <strong style={{ fontSize: 13, color: "#0f172a" }}>{cat.label}</strong>
                     <span className="seo-pill">{fmtInt(cat.keyword_count)} kw</span>
                   </div>
-                  <div style={{ display: "flex", gap: 12, fontSize: 12, color: "#475569" }}>
+                  <div style={{ display: "flex", gap: 10, fontSize: 11.5, color: "#475569", flexWrap: "wrap" }}>
                     <span>Avg pos: <strong>{fmtPos(cat.avg_position)}</strong></span>
                     <span>Top 10: <strong>{fmtInt(cat.top_10_count)}</strong></span>
+                    {Number(cat.stale_count || 0) > 0 && (
+                      <span style={{ color: "#92400e" }}>Stale: <strong>{fmtInt(cat.stale_count)}</strong></span>
+                    )}
                   </div>
-                  <div style={{ display: "flex", gap: 10, fontSize: 12 }}>
+                  <div style={{ display: "flex", gap: 8, fontSize: 11.5 }}>
                     <span className="seo-move seo-move--up">▲ {cat.improved}</span>
                     <span className="seo-move seo-move--down">▼ {cat.declining}</span>
-                    <span style={{ color: "#64748b", marginLeft: "auto" }}>{fmtInt(cat.clicks_28d)} clicks / {fmtInt(cat.impressions_28d)} impr</span>
+                    <span style={{ color: "#64748b", marginLeft: "auto" }}>
+                      {fmtInt(cat.clicks_28d)} clicks / {fmtInt(cat.impressions_28d)} impr ({window28Label})
+                    </span>
                   </div>
                 </button>
               ))}
             </div>
 
             {(overview?.favourites || []).length > 0 && (
-              <div style={{ marginTop: 16 }}>
-                <h4 style={{ margin: "0 0 8px", fontSize: 14 }}>Starred Watchlist Keywords ({overview.favourites.length})</h4>
+              <div style={{ marginTop: 12 }}>
+                <h4 style={{ margin: "0 0 6px", fontSize: 13.5 }}>Starred Watchlist Keywords ({overview.favourites.length})</h4>
                 <div className="seo-table-wrap">
                   <table className="seo-table">
                     <thead>
@@ -674,8 +851,8 @@ export default function SeoRankingCentrePage() {
                         <th>Daily</th>
                         <th>7d</th>
                         <th>28d</th>
-                        <th>Impr (28d)</th>
-                        <th>Clicks (28d)</th>
+                        <th>Impr ({window28Label})</th>
+                        <th>Clicks ({window28Label})</th>
                         <th>Category</th>
                       </tr>
                     </thead>
@@ -690,7 +867,11 @@ export default function SeoRankingCentrePage() {
                           </td>
                           <td>
                             <strong>{fmtPos(row.latest_position)}</strong>
-                            {row.is_stale && <span className="seo-pill seo-pill--warn" style={{ marginLeft: 6 }}>{row.days_since_observed}d stale</span>}
+                            {row.is_stale && (
+                              <span className="seo-pill seo-pill--warn" style={{ marginLeft: 6 }} title={`Last observed on ${row.latest_date || "earlier day"}`}>
+                                {row.days_since_observed}d stale
+                              </span>
+                            )}
                           </td>
                           <td>
                             <MovementCell
@@ -717,73 +898,14 @@ export default function SeoRankingCentrePage() {
             )}
           </section>
 
-          {/* Headline KPI Cards (all 12 required metrics) */}
-          <section className="seo-kpi-grid" aria-label="Headline SEO metrics">
-            <div className="seo-kpi-card">
-              <span className="seo-kpi-card__label">Observed Keywords</span>
-              <span className="seo-kpi-card__value">{overviewLoading ? "…" : fmtInt(headline.total_observed_keywords)}</span>
-              <span className="seo-kpi-card__sub">Active UK queries</span>
-            </div>
-            <div className="seo-kpi-card">
-              <span className="seo-kpi-card__label">Positions 1–3</span>
-              <span className="seo-kpi-card__value" style={{ color: "#15803d" }}>{fmtInt(headline.pos_1_3)}</span>
-              <span className="seo-kpi-card__sub">Top podium</span>
-            </div>
-            <div className="seo-kpi-card">
-              <span className="seo-kpi-card__label">Positions 4–10</span>
-              <span className="seo-kpi-card__value" style={{ color: "#1d4ed8" }}>{fmtInt(headline.pos_4_10)}</span>
-              <span className="seo-kpi-card__sub">Page one</span>
-            </div>
-            <div className="seo-kpi-card">
-              <span className="seo-kpi-card__label">Positions 11–20</span>
-              <span className="seo-kpi-card__value" style={{ color: "#b45309" }}>{fmtInt(headline.pos_11_20)}</span>
-              <span className="seo-kpi-card__sub">Striking distance</span>
-            </div>
-            <div className="seo-kpi-card">
-              <span className="seo-kpi-card__label">Positions 21–50</span>
-              <span className="seo-kpi-card__value">{fmtInt(headline.pos_21_50)}</span>
-              <span className="seo-kpi-card__sub">Pages 3–5</span>
-            </div>
-            <div className="seo-kpi-card">
-              <span className="seo-kpi-card__label">Positions 51–100</span>
-              <span className="seo-kpi-card__value">{fmtInt(headline.pos_51_100)}</span>
-              <span className="seo-kpi-card__sub">Deep tail</span>
-            </div>
-            <div className="seo-kpi-card">
-              <span className="seo-kpi-card__label">Improved</span>
-              <span className="seo-kpi-card__value" style={{ color: "#15803d" }}>▲ {fmtInt(headline.improved_keywords)}</span>
-              <span className="seo-kpi-card__sub">Daily gain ≥ 0.3 pos</span>
-            </div>
-            <div className="seo-kpi-card">
-              <span className="seo-kpi-card__label">Declining</span>
-              <span className="seo-kpi-card__value" style={{ color: "#b91c1c" }}>▼ {fmtInt(headline.declining_keywords)}</span>
-              <span className="seo-kpi-card__sub">Daily drop ≥ 0.3 pos</span>
-            </div>
-            <div className="seo-kpi-card">
-              <span className="seo-kpi-card__label">Newly Discovered</span>
-              <span className="seo-kpi-card__value" style={{ color: "#1d4ed8" }}>{fmtInt(headline.newly_discovered_keywords)}</span>
-              <span className="seo-kpi-card__sub">First seen last 7d</span>
-            </div>
-            <div className="seo-kpi-card">
-              <span className="seo-kpi-card__label">No Longer Observed</span>
-              <span className="seo-kpi-card__value" style={{ color: "#64748b" }}>{fmtInt(headline.disappeared_keywords)}</span>
-              <span className="seo-kpi-card__sub">Seen prior 28d only</span>
-            </div>
-            <div className="seo-kpi-card">
-              <span className="seo-kpi-card__label">28d Impressions & Clicks</span>
-              <span className="seo-kpi-card__value">{fmtInt(headline.total_clicks_28d)}</span>
-              <span className="seo-kpi-card__sub">{fmtInt(headline.total_impressions_28d)} impressions</span>
-            </div>
-            <div className="seo-kpi-card">
-              <span className="seo-kpi-card__label">Overall Avg Pos & CTR</span>
-              <span className="seo-kpi-card__value">{fmtPos(headline.overall_avg_position)}</span>
-              <span className="seo-kpi-card__sub">CTR {fmtCtr(headline.overall_ctr)} (impression-weighted)</span>
-            </div>
-          </section>
-
           {/* Ranking Distribution Bar */}
-          <section className="panel" style={{ padding: 18 }}>
-            <h3 style={{ margin: "0 0 6px" }}>Ranking Distribution ({activeSiteMeta.label})</h3>
+          <section className="panel">
+            <div className="seo-section-head" style={{ marginBottom: 4 }}>
+              <h3>Ranking Distribution ({activeSiteMeta.label})</h3>
+              <span style={{ fontSize: 11.5, color: "#64748b" }}>
+                {fmtInt(freshObserved)} observed on {coverage.latest_finalized_date || "latest day"} · {fmtInt(staleObserved)} stale (last seen 1–14d prior)
+              </span>
+            </div>
             <div className="seo-dist-bar" role="img" aria-label="Keyword ranking distribution">
               {[
                 { key: "pos_1_3", color: "#16a34a", label: "1–3" },
@@ -803,7 +925,7 @@ export default function SeoRankingCentrePage() {
                 ) : null;
               })}
             </div>
-            <div style={{ display: "flex", flexWrap: "wrap", gap: 16, fontSize: 12, color: "#475569" }}>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 14, fontSize: 12, color: "#475569" }}>
               <span><strong style={{ color: "#16a34a" }}>■ 1–3:</strong> {fmtInt(headline.pos_1_3)}</span>
               <span><strong style={{ color: "#2563eb" }}>■ 4–10:</strong> {fmtInt(headline.pos_4_10)}</span>
               <span><strong style={{ color: "#f59e0b" }}>■ 11–20:</strong> {fmtInt(headline.pos_11_20)}</span>
@@ -816,13 +938,13 @@ export default function SeoRankingCentrePage() {
           <section className="seo-charts-grid">
             <DualLineChart
               data={overview?.daily_series || []}
-              title={`Daily Clicks & Impressions (${days}d)`}
+              title={`Daily Clicks & Impressions (${isRangePartial ? `${coverage.days_in_selected_range} of ${days}d imported` : `${days}d`})`}
               seriesA={{ key: "clicks", label: "Clicks", color: "#1d4ed8" }}
               seriesB={{ key: "impressions", label: "Impressions (scaled)", color: "#16a34a" }}
             />
             <DualLineChart
               data={overview?.daily_series || []}
-              title={`Impression-Weighted Average Position (${days}d · higher is better)`}
+              title={`Impression-Weighted Avg Position (${isRangePartial ? `${coverage.days_in_selected_range} of ${days}d imported` : `${days}d`} · higher is better)`}
               seriesA={{ key: "position", label: "Avg Position", color: "#7c3aed" }}
               invertY
             />
@@ -832,7 +954,22 @@ export default function SeoRankingCentrePage() {
 
       {/* COMPREHENSIVE KEYWORD TABLE */}
       {activeTab === "keywords" && (
-        <section className="panel" style={{ padding: 18 }}>
+        <section className="panel">
+          {(is28dPartial || staleObserved > 0) && (
+            <div className="seo-banner seo-banner--warn" style={{ marginBottom: 10 }}>
+              <strong>Reporting coverage:</strong> {fmtCoverageSpan(coverage)}.{" "}
+              {is28dPartial && (
+                <span>
+                  Impressions &amp; clicks sum the <strong>{coverage.days_in_28d_window}</strong> imported finalised days (28d/90d comparison deltas remain <code>—</code> until those historical dates exist).{" "}
+                </span>
+              )}
+              {staleObserved > 0 && (
+                <span>
+                  <strong>{fmtInt(staleObserved)}</strong> keywords are marked <strong>Stale</strong> (observed within the last 14 finalised days, but absent on {coverage.latest_finalized_date || "the latest finalised day"}).
+                </span>
+              )}
+            </div>
+          )}
           <div className="seo-filter-bar">
             <input
               className="seo-input"
@@ -920,8 +1057,8 @@ export default function SeoRankingCentrePage() {
                   <th><button type="button" onClick={() => handleSort("delta_7d")}>7d</button></th>
                   <th><button type="button" onClick={() => handleSort("delta_28d")}>28d</button></th>
                   <th><button type="button" onClick={() => handleSort("delta_90d")}>90d</button></th>
-                  <th><button type="button" onClick={() => handleSort("impressions_28d")}>Impr (28d)</button></th>
-                  <th><button type="button" onClick={() => handleSort("clicks_28d")}>Clicks (28d)</button></th>
+                  <th><button type="button" onClick={() => handleSort("impressions_28d")}>Impr ({window28Label})</button></th>
+                  <th><button type="button" onClick={() => handleSort("clicks_28d")}>Clicks ({window28Label})</button></th>
                   <th><button type="button" onClick={() => handleSort("ctr_28d")}>CTR</button></th>
                   <th>Ranking Page</th>
                   <th>Category</th>
@@ -1020,18 +1157,23 @@ export default function SeoRankingCentrePage() {
 
       {/* OPPORTUNITIES & WARNINGS (ALL 9 VIEWS) */}
       {activeTab === "opportunities" && (
-        <section className="panel" style={{ padding: 18 }}>
-          <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 12, alignItems: "center", marginBottom: 14 }}>
+        <section className="panel">
+          <div className="seo-section-head">
             <div>
-              <div className="eyebrow">Noise-Filtered Commercial Intelligence</div>
-              <h3 style={{ margin: "4px 0 0" }}>SEO Opportunities & Warnings</h3>
+              <h3>SEO Opportunities &amp; Warnings</h3>
+              <div style={{ fontSize: 11.5, color: "#64748b", marginTop: 2 }}>
+                Coverage: {fmtCoverageSpan(oppCoverage)}
+                {!oppCoverage.is_28d_complete && Number(oppCoverage.imported_finalized_days || 0) > 0
+                  ? ` · Partial 28d period (${oppCoverage.days_in_28d_window}/28d)`
+                  : ""}
+              </div>
             </div>
-            <label style={{ display: "inline-flex", alignItems: "center", gap: 8, fontSize: 13 }}>
-              Min 28d impressions threshold:
+            <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12.5 }}>
+              Min impressions ({oppWindow28Label}):
               <input
                 type="number"
                 className="seo-input"
-                style={{ width: 90 }}
+                style={{ width: 84 }}
                 min="1"
                 value={minOppImpressions}
                 onChange={(e) => setMinOppImpressions(Math.max(1, Number(e.target.value || 20)))}
@@ -1039,7 +1181,7 @@ export default function SeoRankingCentrePage() {
             </label>
           </div>
 
-          <div className="seo-subtabs" style={{ marginBottom: 14 }}>
+          <div className="seo-subtabs" style={{ marginBottom: 10 }}>
             {OPPORTUNITY_TABS.map((t) => {
               const count = Array.isArray(oppData?.[t.key]) ? oppData[t.key].length : 0;
               return (
@@ -1055,6 +1197,12 @@ export default function SeoRankingCentrePage() {
             })}
           </div>
 
+          {needsPrev28BaselineTab && !oppCoverage.has_prev_28d_baseline && (
+            <div className="seo-banner seo-banner--warn" style={{ marginBottom: 10 }}>
+              <strong>Prior 28-day baseline not yet imported:</strong> this view compares the recent 28-day window against the previous 28 days (days 29–56). Currently only {fmtInt(oppCoverage.imported_finalized_days)} finalised day(s) are stored.
+            </div>
+          )}
+
           {oppLoading ? (
             <p>Calculating opportunities and warnings…</p>
           ) : oppTab === "pages_losing_traffic" ? (
@@ -1063,13 +1211,13 @@ export default function SeoRankingCentrePage() {
                 <thead>
                   <tr>
                     <th>Page Path</th>
-                    <th>Clicks (28d)</th>
+                    <th>Clicks ({oppWindow28Label})</th>
                     <th>Prev 28d</th>
                     <th>Click Change</th>
-                    <th>Impr (28d)</th>
+                    <th>Impr ({oppWindow28Label})</th>
                     <th>Prev 28d</th>
                     <th>Impr Drop</th>
-                    <th>Avg Pos (28d)</th>
+                    <th>Avg Pos ({oppWindow28Label})</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -1086,7 +1234,9 @@ export default function SeoRankingCentrePage() {
                     </tr>
                   ))}
                   {!(oppData?.pages_losing_traffic || []).length && (
-                    <tr><td colSpan={8} style={{ textAlign: "center", padding: 20, color: "#64748b" }}>No pages flagged above threshold.</td></tr>
+                    <tr><td colSpan={8} style={{ textAlign: "center", padding: 18, color: "#64748b" }}>
+                      {oppCoverage.has_prev_28d_baseline ? "No pages flagged above threshold." : "Awaiting >28 days of finalised history for prior-period comparison."}
+                    </td></tr>
                   )}
                 </tbody>
               </table>
@@ -1098,7 +1248,7 @@ export default function SeoRankingCentrePage() {
                   <tr>
                     <th>Keyword</th>
                     <th>Competing URLs</th>
-                    <th>Total Impr (28d)</th>
+                    <th>Total Impr ({oppWindow28Label})</th>
                     <th>Primary Page</th>
                     <th>Primary Share</th>
                     <th>Secondary Share</th>
@@ -1120,7 +1270,7 @@ export default function SeoRankingCentrePage() {
                     </tr>
                   ))}
                   {!(oppData?.keyword_cannibalisation || []).length && (
-                    <tr><td colSpan={6} style={{ textAlign: "center", padding: 20, color: "#64748b" }}>No cannibalisation clusters detected above threshold.</td></tr>
+                    <tr><td colSpan={6} style={{ textAlign: "center", padding: 18, color: "#64748b" }}>No cannibalisation clusters detected above threshold.</td></tr>
                   )}
                 </tbody>
               </table>
@@ -1132,10 +1282,10 @@ export default function SeoRankingCentrePage() {
                   <tr>
                     <th>Keyword</th>
                     <th>Latest Pos</th>
-                    <th>28d Rolling Pos</th>
-                    <th>28d Move</th>
-                    <th>Impr (28d)</th>
-                    <th>Clicks (28d)</th>
+                    <th>Rolling Pos ({oppWindow28Label})</th>
+                    <th>Move</th>
+                    <th>Impr ({oppWindow28Label})</th>
+                    <th>Clicks ({oppWindow28Label})</th>
                     <th>CTR</th>
                     <th>Category</th>
                     <th>Detail</th>
@@ -1149,7 +1299,14 @@ export default function SeoRankingCentrePage() {
                           {row.query}
                         </button>
                       </td>
-                      <td><strong>{fmtPos(row.latest_position)}</strong></td>
+                      <td>
+                        <strong>{fmtPos(row.latest_position)}</strong>
+                        {row.is_stale && (
+                          <span className="seo-pill seo-pill--warn" style={{ marginLeft: 5 }} title={`Last observed ${row.latest_date || ""}`}>
+                            {row.days_since_observed}d stale
+                          </span>
+                        )}
+                      </td>
                       <td>{fmtPos(row.rolling_28d_position)}</td>
                       <td><MovementCell delta={row.delta_28d ?? row.delta_7d} status={row.movement_status} /></td>
                       <td>{fmtInt(row.impressions_28d)}</td>
@@ -1168,7 +1325,11 @@ export default function SeoRankingCentrePage() {
                     </tr>
                   ))}
                   {!(oppData?.[oppTab] || []).length && (
-                    <tr><td colSpan={9} style={{ textAlign: "center", padding: 20, color: "#64748b" }}>No keywords flagged for this view above {minOppImpressions} impressions.</td></tr>
+                    <tr><td colSpan={9} style={{ textAlign: "center", padding: 18, color: "#64748b" }}>
+                      {needsPrev28BaselineTab && !oppCoverage.has_prev_28d_baseline
+                        ? "Awaiting >28 days of finalised history for prior-period comparison."
+                        : `No keywords flagged for this view above ${minOppImpressions} impressions.`}
+                    </td></tr>
                   )}
                 </tbody>
               </table>
@@ -1180,15 +1341,20 @@ export default function SeoRankingCentrePage() {
       {/* CATEGORIES, BACKFILL & COST CONTROL */}
       {activeTab === "categories" && (
         <div className="seo-opp-grid">
-          <section className="panel" style={{ padding: 18 }}>
-            <div className="eyebrow">Cost Control & Supabase Capacity Guard</div>
-            <h3 style={{ margin: "4px 0 8px" }}>Sample Storage Measurement & Controlled Historical Backfill</h3>
-            <p style={{ fontSize: 13, color: "#475569", marginTop: 0 }}>
-              Supabase currently runs close to its 8.0 GiB included tier. Historical backfill stays paused until you run
-              <strong> Verify GSC &amp; Measure Sample</strong> and confirm the 12-month and 24-month storage projections fit within budget.
-            </p>
+          <section className="panel">
+            <div className="seo-section-head">
+              <div>
+                <h3>Sample Storage Measurement &amp; Controlled Historical Backfill</h3>
+                <p style={{ fontSize: 12.5, color: "#475569", margin: "4px 0 0" }}>
+                  Historical backfill remains disabled until you run <strong>Verify Sample</strong> in production and confirm the 12-month and 24-month projections fit inside the {overview?.site?.storage_budget_mb || 150} MiB SEO storage ceiling.
+                </p>
+              </div>
+              <button type="button" className="seo-btn" disabled={Boolean(busyAction)} onClick={handleVerifyAndMeasure}>
+                {busyAction === "verify" ? "Verifying…" : "Run Production Sample Verification"}
+              </button>
+            </div>
 
-            <div className="seo-sync-pills" style={{ marginBottom: 14 }}>
+            <div className="seo-sync-pills" style={{ marginBottom: 10 }}>
               <span className="seo-pill">Backfill status: <strong>{sync.backfill_status || "sample_pending"}</strong></span>
               <span className={`seo-pill ${sync.property_verified_at ? "seo-pill--good" : "seo-pill--warn"}`}>
                 Property verified: {sync.property_verified_at ? fmtLondon(sync.property_verified_at) : "Pending"}
@@ -1197,7 +1363,7 @@ export default function SeoRankingCentrePage() {
                 Sample measured: {sync.sample_measured_at ? fmtLondon(sync.sample_measured_at) : "Pending"}
               </span>
               <span className={`seo-pill ${sync.backfill_approved_at ? "seo-pill--good" : "seo-pill--warn"}`}>
-                Server approval: {sync.backfill_approved_at ? `${fmtLondon(sync.backfill_approved_at)} (${sync.backfill_approved_by || "CRM"})` : "Not approved"}
+                Server approval: {sync.backfill_approved_at ? `${fmtLondon(sync.backfill_approved_at)} (${sync.backfill_approved_by || "CRM"})` : "Not approved (disabled)"}
               </span>
               <span className="seo-pill">
                 Progress: {fmtInt(sync.backfill_days_completed)} / {fmtInt(sync.backfill_days_total || 485)} days
@@ -1205,8 +1371,8 @@ export default function SeoRankingCentrePage() {
               <span className="seo-pill">Ceilings: {overview?.site?.storage_budget_mb || 150} MiB SEO · {overview?.site?.max_db_gib || 7.90} GiB DB</span>
             </div>
 
-            <div style={{ display: "flex", flexWrap: "wrap", gap: 12, alignItems: "center", marginBottom: 14 }}>
-              <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 13 }}>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 10, alignItems: "center", marginBottom: 12 }}>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12.5 }}>
                 <input
                   type="checkbox"
                   checked={confirmSampleReviewed}
@@ -1232,7 +1398,7 @@ export default function SeoRankingCentrePage() {
               </button>
             </div>
 
-            {verifyReport?.verification && (
+            {displayedSampleProperties.length > 0 && (
               <div className="seo-table-wrap">
                 <table className="seo-table">
                   <thead>
@@ -1247,7 +1413,7 @@ export default function SeoRankingCentrePage() {
                     </tr>
                   </thead>
                   <tbody>
-                    {verifyReport.verification.properties.map((p) => (
+                    {displayedSampleProperties.map((p) => (
                       <tr key={p.site_key}>
                         <td><strong>{p.label}</strong><br /><code style={{ fontSize: 11 }}>{p.gsc_property}</code></td>
                         <td>{p.accessible ? <span className="seo-pill seo-pill--good">{p.permission_level}</span> : <span className="seo-pill seo-pill--bad">{p.error}</span>}</td>
@@ -1264,7 +1430,7 @@ export default function SeoRankingCentrePage() {
             )}
           </section>
 
-          <section className="panel" style={{ padding: 18 }}>
+          <section className="panel">
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
               <h3 style={{ margin: 0 }}>Editable Commercial Categories — {activeSiteMeta.label}</h3>
               <button
@@ -1362,14 +1528,20 @@ export default function SeoRankingCentrePage() {
                 />
 
                 <div>
-                  <h3 style={{ margin: "0 0 8px", fontSize: 15 }}>Device Breakdown (28d)</h3>
+                  <h3 style={{ margin: "0 0 8px", fontSize: 15 }}>Device Breakdown ({window28Label})</h3>
+                  {Array.isArray(keywordDetail.provisional_observations) && keywordDetail.provisional_observations.length > 0 && (
+                    <div className="seo-banner seo-banner--warn" style={{ marginBottom: 8 }}>
+                      Provisional observation excluded from finalised chart:{" "}
+                      {keywordDetail.provisional_observations.map((p) => `${p.date} (pos ${fmtPos(p.position)}, ${fmtInt(p.clicks)} clicks / ${fmtInt(p.impressions)} impr)`).join(" · ")}
+                    </div>
+                  )}
                   <div className="seo-table-wrap">
                     <table className="seo-table">
                       <thead>
                         <tr>
                           <th>Device</th>
                           <th>Latest Pos</th>
-                          <th>28d Avg Pos</th>
+                          <th>Avg Pos ({window28Label})</th>
                           <th>7d Move</th>
                           <th>Impressions</th>
                           <th>Clicks</th>
@@ -1380,7 +1552,14 @@ export default function SeoRankingCentrePage() {
                         {(keywordDetail.device_breakdown || []).map((d) => (
                           <tr key={d.device}>
                             <td><strong>{d.label}</strong></td>
-                            <td>{fmtPos(d.latest_position)}</td>
+                            <td>
+                              {fmtPos(d.latest_position)}
+                              {d.is_stale && (
+                                <span className="seo-pill seo-pill--warn" style={{ marginLeft: 5 }}>
+                                  Stale{d.latest_date ? ` (${d.latest_date})` : ""}
+                                </span>
+                              )}
+                            </td>
                             <td>{fmtPos(d.rolling_28d_position)}</td>
                             <td><MovementCell delta={d.delta_7d} /></td>
                             <td>{fmtInt(d.impressions_28d)}</td>

@@ -80,19 +80,48 @@ export async function fetchSeoOpportunities({ site = "vanfinance", device = "all
 }
 
 export async function verifyGscAndMeasureSample() {
-  const response = await fetch("/api/seo-ranking-centre?action=verify", {
+  const response = await fetch("/api/seo-ranking-centre", {
+    method: "POST",
     cache: "no-store",
-    headers: authHeaders(),
+    headers: authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({ action: "verifySample" }),
   });
-  return parseMarketingJsonResponse(response, "Could not verify Google Search Console access.");
+  return parseMarketingJsonResponse(response, "Could not verify Google Search Console access and save sample measurement.");
 }
 
-export async function postSeoAction(body = {}) {
+const ACTION_FALLBACK_ERRORS = Object.freeze({
+  manualRefresh: "Could not refresh Google Search Console rankings.",
+  verifySample: "Could not verify Google Search Console access and save sample measurement.",
+  toggleFavourite: "Could not update keyword watchlist star.",
+  setCategory: "Could not update keyword category.",
+  addTargetKeyword: "Could not add target keyword.",
+  saveCategory: "Could not save keyword category.",
+  reclassifySite: "Could not reclassify site keywords.",
+  setBackfillMode: "Could not update historical backfill status.",
+});
+
+export async function postSeoAction(body = {}, { fallbackMessage } = {}) {
   const response = await fetch("/api/seo-ranking-centre", {
     method: "POST",
     cache: "no-store",
     headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify(body),
   });
-  return parseMarketingJsonResponse(response, "Could not save SEO Ranking Centre change.");
+  const fallback = fallbackMessage || ACTION_FALLBACK_ERRORS[body?.action] || "Could not complete SEO Ranking Centre request.";
+  const cloned = response.clone();
+  try {
+    return await parseMarketingJsonResponse(response, fallback);
+  } catch (err) {
+    const payload = await cloned.json().catch(() => null);
+    if (payload && typeof payload === "object") {
+      err.payload = payload;
+      const siteErr = Array.isArray(payload.sites)
+        ? payload.sites.map((s) => s?.error || s?.incomplete_reason || (s?.reason === "already_running" ? "A sync is already running for this website." : "")).filter(Boolean).join(" · ")
+        : "";
+      if (siteErr && (!payload.error && !payload.message)) {
+        err.message = siteErr;
+      }
+    }
+    throw err;
+  }
 }
