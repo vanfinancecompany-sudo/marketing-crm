@@ -1,6 +1,7 @@
 // Scheduled daily (06:00 UTC) and authenticated manual/backfill Google Search Console sync worker.
 // Protected by CRON_SECRET (Vercel cron) or MARKETING_CUSTOMER_DATABASE_API_KEY via timingSafeEqual.
-// Never consumes AI credits or depends on an AI agent.
+// Enforces: Preview write protection, shared execution time budget, server-side backfill approval,
+// fail-closed storage guard, and strict incomplete-import reporting (never marks partial runs as success).
 
 import { timingSafeEqual } from "node:crypto";
 import { createClient } from "@supabase/supabase-js";
@@ -8,9 +9,15 @@ import { withCronHealth } from "../lib/cronHealthTelemetry.js";
 import {
   MANUAL_REFRESH_COOLDOWN_MS,
   SEO_SITE_LIST,
+  SHARED_SYNC_TIME_BUDGET_MS,
+  assertDatabaseWriteAllowed,
   resolveSeoSite,
+  resolveSupabaseCredentials,
 } from "../lib/seoRankingConfig.js";
-import { runSeoSync } from "../lib/seoRankingSync.js";
+import {
+  assertBackfillEligibility,
+  runSeoSync,
+} from "../lib/seoRankingSync.js";
 
 export const config = { maxDuration: 300 };
 
@@ -35,10 +42,11 @@ export function authorizeSeoSync(request, environment = process.env) {
 }
 
 function getSupabase(environment = process.env) {
-  if (!environment.SUPABASE_URL || !environment.SUPABASE_SERVICE_ROLE_KEY) {
+  const { url, serviceRoleKey } = resolveSupabaseCredentials(environment);
+  if (!url || !serviceRoleKey) {
     throw new Error("Supabase server credentials are not configured.");
   }
-  return createClient(environment.SUPABASE_URL, environment.SUPABASE_SERVICE_ROLE_KEY, {
+  return createClient(url, serviceRoleKey, {
     auth: { persistSession: false, autoRefreshToken: false },
   });
 }
@@ -66,6 +74,9 @@ async function handler(request, response) {
   }
 
   try {
+    // Hard Preview isolation: block any write in Vercel Preview unless isolated DB is explicitly configured
+    assertDatabaseWriteAllowed(process.env);
+
     const db = getSupabase();
     const body = request.method === "POST" ? parseBody(request) : {};
     const requestedSite = request.query?.site || body.site;
@@ -74,37 +85,55 @@ async function handler(request, response) {
       return response.status(400).json({ ok: false, error: "Unknown website key." });
     }
 
-    // Automatic daily cron: runs daily finalized + 7-day recheck for both websites,
-    // and advances resumable backfill ONLY if backfill_status is explicitly set to 'running'.
+    // Single shared deadline across the entire Vercel function invocation (daily + backfill)
+    const sharedDeadlineMs = Date.now() + SHARED_SYNC_TIME_BUDGET_MS;
+
     if (access === "cron" && request.method === "GET") {
-      const dailyResult = await runSeoSync({ db, sites, mode: "daily" });
+      const dailyResult = await runSeoSync({ db, sites, mode: "daily", deadlineMs: sharedDeadlineMs });
       const { data: states } = await db
         .from("seo_sync_state")
-        .select("site_id,backfill_status")
+        .select("site_id,backfill_status,backfill_approved_at,sample_verified_ok,property_verified_at")
         .eq("backfill_status", "running");
-      const activeBackfillIds = new Set((states || []).map((s) => s.site_id));
+
+      const activeBackfillIds = new Set(
+        (states || [])
+          .filter((s) => s.backfill_approved_at && s.sample_verified_ok && s.property_verified_at)
+          .map((s) => s.site_id),
+      );
       const backfillSites = sites.filter((s) => activeBackfillIds.has(s.siteId));
       let backfillResult = null;
-      if (backfillSites.length) {
+      if (backfillSites.length && Date.now() < sharedDeadlineMs - 20_000) {
         backfillResult = await runSeoSync({
           db,
           sites: backfillSites,
           mode: "backfill",
           maxBackfillDaysPerRun: 7,
-          timeBudgetMs: 120_000,
+          deadlineMs: sharedDeadlineMs,
         });
       }
-      const ok = dailyResult.ok && (!backfillResult || backfillResult.ok);
-      return response.status(ok ? 200 : 207).json({
-        ok,
+
+      const complete = Boolean(dailyResult.complete && (!backfillResult || backfillResult.complete));
+      const ok = Boolean(dailyResult.ok && (!backfillResult || backfillResult.ok));
+      const anyFailed = dailyResult.state === "failed" || backfillResult?.state === "failed";
+      const status = anyFailed ? 500 : complete ? 200 : 207;
+
+      return response.status(status).json({
+        ok: ok && complete,
+        complete,
+        state: anyFailed ? "failed" : complete ? "success" : "partial",
         daily: dailyResult,
         backfill: backfillResult,
       });
     }
 
-    // Operator manual refresh / backfill chunk with strict server-side rate-limit cooldown
     const mode = body.mode === "backfill" ? "backfill" : "manual";
-    if (mode === "manual") {
+
+    // Server-side backfill approval enforcement on operator backfill endpoint
+    if (mode === "backfill") {
+      for (const site of sites) {
+        await assertBackfillEligibility(db, site.siteId, { requireExistingApproval: true });
+      }
+    } else {
       const { data: states } = await db
         .from("seo_sync_state")
         .select("site_id,last_manual_refresh_at")
@@ -125,13 +154,21 @@ async function handler(request, response) {
     }
 
     const maxDays = Math.max(1, Math.min(20, Number(body.maxBackfillDays || 7)));
-    const result = await runSeoSync({ db, sites, mode, maxBackfillDaysPerRun: maxDays });
-    return response.status(result.ok ? 200 : 207).json(result);
+    const result = await runSeoSync({
+      db,
+      sites,
+      mode,
+      maxBackfillDaysPerRun: maxDays,
+      deadlineMs: sharedDeadlineMs,
+    });
+    const status = result.state === "failed" ? 500 : result.complete ? 200 : 207;
+    return response.status(status).json(result);
   } catch (error) {
-    console.error("[seo-ranking-sync] failed", { message: String(error?.message || error).slice(0, 250) });
-    return response.status(500).json({
+    const code = Number(error?.status) || 500;
+    console.error("[seo-ranking-sync] failed", { status: code, message: String(error?.message || error).slice(0, 250) });
+    return response.status(code).json({
       ok: false,
-      error: String(error?.message || "SEO Ranking Centre synchronisation failed.").slice(0, 300),
+      error: String(error?.message || "SEO Ranking Centre synchronisation failed.").slice(0, 350),
     });
   }
 }

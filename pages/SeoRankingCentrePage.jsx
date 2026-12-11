@@ -66,11 +66,34 @@ function fmtLondon(iso) {
   return new Date(iso).toLocaleString("en-GB", { timeZone: "Europe/London" });
 }
 
-function MovementCell({ delta, status, isDaily = false }) {
+function MovementCell({ delta, status, isDaily = false, lastObservedDelta = null, lastObservedGapDays = null, isStale = false, daysSinceObserved = null }) {
   if (isDaily && status === "new") {
     return <span className="seo-move seo-move--new">NEW</span>;
   }
+  if (isDaily && isStale) {
+    const gapText = lastObservedDelta !== null && lastObservedGapDays
+      ? ` (${lastObservedDelta >= 0 ? `+${Number(lastObservedDelta).toFixed(1)}` : Number(lastObservedDelta).toFixed(1)} over ${lastObservedGapDays}d)`
+      : "";
+    return (
+      <span
+        className="seo-pill seo-pill--warn"
+        title={`Not observed on latest finalised day (${daysSinceObserved ?? "?"}d stale). Not a consecutive daily change.${gapText}`}
+      >
+        Stale ({daysSinceObserved ?? "?"}d)
+      </span>
+    );
+  }
   if (delta === null || delta === undefined) {
+    if (isDaily && lastObservedDelta !== null && lastObservedGapDays) {
+      return (
+        <span
+          className="seo-move seo-move--flat"
+          title={`Last-observed movement across a ${lastObservedGapDays}-day gap (non-consecutive)`}
+        >
+          {Number(lastObservedDelta) >= 0 ? `+${Number(lastObservedDelta).toFixed(1)}` : Number(lastObservedDelta).toFixed(1)} ({lastObservedGapDays}d gap)
+        </span>
+      );
+    }
     return <span className="seo-move seo-move--flat">—</span>;
   }
   const num = Number(delta);
@@ -518,11 +541,16 @@ export default function SeoRankingCentrePage() {
         <div className="seo-disclosure" style={{ marginTop: 14 }}>
           <span>
             <strong>Verified property:</strong> <code>{activeSiteMeta.property}</code> · Country: <strong>UK (GBR)</strong> ·{" "}
-            Google Search Console reports impression-weighted average position — not an exact live SERP rank.
+            Google Search Console reports impression-weighted average position — not an exact live SERP rank. Finalised dashboards exclude unfinalised provisional records.
           </span>
-          {sync.has_provisional_data && (
+          {overview?.preview_read_only && (
             <span className="seo-pill seo-pill--warn">
-              Provisional data available: {sync.latest_provisional_date} (subject to Google revision)
+              Preview Read-Only Mode: database writes blocked to protect production
+            </span>
+          )}
+          {overview?.provisional_latest && (
+            <span className="seo-pill seo-pill--warn">
+              Provisional (excluded from finalised totals): {overview.provisional_latest.date} · {fmtInt(overview.provisional_latest.clicks)} clicks / {fmtInt(overview.provisional_latest.impressions)} impr
             </span>
           )}
         </div>
@@ -660,8 +688,21 @@ export default function SeoRankingCentrePage() {
                             </button>
                             {row.latest_position === null && <span className="seo-pill" style={{ marginLeft: 6 }}>Awaiting Google data</span>}
                           </td>
-                          <td><strong>{fmtPos(row.latest_position)}</strong></td>
-                          <td><MovementCell delta={row.delta_1d} status={row.movement_status} isDaily /></td>
+                          <td>
+                            <strong>{fmtPos(row.latest_position)}</strong>
+                            {row.is_stale && <span className="seo-pill seo-pill--warn" style={{ marginLeft: 6 }}>{row.days_since_observed}d stale</span>}
+                          </td>
+                          <td>
+                            <MovementCell
+                              delta={row.delta_1d}
+                              status={row.movement_status}
+                              isDaily
+                              lastObservedDelta={row.last_observed_delta}
+                              lastObservedGapDays={row.last_observed_gap_days}
+                              isStale={row.is_stale}
+                              daysSinceObserved={row.days_since_observed}
+                            />
+                          </td>
                           <td><MovementCell delta={row.delta_7d} /></td>
                           <td><MovementCell delta={row.delta_28d} /></td>
                           <td>{fmtInt(row.impressions_28d)}</td>
@@ -831,6 +872,7 @@ export default function SeoRankingCentrePage() {
               <option value="declining">Declining (Red)</option>
               <option value="new">Newly discovered (Blue)</option>
               <option value="unchanged">Unchanged (Grey)</option>
+              <option value="stale">Stale (last observed &gt; 1d ago)</option>
               <option value="disappeared">No longer observed</option>
             </select>
             <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 13 }}>
@@ -907,9 +949,24 @@ export default function SeoRankingCentrePage() {
                         {row.query}
                       </button>
                     </td>
-                    <td><strong>{fmtPos(row.latest_position)}</strong></td>
+                    <td>
+                      <strong>{fmtPos(row.latest_position)}</strong>
+                      {row.latest_date && row.is_stale && (
+                        <div style={{ fontSize: 11, color: "#92400e" }}>Last seen {row.latest_date}</div>
+                      )}
+                    </td>
                     <td>{fmtPos(row.previous_position)}</td>
-                    <td><MovementCell delta={row.delta_1d} status={row.movement_status} isDaily /></td>
+                    <td>
+                      <MovementCell
+                        delta={row.delta_1d}
+                        status={row.movement_status}
+                        isDaily
+                        lastObservedDelta={row.last_observed_delta}
+                        lastObservedGapDays={row.last_observed_gap_days}
+                        isStale={row.is_stale}
+                        daysSinceObserved={row.days_since_observed}
+                      />
+                    </td>
                     <td><MovementCell delta={row.delta_7d} /></td>
                     <td><MovementCell delta={row.delta_28d} /></td>
                     <td><MovementCell delta={row.delta_90d} /></td>
@@ -1133,10 +1190,19 @@ export default function SeoRankingCentrePage() {
 
             <div className="seo-sync-pills" style={{ marginBottom: 14 }}>
               <span className="seo-pill">Backfill status: <strong>{sync.backfill_status || "sample_pending"}</strong></span>
+              <span className={`seo-pill ${sync.property_verified_at ? "seo-pill--good" : "seo-pill--warn"}`}>
+                Property verified: {sync.property_verified_at ? fmtLondon(sync.property_verified_at) : "Pending"}
+              </span>
+              <span className={`seo-pill ${sync.sample_verified_ok ? "seo-pill--good" : "seo-pill--warn"}`}>
+                Sample measured: {sync.sample_measured_at ? fmtLondon(sync.sample_measured_at) : "Pending"}
+              </span>
+              <span className={`seo-pill ${sync.backfill_approved_at ? "seo-pill--good" : "seo-pill--warn"}`}>
+                Server approval: {sync.backfill_approved_at ? `${fmtLondon(sync.backfill_approved_at)} (${sync.backfill_approved_by || "CRM"})` : "Not approved"}
+              </span>
               <span className="seo-pill">
                 Progress: {fmtInt(sync.backfill_days_completed)} / {fmtInt(sync.backfill_days_total || 485)} days
               </span>
-              <span className="seo-pill">Budget ceiling: {overview?.site?.storage_budget_mb || 150} MiB</span>
+              <span className="seo-pill">Ceilings: {overview?.site?.storage_budget_mb || 150} MiB SEO · {overview?.site?.max_db_gib || 7.90} GiB DB</span>
             </div>
 
             <div style={{ display: "flex", flexWrap: "wrap", gap: 12, alignItems: "center", marginBottom: 14 }}>
@@ -1146,12 +1212,12 @@ export default function SeoRankingCentrePage() {
                   checked={confirmSampleReviewed}
                   onChange={(e) => setConfirmSampleReviewed(e.target.checked)}
                 />
-                I have reviewed the measured storage projection and approve chunked backfill within the {overview?.site?.storage_budget_mb || 150} MiB safety ceiling.
+                I have reviewed the server-verified sample storage projection and approve chunked backfill within the safety ceilings.
               </label>
               <button
                 type="button"
                 className="seo-btn seo-btn--primary"
-                disabled={busyAction === "backfill" || !confirmSampleReviewed}
+                disabled={busyAction === "backfill" || !confirmSampleReviewed || !sync.sample_verified_ok || !sync.property_verified_at || overview?.preview_read_only}
                 onClick={() => handleBackfillToggle(true)}
               >
                 Enable Resumable Backfill

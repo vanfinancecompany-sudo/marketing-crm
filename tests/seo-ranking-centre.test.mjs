@@ -5,10 +5,18 @@ import fs from "node:fs";
 import {
   SEO_SITES,
   SEO_SITE_LIST,
+  assertDatabaseWriteAllowed,
   assertNoOverlappingProperties,
+  isPreviewWriteBlocked,
   resolveDeviceCode,
   resolveSeoSite,
+  resolveSupabaseCredentials,
 } from "../lib/seoRankingConfig.js";
+import {
+  assertBackfillEligibility,
+  evaluateStorageCapacity,
+} from "../lib/seoRankingSync.js";
+import { classifyReceipt } from "../lib/cronHealthTelemetry.js";
 import {
   DEFAULT_SEO_CATEGORIES,
   classifySeoKeyword,
@@ -276,14 +284,154 @@ test("Agent Health Centre reports sync status, stale data, auth failures, and ba
   assert.ok(rows[1].detail.includes("Token expired"));
 });
 
-test("migration enforces RLS, revokes public/anon access, and navigation wires /seo-ranking-centre", () => {
+test("migration enforces RLS, revokes public/anon access, wires /seo-ranking-centre, and removes silent API truncation", () => {
   const sql = fs.readFileSync(new URL("../supabase/migrations/20261211090000_seo_ranking_centre.sql", import.meta.url), "utf8");
   assert.ok(sql.includes("enable row level security"));
   assert.ok(sql.includes("from public, anon, authenticated"));
   assert.ok(sql.includes("set search_path = ''"));
+  assert.ok(sql.includes("seo_commit_staged_date"));
+  assert.ok(sql.includes("seo_get_overview_aggregates"));
+  assert.ok(sql.includes("seo_query_keywords_page"));
+  assert.ok(sql.includes("seo_get_opportunities"));
+  assert.ok(sql.includes("and is_finalized = true"));
+  assert.ok(sql.includes("last_observed_delta_x100"));
+
+  const apiSrc = fs.readFileSync(new URL("../api/seo-ranking-centre.js", import.meta.url), "utf8");
+  assert.equal(apiSrc.includes("maxRows = 15000"), false, "Silent 15,000 snapshot cap must be removed");
+  assert.equal(apiSrc.includes(".limit(10000)"), false, "Silent 10,000 opportunity cap must be removed");
+  assert.ok(apiSrc.includes("assertDatabaseWriteAllowed"));
+  assert.ok(apiSrc.includes("assertBackfillEligibility"));
 
   const nav = fs.readFileSync(new URL("../public/shared/sidebar-navigation.js", import.meta.url), "utf8");
   const app = fs.readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
   assert.ok(nav.includes('path: "/seo-ranking-centre"'));
   assert.ok(app.includes('case "SEO Ranking Centre":'));
+});
+
+test("Preview write protection blocks mutations against shared production Supabase", () => {
+  const sharedPreviewEnv = {
+    VERCEL_ENV: "preview",
+    SUPABASE_URL: "https://prod.supabase.co",
+    SUPABASE_SERVICE_ROLE_KEY: "prod-key",
+  };
+  assert.equal(isPreviewWriteBlocked(sharedPreviewEnv), true);
+  assert.throws(() => assertDatabaseWriteAllowed(sharedPreviewEnv), /Database writes are blocked in Vercel Preview/);
+
+  // Same URL even with flag set must still block
+  assert.equal(isPreviewWriteBlocked({
+    ...sharedPreviewEnv,
+    SEO_ALLOW_PREVIEW_DB_WRITES: "true",
+    SEO_PREVIEW_SUPABASE_URL: "https://prod.supabase.co",
+  }), true);
+
+  // Distinct isolated Preview DB + explicit allow flag permits writes and routes credentials to isolated DB
+  const isolatedPreviewEnv = {
+    ...sharedPreviewEnv,
+    SEO_ALLOW_PREVIEW_DB_WRITES: "true",
+    SEO_PREVIEW_SUPABASE_URL: "https://preview-isolated.supabase.co",
+    SEO_PREVIEW_SUPABASE_SERVICE_ROLE_KEY: "preview-key",
+  };
+  assert.equal(isPreviewWriteBlocked(isolatedPreviewEnv), false);
+  assert.equal(assertDatabaseWriteAllowed(isolatedPreviewEnv), true);
+  assert.equal(resolveSupabaseCredentials(isolatedPreviewEnv).url, "https://preview-isolated.supabase.co");
+  assert.equal(isPreviewWriteBlocked({ VERCEL_ENV: "production", SUPABASE_URL: "https://prod.supabase.co" }), false);
+});
+
+test("storage protection fails closed on measurement errors, projected writes, and overall DB ceiling", () => {
+  // Measurement failure must halt backfill fail-closed (never coerce to 0)
+  const failed = evaluateStorageCapacity({ ok: false, error: "RPC timeout" }, { mode: "backfill" });
+  assert.equal(failed.allowed, false);
+  assert.match(failed.reason, /fail-closed/i);
+
+  // Projected next chunk pushing SEO tables over budget must halt backfill
+  const seoOver = evaluateStorageCapacity(
+    { ok: true, seo_total_mb: 149.2, database_total_gib: 7.70 },
+    { budgetMb: 150, maxDbGib: 7.90, projectedWriteMb: 1.5, mode: "backfill" },
+  );
+  assert.equal(seoOver.allowed, false);
+
+  // Projected next chunk pushing overall DB over 7.90 GiB must halt backfill even if SEO tables are small
+  const dbOver = evaluateStorageCapacity(
+    { ok: true, seo_total_mb: 25, database_total_gib: 7.899 },
+    { budgetMb: 150, maxDbGib: 7.90, projectedWriteMb: 2.0, mode: "backfill" },
+  );
+  assert.equal(dbOver.allowed, false);
+
+  // Ongoing daily sync warns at 7.86 GiB and halts at 7.95 GiB critical ceiling
+  const dailyWarn = evaluateStorageCapacity(
+    { ok: true, seo_total_mb: 40, database_total_gib: 7.86 },
+    { budgetMb: 150, maxDbGib: 7.90, projectedWriteMb: 0.5, mode: "daily" },
+  );
+  assert.equal(dailyWarn.allowed, true);
+  assert.equal(dailyWarn.severity, "warning");
+
+  const dailyCrit = evaluateStorageCapacity(
+    { ok: true, seo_total_mb: 40, database_total_gib: 7.95 },
+    { budgetMb: 150, maxDbGib: 7.90, projectedWriteMb: 0.5, mode: "daily" },
+  );
+  assert.equal(dailyCrit.allowed, false);
+});
+
+test("server-side backfill approval gate enforces property verification, sample report, approval, and storage", async () => {
+  function mockDbForState(state, storageResult) {
+    return {
+      from(table) {
+        return {
+          select() {
+            return {
+              eq() {
+                return {
+                  maybeSingle: async () => table === "seo_sites"
+                    ? { data: { site_id: 1, site_key: "vanfinance", label: "Van Finance Company", storage_budget_mb: 150, max_db_gib: 7.90 }, error: null }
+                    : { data: state, error: null },
+                };
+              },
+            };
+          },
+        };
+      },
+      rpc: async () => storageResult,
+    };
+  }
+  const okStorage = { data: { seo_total_bytes: 5_000_000, seo_total_mb: 4.8, database_total_bytes: 8_214_000_000, database_total_gib: 7.65 }, error: null };
+
+  await assert.rejects(
+    () => assertBackfillEligibility(mockDbForState({ property_verified_at: null, sample_verified_ok: true, sample_measured_at: "2026-12-10T00:00Z", sample_report: {}, backfill_approved_at: "2026-12-10T00:00Z" }, okStorage), 1),
+    /property access has not been verified/i,
+  );
+  await assert.rejects(
+    () => assertBackfillEligibility(mockDbForState({ property_verified_at: "2026-12-10T00:00Z", sample_verified_ok: false, sample_measured_at: null, sample_report: null, backfill_approved_at: "2026-12-10T00:00Z" }, okStorage), 1),
+    /sample storage measurement is required/i,
+  );
+  await assert.rejects(
+    () => assertBackfillEligibility(mockDbForState({ property_verified_at: "2026-12-10T00:00Z", sample_verified_ok: true, sample_measured_at: "2026-12-10T00:00Z", sample_report: {}, backfill_approved_at: null }, okStorage), 1),
+    /explicit server-side backfill approval/i,
+  );
+  await assert.rejects(
+    () => assertBackfillEligibility(mockDbForState({ property_verified_at: "2026-12-10T00:00Z", sample_verified_ok: true, sample_measured_at: "2026-12-10T00:00Z", sample_report: {}, backfill_approved_at: "2026-12-10T00:00Z" }, { data: null, error: { message: "rpc offline" } }), 1),
+    /fail-closed/i,
+  );
+
+  const passed = await assertBackfillEligibility(
+    mockDbForState({ property_verified_at: "2026-12-10T00:00Z", sample_verified_ok: true, sample_measured_at: "2026-12-10T00:00Z", sample_report: {}, backfill_approved_at: "2026-12-10T00:00Z" }, okStorage),
+    1,
+  );
+  assert.equal(passed.storage.ok, true);
+});
+
+test("cron telemetry never reports incomplete or budget-paused SEO sync as fully successful", () => {
+  const incomplete = classifyReceipt("/api/seo-ranking-sync", 207, {
+    ok: false,
+    complete: false,
+    daily: { sites: [{ site_key: "vanfinance", status: "incomplete", rows_written: 120 }] },
+  });
+  assert.equal(incomplete.outcome, "warning");
+
+  const pausedBudget = classifyReceipt("/api/seo-ranking-sync", 207, {
+    ok: false,
+    complete: false,
+    daily: { sites: [{ site_key: "vanfinance", status: "success", rows_written: 120 }] },
+    backfill: { sites: [{ site_key: "vanfinance", status: "paused_budget", rows_written: 0 }] },
+  });
+  assert.equal(pausedBudget.outcome, "warning");
 });
