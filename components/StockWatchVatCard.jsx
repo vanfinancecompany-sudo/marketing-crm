@@ -40,6 +40,35 @@ function FinanceCalculationRow({ label, illustration }) {
   );
 }
 
+function modeActionLabel(mode) {
+  if (mode === "combined_price_and_vat") return "Update Price & VAT";
+  if (mode === "price_only") return "Update Price";
+  return "Update VAT";
+}
+
+function confirmButtonLabel(mode, hasHold) {
+  if (mode === "combined_price_and_vat") {
+    return hasHold ? "Reconcile hold & Confirm Update Price & VAT" : "Confirm Update Price & VAT";
+  }
+  if (mode === "price_only") {
+    return hasHold ? "Reconcile hold & Confirm Update Price" : "Confirm Update Price";
+  }
+  return hasHold ? "Reconcile hold & Confirm Update VAT" : "Confirm Update VAT";
+}
+
+function modeBadgeLabel(mode) {
+  if (mode === "combined_price_and_vat") return "Price & VAT Discrepancy";
+  if (mode === "price_only") return "Price Difference";
+  return "VAT Discrepancy";
+}
+
+function formatPriceDelta(delta) {
+  const num = Number(delta);
+  if (!Number.isFinite(num) || num === 0) return "";
+  const formatted = wholeMoney(Math.abs(num));
+  return num < 0 ? `-${formatted} reduction` : `+${formatted} increase`;
+}
+
 export default function StockWatchVatCard({ record, onApplied }) {
   const [busy, setBusy] = useState("");
   const [preview, setPreview] = useState(null);
@@ -53,6 +82,17 @@ export default function StockWatchVatCard({ record, onApplied }) {
     setPendingPublicVerify(record.pendingPublicVerification || null);
   }, [record.registration, record.pendingPublicVerification]);
 
+  const retailDiffersFromDealerKit = Number.isFinite(record.dealerRetailPrice)
+    && Number.isFinite(record.wixRetailPrice ?? record.retailPrice)
+    && Math.abs(record.dealerRetailPrice - (record.wixRetailPrice ?? record.retailPrice)) > 0.01;
+  const effectiveMode = record.reconciliationMode
+    || (retailDiffersFromDealerKit && record.hasVatDiscrepancy !== false
+      ? "combined_price_and_vat"
+      : retailDiffersFromDealerKit
+        ? "price_only"
+        : "vat_only");
+  const actionLabel = modeActionLabel(effectiveMode);
+
   async function requestVat(action, options = {}) {
     setBusy(action);
     setError("");
@@ -63,6 +103,7 @@ export default function StockWatchVatCard({ record, onApplied }) {
         body: JSON.stringify({
           action,
           pipeline: "finance",
+          mode: options.mode || pendingPublicVerify?.mode || effectiveMode,
           registration: record.registration,
           supplierStockId: record.supplierStockId,
           ...options,
@@ -70,7 +111,7 @@ export default function StockWatchVatCard({ record, onApplied }) {
       });
       const payload = await response.json().catch(() => ({}));
       if (!response.ok || !payload.ok) {
-        throw new Error(payload.message || "Finance Vans VAT request failed.");
+        throw new Error(payload.message || "Finance Vans price/VAT request failed.");
       }
 
       if (action === "preview") {
@@ -84,7 +125,7 @@ export default function StockWatchVatCard({ record, onApplied }) {
         setPreview(null);
         setPendingPublicVerify(null);
         setSuccess(
-          `Verified live on Wix and Van Finance Company website (${payload.targetWixVatText}). Refreshing Stock Watch...`,
+          `Verified live on Wix and Van Finance Company website (${wholeMoney(payload.retailPrice)} ${payload.targetWixVatText}). Refreshing Stock Watch...`,
         );
         if (onApplied) await onApplied(record.registration, payload);
         return;
@@ -92,6 +133,7 @@ export default function StockWatchVatCard({ record, onApplied }) {
 
       if (payload.wixVerified === true) {
         const pendingState = payload.pendingPublicVerification || payload.publicWebsiteVerification || {
+          mode: payload.mode || effectiveMode,
           error: "Public Van Finance Company website/calculator has not yet confirmed the change.",
         };
         setPreview(null);
@@ -100,9 +142,9 @@ export default function StockWatchVatCard({ record, onApplied }) {
         return;
       }
 
-      throw new Error(payload.message || "Live VAT verification did not complete. The discrepancy remains open.");
+      throw new Error(payload.message || "Live verification did not complete. The discrepancy remains open.");
     } catch (cause) {
-      setError(cause?.message || "Finance Vans VAT update failed.");
+      setError(cause?.message || "Finance Vans price/VAT update failed.");
       if (action === "apply") setPreview(null);
     } finally {
       setBusy("");
@@ -110,9 +152,7 @@ export default function StockWatchVatCard({ record, onApplied }) {
   }
 
   const normalizedTyped = typedReg.replace(/[^A-Z0-9]/g, "");
-  const retailDiffersFromDealerKit = Number.isFinite(record.dealerRetailPrice)
-    && Number.isFinite(record.retailPrice)
-    && record.dealerRetailPrice !== record.retailPrice;
+  const deltaText = formatPriceDelta(record.priceDelta);
 
   const hasHold = Boolean(preview?.reviewHold);
   const priceBasisBlockers = Array.isArray(preview?.priceBasis?.blockers) ? preview.priceBasis.blockers : [];
@@ -130,6 +170,7 @@ export default function StockWatchVatCard({ record, onApplied }) {
     <article
       className="vansco-card"
       data-vat-pipeline="finance"
+      data-reconciliation-mode={effectiveMode}
       data-vat-registration={record.registration}
       data-vat-priority={record.priority || "standard"}
     >
@@ -141,7 +182,7 @@ export default function StockWatchVatCard({ record, onApplied }) {
       <div className="vansco-card__body">
         <div className="vansco-card__badges">
           <span className="tag">Finance Vans</span>
-          <span className="status-pill">VAT Discrepancy</span>
+          <span className="status-pill">{modeBadgeLabel(effectiveMode)}</span>
           {record.highRiskUnderstatedVat ? (
             <span
               className="status-pill"
@@ -158,6 +199,14 @@ export default function StockWatchVatCard({ record, onApplied }) {
               Awaiting live website verification
             </span>
           ) : null}
+          {record.detailOnlyMismatch ? (
+            <span
+              className="status-pill"
+              style={{ background: "#eff6ff", color: "#1d4ed8", border: "1px solid #bfdbfe" }}
+            >
+              Detail page mismatch (VANFINANCEPAGES)
+            </span>
+          ) : null}
           {record.doubleVatRisk ? (
             <span
               className="status-pill"
@@ -169,10 +218,18 @@ export default function StockWatchVatCard({ record, onApplied }) {
         </div>
         <h3>{record.title || "Untitled vehicle"}</h3>
         <div className="vehicle-card__meta">Registration: <strong>{record.registration}</strong></div>
-        <div className="vehicle-card__meta"><strong>Retail price:</strong> {record.retailPriceText}</div>
-        {retailDiffersFromDealerKit ? (
+        <div className="vehicle-card__meta"><strong>Current advertised retail:</strong> {record.wixRetailPriceText || record.retailPriceText}</div>
+        {record.detailOnlyMismatch || record.detailRetailDisagrees || record.detailMonthlyDisagrees || record.detailVatDisagrees ? (
+          <div className="vehicle-card__meta" style={{ color: "#1d4ed8" }}>
+            <strong>Detail page (VANFINANCEPAGES):</strong> {record.detailPriceVat || record.detailRetailPriceText || "blank"}
+            {record.detailMonthlyPrice ? ` · £${record.detailMonthlyPrice}/mo` : ""}
+            {record.expectedMonthlyPrice && record.detailMonthlyDisagrees ? ` (expected £${record.expectedMonthlyPrice}/mo)` : ""}
+          </div>
+        ) : null}
+        {retailDiffersFromDealerKit || record.detailRetailDisagrees ? (
           <div className="vehicle-card__meta" style={{ color: "#9a3412" }}>
-            <strong>DealerKit retail:</strong> {record.dealerRetailPriceText} ({record.dealerVatLabel}) — retail price differs from Wix; VAT-only writes stay blocked until net/gross price basis matches.
+            <strong>Latest DealerKit retail:</strong> {record.dealerRetailPriceText} ({record.dealerVatLabel})
+            {deltaText ? ` · ${deltaText}` : ""}
           </div>
         ) : null}
         <div className="vehicle-card__meta"><strong>DealerKit VAT status:</strong> {record.dealerVatLabel}</div>
@@ -186,7 +243,7 @@ export default function StockWatchVatCard({ record, onApplied }) {
               disabled={Boolean(busy)}
               onClick={() => requestVat("preview")}
             >
-              {busy === "preview" ? "Checking DealerKit and Wix..." : "Update VAT"}
+              {busy === "preview" ? "Checking DealerKit and Wix..." : actionLabel}
             </button>
           )}
           {pendingPublicVerify && !success && (
@@ -233,7 +290,17 @@ export default function StockWatchVatCard({ record, onApplied }) {
                 Observed live: {pendingPublicVerify.observedApiRetail || "—"} ({pendingPublicVerify.observedApiVatStatus || "—"}) · Calculator: {pendingPublicVerify.observedDepositHelp || "not yet matched"}
               </div>
             ) : null}
-            <div style={{ fontSize: 11 }}>The discrepancy stays open until the live public Van Finance Company page and finance calculator confirm the change.</div>
+            {pendingPublicVerify.crmMirrorSynced === false ? (
+              <div style={{ fontSize: 11, fontWeight: 600 }}>
+                CRM Finance mirror (facebook_adverts): Sync failed — pending state preserved until verified.
+              </div>
+            ) : null}
+            {pendingPublicVerify.rent2buyCalculatorVerified === false ? (
+              <div style={{ fontSize: 11, fontWeight: 600 }}>
+                Live Rent2Buy quote calculators (VFC &amp; Rent2BuyVans.co.uk): Have not yet confirmed the updated underlying retail price.
+              </div>
+            ) : null}
+            <div style={{ fontSize: 11 }}>The discrepancy stays open until all required records, live public pages, and calculators confirm the change.</div>
           </div>
         ) : null}
 
@@ -251,15 +318,28 @@ export default function StockWatchVatCard({ record, onApplied }) {
               fontSize: 12,
             }}
           >
-            <strong>Confirm Finance Vans VAT update: {preview.wixVatLabel} → {preview.targetWixVatText}</strong>
-            <div>
-              Published retail: <strong>{preview.retailPriceText}</strong>
-              {" · "}DealerKit retail: <strong>{wholeMoney(preview.dealerRetailPrice)}</strong> ({preview.dealerVatLabel})
-              {preview.priceBasis?.expectedGrossPrice ? ` · Expected gross: ${wholeMoney(preview.priceBasis.expectedGrossPrice)}` : ""}
-              {preview.dealerCashPrice ? ` · DealerKit cash: ${wholeMoney(preview.dealerCashPrice)}` : ""}
-            </div>
-            <div>
-              Target Wix VAT: <strong>{preview.targetWixVatText}</strong> · Published collections to update: <strong>{preview.changedRecords}</strong> (of {preview.checkedCollections} checked)
+            <strong>
+              Confirm Finance Vans {modeActionLabel(preview.mode || effectiveMode)}:{" "}
+              {preview.currentRetailPriceText || preview.retailPriceText} {preview.wixVatLabel} → {preview.retailPriceText} {preview.targetWixVatText}
+            </strong>
+            <div style={{ display: "grid", gap: 3 }}>
+              <div>
+                Current advertised retail: <strong>{preview.currentRetailPriceText || preview.retailPriceText}</strong> ({preview.wixVatLabel})
+              </div>
+              <div>
+                Latest verified DealerKit retail: <strong>{wholeMoney(preview.dealerRetailPrice)}</strong> ({preview.dealerVatLabel})
+                {formatPriceDelta(preview.priceDelta) ? ` · ${formatPriceDelta(preview.priceDelta)}` : ""}
+              </div>
+              <div>
+                VAT amount: <strong>{money(preview.financeAfter?.vatAmount)}</strong>
+                {" · "}Total cash price incl. VAT: <strong>{money(preview.financeAfter?.cashPrice)}</strong>
+                {" · "}Default finance deposit: <strong>{money(preview.financeAfter?.defaultDeposit)}</strong>
+                {" · "}Advertised monthly: <strong>£{preview.financeAfter?.monthlyRounded ?? preview.monthlyPrice ?? "—"}/mo</strong>
+              </div>
+              <div>
+                DealerKit verified gross cash: <strong>{wholeMoney(preview.dealerCashPrice)}</strong>
+                {" · "}Published collections to update: <strong>{preview.changedRecords}</strong> (of {preview.checkedCollections} checked)
+              </div>
             </div>
 
             {preview.listingDetailComparison ? (
@@ -271,18 +351,25 @@ export default function StockWatchVatCard({ record, onApplied }) {
                 <div>
                   VANFINANCEPAGES: {preview.listingDetailComparison.detail.priceVat || "blank"} · Monthly: {preview.listingDetailComparison.detail.mthPrice || "blank"}
                 </div>
+                {(preview.listingDetailComparison.listingDetailRetailDisagrees
+                  || preview.listingDetailComparison.listingDetailVatDisagrees
+                  || preview.listingDetailComparison.listingDetailMonthlyDisagrees) ? (
+                  <div style={{ color: "#9a3412", fontWeight: 600 }}>
+                    Listing and detail records currently disagree — this update reconciles both to the verified DealerKit figures.
+                  </div>
+                ) : null}
               </div>
             ) : null}
 
             <div style={{ padding: 8, borderRadius: 8, background: "#f8fafc", border: "1px solid #e2e8f0", display: "grid", gap: 4 }}>
               <strong style={{ fontSize: 11 }}>Finance calculation impact (9.9% APR / 60 months)</strong>
               <FinanceCalculationRow label="Current website" illustration={preview.financeBefore} />
-              <FinanceCalculationRow label="After Update VAT" illustration={preview.financeAfter} />
+              <FinanceCalculationRow label={`After ${modeActionLabel(preview.mode || effectiveMode)}`} illustration={preview.financeAfter} />
             </div>
 
             {(preview.targets || []).map((target) => (
               <div key={target.collectionId} style={{ paddingTop: 4, borderTop: "1px solid #f1f5f9" }}>
-                <strong>{target.collectionLabel || target.collectionId}</strong> ({target.collectionId})
+                <strong>{target.collectionLabel || target.collectionId}</strong> ({target.collectionId} · Item {target.itemId})
                 <div>Current Wix: {formatFieldSummary(target.current)}</div>
                 <div>Proposed Wix: {formatFieldSummary(target.proposed)}</div>
               </div>
@@ -363,7 +450,9 @@ export default function StockWatchVatCard({ record, onApplied }) {
                       } : {}),
                     })}
                   >
-                    {busy === "apply" ? "Updating and verifying live website..." : hasHold ? "Reconcile hold & Confirm Update VAT" : "Confirm Update VAT"}
+                    {busy === "apply"
+                      ? "Updating and verifying live website..."
+                      : confirmButtonLabel(preview.mode || effectiveMode, hasHold)}
                   </button>
                   <button
                     className="button button--ghost"

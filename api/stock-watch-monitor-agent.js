@@ -1,14 +1,29 @@
 import {withCronHealth} from "../lib/cronHealthTelemetry.js";
 import { randomUUID } from "node:crypto";
-import { getSupabaseServiceAdmin, normalizeRegistration } from "./_vansco-cache-utils.js";
+import { WATCH_TABLE, getSupabaseServiceAdmin, normalizeRegistration } from "./_vansco-cache-utils.js";
 import { loadStockSourceSnapshot, providerReservedRegistrations, stockSourceProviderConfig } from "./_stock-source-provider.js";
 import { buildStockWatchMonitorIssues, summariseMonitorHealth } from "./_stock-watch-monitor.js";
-import { buildFinanceVatDiscrepancies } from "../lib/dealerKitVatWatch.js";
+import {
+  buildFinancePriceVatDiscrepancies,
+  classifyPublishedFinanceVat,
+  extractDetailCashPrice,
+  parseVatPendingVerification,
+} from "../lib/dealerKitVatWatch.js";
+import { cashPriceNumber } from "../lib/vfcFinancePriceMatrix.mjs";
+import {
+  inspectRent2BuyPriceDifferences,
+  parseRent2BuyInitialValue,
+  parseRent2BuyPendingVerification,
+  parseRent2BuyTermValue,
+} from "../lib/dealerKitRent2BuyPriceWatch.js";
+import { parseRent2BuyMonthlyPrice } from "../lib/rent2buyMonthlyPriceSync.js";
+import { listingMileage } from "../lib/dealerKitMileageWatch.js";
 import { dealerKitVehicleBelongsToPipeline } from "../lib/dealerKitVehicleSegmentation.js";
 
 const FINANCE_WIX_SITE_ID = "85f11c52-ee54-495d-aaec-a351831709b5";
 const RENT2BUY_AUTHORITY_COLLECTION = "ALLRENT2BUYVANS";
 const FINANCE_AUTHORITY_COLLECTION = "VANFINANCE-ALLVANS";
+const FINANCE_DETAIL_COLLECTION = "VANFINANCEPAGES";
 const PAGE_SIZE = 100;
 const MAX_ROWS = 2000;
 const ACTION_LOG_HOURS = 24;
@@ -85,6 +100,29 @@ async function queryWixPublishedRegistrations(collectionId, environment = proces
             title: clean(item?.data?.vanDescription || item?.data?.title || registration, 300),
             price: item?.data?.price ?? null,
             vat: clean(item?.data?.vat ?? item?.data?.vatText ?? item?.data?.vat_text ?? "", 100),
+            status: clean(item?.data?.status, 80),
+            publishStatus: "PUBLISHED",
+          });
+        } else if (collectionId === FINANCE_DETAIL_COLLECTION) {
+          const detailPriceVat = clean(item?.data?.priceVat, 300);
+          vehiclesByRegistration.set(registration, {
+            registration,
+            detailPriceVat,
+            detailRetailPrice: extractDetailCashPrice(detailPriceVat),
+            detailVatStatus: classifyPublishedFinanceVat(detailPriceVat),
+            detailMonthlyPrice: cashPriceNumber(item?.data?.mthPrice),
+            detailMthPriceRaw: clean(item?.data?.mthPrice, 120),
+            detailStatus: clean(item?.data?.status, 80),
+          });
+        } else if (collectionId === RENT2BUY_AUTHORITY_COLLECTION) {
+          vehiclesByRegistration.set(registration, {
+            registration,
+            title: clean(item?.data?.vanDescription || item?.data?.mitsubishiL200Barbarian || item?.data?.title || registration, 300),
+            monthly: parseRent2BuyMonthlyPrice(item?.data?.mth) ?? (Number.isFinite(Number(item?.data?.monthlyPriceNumeric)) ? Number(item?.data?.monthlyPriceNumeric) : null),
+            initialRental: parseRent2BuyInitialValue(item?.data?.initialRental2250Vat ?? item?.data?.intialRentalCharge ?? item?.data?.initialRental),
+            termMonths: parseRent2BuyTermValue(item?.data?.weekly ?? item?.data?.numberOfMonths ?? item?.data?.week),
+            mileage: listingMileage(item?.data || {}, "rent2buy"),
+            status: clean(item?.data?.status, 80),
             publishStatus: "PUBLISHED",
           });
         }
@@ -126,6 +164,50 @@ async function loadRecentActionLogs(supabase, now) {
     .order("created_at", { ascending: false })
     .limit(500);
   if (error) throw new Error(`Stock Watch action log read failed: ${error.message || error}`);
+  return data || [];
+}
+
+async function loadPendingPublicVerifications(supabase) {
+  const { data, error } = await supabase
+    .from(WATCH_TABLE)
+    .select("id,pipeline,registration,notes,updated_at")
+    .in("pipeline", ["finance", "rent2buy"])
+    .ilike("notes", "%_PUBLIC_VERIFY_PENDING:%")
+    .limit(100);
+  if (error) throw new Error(`Pending public verification read failed: ${error.message || error}`);
+  const pending = [];
+  for (const row of data || []) {
+    const vatPending = parseVatPendingVerification(row?.notes || "");
+    if (vatPending) {
+      pending.push({
+        pipeline: row.pipeline || "finance",
+        registration: normalizeRegistration(row.registration),
+        kind: vatPending.mode || "vat_only",
+        updatedAt: vatPending.updatedAt || row.updated_at || null,
+        error: vatPending.error,
+      });
+    }
+    const r2bPending = parseRent2BuyPendingVerification(row?.notes || "");
+    if (r2bPending) {
+      pending.push({
+        pipeline: row.pipeline || "rent2buy",
+        registration: normalizeRegistration(row.registration),
+        kind: "rent2buy_price",
+        updatedAt: r2bPending.updatedAt || row.updated_at || null,
+        error: r2bPending.error,
+      });
+    }
+  }
+  return pending;
+}
+
+async function loadActiveRent2BuyManualSpecials(supabase) {
+  const { data, error } = await supabase
+    .from("rent2buy_special_deals")
+    .select("registration,monthly_ex_vat,initial_ex_vat,term_months,enabled")
+    .eq("enabled", true)
+    .limit(200);
+  if (error) throw new Error(`Rent2Buy manual specials read failed: ${error.message || error}`);
   return data || [];
 }
 
@@ -302,42 +384,144 @@ export async function runStockWatchMonitor({ environment = process.env, fetchImp
       providerDiagnostics = error?.diagnostics && typeof error.diagnostics === "object" ? error.diagnostics : null;
     }
 
-    const [crmResult, rentWixResult, financeWixResult, actionLogResult, previousRunResult, existingIssuesResult] = await Promise.allSettled([
+    const [crmResult, rentWixResult, financeWixResult, financeDetailResult, actionLogResult, previousRunResult, existingIssuesResult, pendingVerifyResult, manualSpecialsResult] = await Promise.allSettled([
       loadCrmCounts(supabase),
       queryWixPublishedRegistrations(RENT2BUY_AUTHORITY_COLLECTION, environment, fetchImplementation),
       queryWixPublishedRegistrations(FINANCE_AUTHORITY_COLLECTION, environment, fetchImplementation),
+      queryWixPublishedRegistrations(FINANCE_DETAIL_COLLECTION, environment, fetchImplementation),
       loadRecentActionLogs(supabase, now),
       loadPreviousRun(supabase),
       loadExistingIssues(supabase),
+      loadPendingPublicVerifications(supabase),
+      loadActiveRent2BuyManualSpecials(supabase),
     ]);
 
     const crm = crmResult.status === "fulfilled" ? crmResult.value : { financeRows: 0, financeRegistrations: [], rent2buyRows: 0, rent2buyRegistrations: [] };
-    const rentWix = rentWixResult.status === "fulfilled" ? rentWixResult.value : { registrations: [], count: 0, scanned: 0 };
-    const financeWix = financeWixResult.status === "fulfilled" ? financeWixResult.value : { registrations: [], vehicles: [], count: 0, scanned: 0 };
+    const rentWix = rentWixResult.status === "fulfilled" ? rentWixResult.value : { registrations: [], vehicles: [], count: 0, scanned: 0 };
+    const financeWixRaw = financeWixResult.status === "fulfilled" ? financeWixResult.value : { registrations: [], vehicles: [], count: 0, scanned: 0 };
+    const financeDetailByReg = new Map(
+      (financeDetailResult.status === "fulfilled" ? (financeDetailResult.value?.vehicles || []) : [])
+        .map((item) => [item.registration, item]),
+    );
+    const financeWix = {
+      ...financeWixRaw,
+      vehicles: (financeWixRaw.vehicles || []).map((vehicle) => {
+        const detail = financeDetailByReg.get(vehicle.registration);
+        return detail ? { ...vehicle, ...detail } : vehicle;
+      }),
+    };
     const actionLogs = actionLogResult.status === "fulfilled" ? actionLogResult.value : [];
     const previousRun = previousRunResult.status === "fulfilled" ? previousRunResult.value : null;
     const existingByFingerprint = existingIssuesResult.status === "fulfilled" ? existingIssuesResult.value : new Map();
+    const pendingPublicVerifications = pendingVerifyResult.status === "fulfilled" ? pendingVerifyResult.value : [];
+    const activeManualSpecials = manualSpecialsResult.status === "fulfilled" ? manualSpecialsResult.value : [];
 
     const reserved = provider ? providerReservedRegistrations(provider) : new Set();
     const rentLiveSet = new Set(rentWix.registrations || []);
     const financeLiveSet = new Set(financeWix.registrations || []);
-    const financeSourceVehicles = provider && config.kind === "dealerkit" && Array.isArray(provider.vehicles)
+    const sourceCompleteOrBaseline = Boolean(
+      provider
+      && !providerError
+      && config.kind === "dealerkit"
+      && Array.isArray(provider.vehicles)
+      && (provider.complete === true || providerDiagnostics?.knownBaselineOnly === true || provider?.refresh?.knownBaselineOnly === true),
+    );
+    const financeSourceVehicles = sourceCompleteOrBaseline
       ? provider.vehicles.filter((vehicle) => dealerKitVehicleBelongsToPipeline(vehicle, "finance"))
       : [];
-    const vatDiscrepancies = provider && !providerError && financeWixResult.status === "fulfilled" && config.kind === "dealerkit"
-      ? buildFinanceVatDiscrepancies(financeSourceVehicles, financeWix.vehicles || [], "finance")
-          .slice(0, 50)
-          .map((item) => ({
-            registration: item.registration,
-            title: item.title,
-            retailPrice: item.retailPrice,
-            dealerVatStatus: item.dealerVatStatus,
-            wixVatStatus: item.wixVatStatus,
-            wixVatRaw: item.wixVatRaw,
-            priority: item.priority,
-            highRiskUnderstatedVat: item.highRiskUnderstatedVat,
-          }))
+    const rent2buySourceVehicles = sourceCompleteOrBaseline
+      ? provider.vehicles.filter((vehicle) => dealerKitVehicleBelongsToPipeline(vehicle, "rent2buy"))
       : [];
+
+    const financeReconciliationVerified = sourceCompleteOrBaseline
+      && financeWixResult.status === "fulfilled"
+      && financeDetailResult.status === "fulfilled";
+    const rent2buyReconciliationVerified = sourceCompleteOrBaseline
+      && rentWixResult.status === "fulfilled"
+      && manualSpecialsResult.status === "fulfilled";
+
+    const financeAllReconciliation = financeReconciliationVerified
+      ? buildFinancePriceVatDiscrepancies(financeSourceVehicles, financeWix.vehicles || [], "finance")
+      : [];
+    const financePriceOnly = financeAllReconciliation.filter((item) => item.reconciliationMode === "price_only");
+    const financeVatOnly = financeAllReconciliation.filter((item) => item.reconciliationMode === "vat_only");
+    const financeCombined = financeAllReconciliation.filter((item) => item.reconciliationMode === "combined_price_and_vat");
+
+    const vatDiscrepancies = financeVatOnly.slice(0, 50).map((item) => ({
+      registration: item.registration,
+      title: item.title,
+      retailPrice: item.retailPrice,
+      dealerVatStatus: item.dealerVatStatus,
+      wixVatStatus: item.wixVatStatus,
+      wixVatRaw: item.wixVatRaw,
+      priority: item.priority,
+      highRiskUnderstatedVat: item.highRiskUnderstatedVat,
+    }));
+    const financePriceDiscrepancies = financePriceOnly.slice(0, 50).map((item) => ({
+      registration: item.registration,
+      title: item.title,
+      wixRetailPrice: item.wixRetailPrice,
+      detailRetailPrice: item.detailRetailPrice ?? null,
+      detailOnlyMismatch: Boolean(item.detailOnlyMismatch),
+      dealerRetailPrice: item.dealerRetailPrice,
+      priceDelta: item.priceDelta,
+      dealerVatStatus: item.dealerVatStatus,
+    }));
+    const financeCombinedDiscrepancies = financeCombined.slice(0, 50).map((item) => ({
+      registration: item.registration,
+      title: item.title,
+      wixRetailPrice: item.wixRetailPrice,
+      dealerRetailPrice: item.dealerRetailPrice,
+      priceDelta: item.priceDelta,
+      dealerVatStatus: item.dealerVatStatus,
+      wixVatStatus: item.wixVatStatus,
+      wixVatRaw: item.wixVatRaw,
+      priority: item.priority,
+      highRiskUnderstatedVat: item.highRiskUnderstatedVat,
+    }));
+
+    const rent2buyInspection = rent2buyReconciliationVerified
+      ? inspectRent2BuyPriceDifferences(rent2buySourceVehicles, rentWix.vehicles || [], {
+        pipeline: "rent2buy",
+        activeManualSpecials,
+        financeListings: financeWix.vehicles || [],
+        currentYear: now.getUTCFullYear(),
+      })
+      : { discrepancies: [], protectedSpecials: [], ambiguousRecords: [] };
+    const rent2buyPriceDiscrepancies = rent2buyInspection.discrepancies.slice(0, 50).map((item) => ({
+      registration: item.registration,
+      title: item.title,
+      existingUnderlyingRetailPrice: item.existingUnderlyingRetailPrice,
+      dealerRetailPrice: item.dealerRetailPrice,
+      currentMonthlyExVat: item.currentMonthlyExVat,
+      proposedMonthlyExVat: item.proposedMonthlyExVat,
+      proposedInitialExVat: item.proposedInitialExVat,
+      proposedTermMonths: item.proposedTermMonths,
+    }));
+
+    const reconciliationVerification = {
+      finance: {
+        verified: financeReconciliationVerified,
+        reason: financeReconciliationVerified
+          ? null
+          : (!sourceCompleteOrBaseline
+            ? (providerError || "DealerKit stock snapshot is incomplete or unavailable.")
+            : financeWixResult.status !== "fulfilled"
+              ? "VANFINANCE-ALLVANS Wix authority query failed."
+              : "VANFINANCEPAGES Wix detail query failed."),
+      },
+      rent2buy: {
+        verified: rent2buyReconciliationVerified,
+        reason: rent2buyReconciliationVerified
+          ? null
+          : (!sourceCompleteOrBaseline
+            ? (providerError || "DealerKit stock snapshot is incomplete or unavailable.")
+            : rentWixResult.status !== "fulfilled"
+              ? "ALLRENT2BUYVANS Wix authority query failed."
+              : "Rent2Buy protected manual specials lookup failed."),
+      },
+    };
+
     const snapshot = {
       generatedAt: now.toISOString(),
       providerId: config.id,
@@ -356,11 +540,28 @@ export async function runStockWatchMonitor({ environment = process.env, fetchImp
         rent2buyLive: rentWix.count || 0,
         financeReserved: Array.from(reserved).filter((reg) => financeLiveSet.has(reg)).length,
         rent2buyReserved: Array.from(reserved).filter((reg) => rentLiveSet.has(reg)).length,
-        financeVatDiscrepancies: vatDiscrepancies.length,
-        financeHighRiskVatDiscrepancies: vatDiscrepancies.filter((item) => item.highRiskUnderstatedVat).length,
+        financePriceDiscrepancies: financeReconciliationVerified ? financePriceOnly.length : null,
+        financeDetailOnlyDiscrepancies: financeReconciliationVerified
+          ? financeAllReconciliation.filter((item) => item.detailOnlyMismatch).length
+          : null,
+        financeVatDiscrepancies: financeReconciliationVerified ? (financeVatOnly.length + financeCombined.length) : null,
+        financeVatOnlyDiscrepancies: financeReconciliationVerified ? financeVatOnly.length : null,
+        financeCombinedPriceVatDiscrepancies: financeReconciliationVerified ? financeCombined.length : null,
+        financeHighRiskVatDiscrepancies: financeReconciliationVerified
+          ? financeAllReconciliation.filter((item) => item.highRiskUnderstatedVat).length
+          : null,
+        rent2buyPriceDiscrepancies: rent2buyReconciliationVerified ? rent2buyInspection.discrepancies.length : null,
+        rent2buyProtectedSpecials: rent2buyReconciliationVerified ? rent2buyInspection.protectedSpecials.length : null,
+        rent2buyAmbiguousRecords: rent2buyReconciliationVerified ? rent2buyInspection.ambiguousRecords.length : null,
+        pendingPublicVerifications: pendingVerifyResult.status === "fulfilled" ? pendingPublicVerifications.length : null,
         recentActionLogs: actionLogs.length,
       },
+      reconciliationVerification,
       vatDiscrepancies,
+      financePriceDiscrepancies,
+      financeCombinedDiscrepancies,
+      rent2buyPriceDiscrepancies,
+      pendingPublicVerifications,
       registrations: {
         financeLive: financeWix.registrations || [],
         rent2buyLive: rentWix.registrations || [],
@@ -369,7 +570,10 @@ export async function runStockWatchMonitor({ environment = process.env, fetchImp
         crm: crmResult.status === "fulfilled" ? { ok: true } : { ok: false, pipeline: "system", error: clean(crmResult.reason?.message || crmResult.reason) },
         rent2buy: rentWixResult.status === "fulfilled" ? { ok: true, pipeline: "rent2buy", siteId: FINANCE_WIX_SITE_ID, collectionId: RENT2BUY_AUTHORITY_COLLECTION, scanned: rentWix.scanned } : { ok: false, pipeline: "rent2buy", siteId: FINANCE_WIX_SITE_ID, collectionId: RENT2BUY_AUTHORITY_COLLECTION, error: clean(rentWixResult.reason?.message || rentWixResult.reason) },
         finance: financeWixResult.status === "fulfilled" ? { ok: true, pipeline: "finance", siteId: FINANCE_WIX_SITE_ID, collectionId: FINANCE_AUTHORITY_COLLECTION, scanned: financeWix.scanned } : { ok: false, pipeline: "finance", siteId: FINANCE_WIX_SITE_ID, collectionId: FINANCE_AUTHORITY_COLLECTION, error: clean(financeWixResult.reason?.message || financeWixResult.reason) },
+        financeDetail: financeDetailResult.status === "fulfilled" ? { ok: true, pipeline: "finance", siteId: FINANCE_WIX_SITE_ID, collectionId: FINANCE_DETAIL_COLLECTION, scanned: financeDetailResult.value?.scanned || 0 } : { ok: false, pipeline: "finance", siteId: FINANCE_WIX_SITE_ID, collectionId: FINANCE_DETAIL_COLLECTION, error: clean(financeDetailResult.reason?.message || financeDetailResult.reason) },
         actionLogs: actionLogResult.status === "fulfilled" ? { ok: true } : { ok: false, pipeline: "system", error: clean(actionLogResult.reason?.message || actionLogResult.reason) },
+        pendingPublicVerifications: pendingVerifyResult.status === "fulfilled" ? { ok: true } : { ok: false, pipeline: "system", error: clean(pendingVerifyResult.reason?.message || pendingVerifyResult.reason) },
+        rent2buyManualSpecials: manualSpecialsResult.status === "fulfilled" ? { ok: true } : { ok: false, pipeline: "rent2buy", error: clean(manualSpecialsResult.reason?.message || manualSpecialsResult.reason) },
       },
       switchReady: config.switchReady,
     };

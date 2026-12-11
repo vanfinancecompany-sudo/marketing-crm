@@ -1280,12 +1280,18 @@ test("syncFinanceMirrorVat updates matching active facebook_adverts rows safely"
           };
         },
         update(patch) {
-          return {
-            in: async (_col, ids) => {
-              updated.push({ ids, patch });
-              return { error: null };
+          const query = {
+            eq: () => query,
+            in(column, values) {
+              if (column === "id") updated.push({ ids: values, patch });
+              return query;
             },
+            select: async () => ({
+              data: [{ id: 101, title: "BW69XHF", is_active: true, ...patch }],
+              error: null,
+            }),
           };
+          return query;
         },
       };
     },

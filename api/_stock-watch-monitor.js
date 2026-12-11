@@ -7,6 +7,17 @@ function millis(value) {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
+const PRICE_VAT_ACTIONS = new Set([
+  "vat_update",
+  "finance_price_update",
+  "finance_price_vat_update",
+  "rent2buy_price_update",
+]);
+
+function isPriceVatAction(entry = {}) {
+  return PRICE_VAT_ACTIONS.has(clean(entry.action, 80).toLowerCase());
+}
+
 function isIntentionalSafetyStop(entry = {}) {
   const status = clean(entry.status).toLowerCase();
   if (["blocked", "safety_blocked"].includes(status)) return true;
@@ -218,9 +229,12 @@ export function buildStockWatchMonitorIssues({ snapshot, previousSnapshot = null
   }
 
   const recentFailures = actionLogs.filter((entry) => !isIntentionalSafetyStop(entry) && (["failed", "partial_failure"].includes(clean(entry.status).toLowerCase()) || Number(entry.failure_count || 0) > 0));
-  if (recentFailures.length) {
+  const recentDraftFailures = recentFailures.filter((entry) => !isPriceVatAction(entry));
+  const recentPriceVatFailures = recentFailures.filter((entry) => isPriceVatAction(entry));
+
+  if (recentDraftFailures.length) {
     const byPipeline = new Map();
-    for (const entry of recentFailures) {
+    for (const entry of recentDraftFailures) {
       const pipeline = clean(entry.pipeline) || "system";
       const items = byPipeline.get(pipeline) || [];
       items.push(entry);
@@ -236,6 +250,47 @@ export function buildStockWatchMonitorIssues({ snapshot, previousSnapshot = null
         likelyCause: "The CMS action endpoint, Wix task, permissions, or publication state did not complete as expected.",
         lookHere: `stock_watch_action_logs for pipeline=${pipeline}, then the matching trace_id in Vercel runtime logs`,
         directions: ["Start with the newest failed trace ID.", "Check the exact collection/item result in the action log.", "Compare against the working Van Finance action path if Rent2Buy is the failing pipeline."],
+      }));
+    }
+  }
+
+  if (recentPriceVatFailures.length) {
+    const byPipeline = new Map();
+    for (const entry of recentPriceVatFailures) {
+      const pipeline = clean(entry.pipeline) || "finance";
+      const items = byPipeline.get(pipeline) || [];
+      items.push(entry);
+      byPipeline.set(pipeline, items);
+    }
+    for (const [pipeline, entries] of byPipeline) {
+      const hasUnverifiedRollback = entries.some((entry) => entry?.result?.rollbackFullyVerified === false);
+      issues.push(issue({
+        severity: hasUnverifiedRollback || entries.length >= 2 ? "critical" : "warning",
+        code: "PRICE_VAT_ACTION_FAILURE",
+        pipeline,
+        title: hasUnverifiedRollback
+          ? `${entries.length} failed/partial price or VAT correction${entries.length === 1 ? "" : "s"} in ${pipeline} (manual Wix verification required)`
+          : `${entries.length} failed price or VAT correction${entries.length === 1 ? "" : "s"} in ${pipeline}`,
+        evidence: {
+          hasUnverifiedRollback,
+          failures: entries.slice(0, 10).map((entry) => ({
+            traceId: entry.trace_id,
+            registration: entry.registration,
+            action: entry.action,
+            error: entry.error,
+            rollbackFullyVerified: entry?.result?.rollbackFullyVerified ?? null,
+            createdAt: entry.created_at,
+          })),
+        },
+        likelyCause: hasUnverifiedRollback
+          ? "A price/VAT update failed mid-write and one or more Wix records could not be verified as restored or had concurrent edits."
+          : "A controlled Finance or Rent2Buy price/VAT update failed before completing across all Wix collections.",
+        lookHere: `stock_watch_action_logs for pipeline=${pipeline}, then Wix CMS and Vercel logs for the trace_id`,
+        directions: [
+          "Inspect the failed trace ID in stock_watch_action_logs.",
+          "Check each listed Wix collection before retrying so concurrent edits are never overwritten.",
+          "Re-preview in DealerKit Stock Watch before attempting another approval.",
+        ],
       }));
     }
   }
@@ -307,6 +362,121 @@ export function buildStockWatchMonitorIssues({ snapshot, previousSnapshot = null
         "Use Update VAT to preview, manually approve, and verify the live Wix correction.",
       ],
     }));
+  }
+
+  const financePriceDiscrepancies = Array.isArray(snapshot?.financePriceDiscrepancies) ? snapshot.financePriceDiscrepancies : [];
+  if (providerHealthy && financeAuthorityHealthy && financePriceDiscrepancies.length > 0) {
+    const plural = financePriceDiscrepancies.length === 1 ? "y" : "ies";
+    issues.push(issue({
+      severity: "warning",
+      code: "FINANCE_PRICE_DISCREPANCY",
+      pipeline: "finance",
+      title: `${financePriceDiscrepancies.length} Finance Van retail price discrepanc${plural} detected`,
+      evidence: {
+        count: financePriceDiscrepancies.length,
+        registrations: financePriceDiscrepancies.slice(0, 20).map((item) => item.registration),
+        vehicles: financePriceDiscrepancies.slice(0, 15),
+      },
+      likelyCause: "DealerKit retail price changed since Van Finance Wix was last updated.",
+      lookHere: "DealerKit Stock Watch -> Finance Vans -> Price differences",
+      directions: [
+        "Open DealerKit Stock Watch in Finance Vans and select Price differences.",
+        "Review each retail price change with Update Price and confirm after checking Wix listing/detail alignment.",
+      ],
+    }));
+  }
+
+  const financeCombinedDiscrepancies = Array.isArray(snapshot?.financeCombinedDiscrepancies) ? snapshot.financeCombinedDiscrepancies : [];
+  if (providerHealthy && financeAuthorityHealthy && financeCombinedDiscrepancies.length > 0) {
+    const highRisk = financeCombinedDiscrepancies.filter((item) => item.priority === "high" || item.highRiskUnderstatedVat === true);
+    const plural = financeCombinedDiscrepancies.length === 1 ? "y" : "ies";
+    issues.push(issue({
+      severity: highRisk.length > 0 ? "critical" : "warning",
+      code: "FINANCE_PRICE_VAT_DISCREPANCY",
+      pipeline: "finance",
+      title: highRisk.length > 0
+        ? `${financeCombinedDiscrepancies.length} combined Finance Price & VAT discrepanc${plural} detected (${highRisk.length} advertised without + VAT)`
+        : `${financeCombinedDiscrepancies.length} combined Finance Price & VAT discrepanc${plural} detected`,
+      evidence: {
+        count: financeCombinedDiscrepancies.length,
+        highRiskCount: highRisk.length,
+        registrations: financeCombinedDiscrepancies.slice(0, 20).map((item) => item.registration),
+        vehicles: financeCombinedDiscrepancies.slice(0, 15),
+      },
+      likelyCause: "Both the retail price and VAT classification on Van Finance Wix disagree with live DealerKit stock.",
+      lookHere: "DealerKit Stock Watch -> Finance Vans -> Price differences / VAT Discrepancies",
+      directions: [
+        "Open DealerKit Stock Watch in Finance Vans and review each combined discrepancy.",
+        "Use Update Price & VAT to verify the penny-level net/gross basis and reconcile retail price and VAT together.",
+      ],
+    }));
+  }
+
+  const rent2buyPriceDiscrepancies = Array.isArray(snapshot?.rent2buyPriceDiscrepancies) ? snapshot.rent2buyPriceDiscrepancies : [];
+  if (providerHealthy && rent2buyAuthorityHealthy && rent2buyPriceDiscrepancies.length > 0) {
+    const plural = rent2buyPriceDiscrepancies.length === 1 ? "y" : "ies";
+    issues.push(issue({
+      severity: "warning",
+      code: "RENT2BUY_PRICE_DISCREPANCY",
+      pipeline: "rent2buy",
+      title: `${rent2buyPriceDiscrepancies.length} Rent2Buy retail/matrix price discrepanc${plural} detected`,
+      evidence: {
+        count: rent2buyPriceDiscrepancies.length,
+        registrations: rent2buyPriceDiscrepancies.slice(0, 20).map((item) => item.registration),
+        vehicles: rent2buyPriceDiscrepancies.slice(0, 15),
+      },
+      likelyCause: "Published Rent2Buy rental pricing in ALLRENT2BUYVANS no longer matches the authoritative Felix matrix calculated from current DealerKit retail price, year, and mileage.",
+      lookHere: "DealerKit Stock Watch -> Rent2Buy Vans -> Price differences (ALLRENT2BUYVANS & VANPAGES)",
+      directions: [
+        "Open DealerKit Stock Watch in Rent2Buy Vans and select Price differences.",
+        "Verify protected specials remain excluded and use Update Price to preview and confirm matrix recalculation.",
+      ],
+    }));
+  }
+
+  const pendingPublicVerifications = Array.isArray(snapshot?.pendingPublicVerifications) ? snapshot.pendingPublicVerifications : [];
+  if (pendingPublicVerifications.length > 0) {
+    const plural = pendingPublicVerifications.length === 1 ? "" : "s";
+    issues.push(issue({
+      severity: "warning",
+      code: "PENDING_PUBLIC_VERIFICATION",
+      pipeline: "system",
+      title: `${pendingPublicVerifications.length} price/VAT correction${plural} awaiting public website verification`,
+      evidence: {
+        count: pendingPublicVerifications.length,
+        records: pendingPublicVerifications.slice(0, 20),
+      },
+      likelyCause: "A Wix CMS correction was started or committed, and the live public website(s) and calculator have not yet confirmed the updated figures.",
+      lookHere: "DealerKit Stock Watch (Finance Vans / Rent2Buy Vans) and vansco_stock_watch pending verification records",
+      directions: [
+        "Open each flagged registration in Stock Watch and run Re-check live website.",
+        "If Wix failed or rolled back, verify live Wix collections manually before retrying.",
+      ],
+    }));
+  }
+
+  const verification = snapshot?.reconciliationVerification || null;
+  if (verification && typeof verification === "object") {
+    for (const [pipeline, state] of Object.entries(verification)) {
+      if (!state || state.verified !== false) continue;
+      issues.push(issue({
+        severity: "warning",
+        code: "RECONCILIATION_SOURCE_UNVERIFIED",
+        pipeline,
+        title: `${pipeline === "rent2buy" ? "Rent2Buy" : "Finance"} price/VAT reconciliation is unverified (incomplete or unavailable source data)`,
+        evidence: {
+          pipeline,
+          verified: false,
+          reason: clean(state.reason, 400) || "Incomplete or unavailable source data.",
+        },
+        likelyCause: "Required DealerKit, Wix CMS, or protected-specials source data was incomplete or unavailable; discrepancy counts are reported as unverified rather than zero.",
+        lookHere: `Stock Watch Monitor snapshot.reconciliationVerification.${pipeline}`,
+        directions: [
+          "Check DealerKit snapshot completeness, Wix authority query status, and Supabase availability.",
+          "Do not treat an unverified check as zero discrepancies.",
+        ],
+      }));
+    }
   }
 
   return issues;

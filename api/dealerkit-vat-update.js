@@ -1,3 +1,4 @@
+import { confirmDealerKitMirrorUpdate } from "../lib/dealerKitMirrorConfirmation.js";
 import { createHash } from "node:crypto";
 import { fetchDealerKitStockDetail } from "./_dealerkit-stock-adapter.js";
 import {
@@ -16,17 +17,36 @@ import { writeStockWatchActionLog, createStockWatchTraceId } from "./_stock-watc
 import { formatRetailPrice, normalizeFinanceRegistration } from "../lib/vanscoWixPrice.js";
 import { cashPriceNumber } from "../lib/vfcFinancePriceMatrix.mjs";
 import { getVfcPricingReviewHold } from "../lib/vfcPricingReviewHolds.mjs";
+import { calculatePublishedRent2BuyPricing } from "../lib/dealerKitPublishedPrice.js";
+import { pendingRent2BuySpecialDeal } from "../lib/rent2BuyProtectedSpecialDeals.mjs";
+import { rent2BuyInitialRentalLadder } from "../lib/rent2BuyFlexiblePricing.mjs";
 import {
+  extractRegistrationYear,
+  isWixStatusReservedOrHeld,
+  parseStrictVehicleMileage,
+} from "../lib/dealerKitRent2BuyPriceWatch.js";
+import {
+  loadActiveManualSpecialDeal,
+  verifyLivePublicRent2BuyCalculator,
+} from "./dealerkit-rent2buy-price-update.js";
+import {
+  FINANCE_PRICE_VAT_ALLOWED_PATCH_FIELDS,
+  FINANCE_RECONCILIATION_MODES,
   VAT_ALLOWED_PATCH_FIELDS,
   VAT_FINANCE_CANONICAL,
   VAT_FINANCE_COLLECTIONS,
+  buildFinancePriceVatFieldPatch,
   buildFinanceVatFieldPatch,
   calculateFinanceIllustrationForVat,
   classifyDealerKitVat,
+  classifyFinancePriceVatScenario,
   classifyPublishedFinanceVat,
   encodeVatPendingVerificationInNotes,
+  extractDetailCashPrice,
   formatDealerKitVatLabel,
   formatPublishedVatLabel,
+  isFinanceVatDiscrepancy,
+  isFinanceWixStatusReservedOrHeld,
   isHighRiskUnderstatedVat,
   stripVatPendingVerificationMarker,
   targetWixVatTextForDealerKit,
@@ -36,7 +56,11 @@ import {
 const clean = (value, limit = 1000) => String(value ?? "").trim().slice(0, limit);
 const API_KEY_HEADER = "x-marketing-customer-database-key";
 const DEFAULT_PUBLIC_VFC_ORIGIN = "https://www.vanfinancecompany.co.uk";
-const HOLD_APPROVAL_DECISION = "reconcile_vat_with_verified_dealerkit_basis";
+const DEFAULT_PUBLIC_STANDALONE_R2B_ORIGIN = "https://www.rent2buyvans.co.uk";
+const HOLD_APPROVAL_DECISIONS = Object.freeze(new Set([
+  "reconcile_vat_with_verified_dealerkit_basis",
+  "reconcile_price_vat_with_verified_dealerkit_basis",
+]));
 const REGISTRATION_EXTRACT_PATTERN = /\b([A-Z]{2}[0-9]{2}\s?[A-Z]{3}|[A-Z][0-9]{1,3}\s?[A-Z]{3}|[A-Z]{3}\s?[0-9]{1,3}[A-Z]|[0-9]{1,4}\s?[A-Z]{1,3})\b/i;
 
 export class VatUpdateError extends Error {
@@ -72,14 +96,18 @@ function checkedInput(body) {
   const request = parseBody(body);
   const pipeline = clean(request.pipeline || "finance", 32).toLowerCase();
   if (pipeline !== "finance") {
-    throw new VatUpdateError(400, "VAT updates are restricted to Finance Vans only.");
+    throw new VatUpdateError(400, "Finance Vans price and VAT updates are restricted to Finance Vans only.");
+  }
+  const rawMode = clean(request.mode || "vat_only", 40).toLowerCase();
+  if (!FINANCE_RECONCILIATION_MODES.includes(rawMode)) {
+    throw new VatUpdateError(400, "Unsupported Finance Vans reconciliation mode.");
   }
   const registration = normalizeFinanceRegistration(request.registration);
   const supplierStockId = clean(request.supplierStockId || request.supplier_stock_id, 300);
   if (!/^[A-Z0-9]{5,8}$/.test(registration) || !supplierStockId) {
     throw new VatUpdateError(400, "A valid Finance Van registration and DealerKit stock ID are required.");
   }
-  return { ...request, pipeline: "finance", registration, supplierStockId };
+  return { ...request, pipeline: "finance", mode: rawMode, registration, supplierStockId };
 }
 
 async function liveDealerKitVehicle(input, fetchDetail = fetchDealerKitStockDetail) {
@@ -128,14 +156,16 @@ function sameValue(left, right) {
   return JSON.stringify(left) === JSON.stringify(right);
 }
 
-function fingerprintFor(input, dealerVatStatus, targetWixVatText, retailPrice, priceBasis, targets) {
+function fingerprintFor(input, dealerVatStatus, targetWixVatText, targetRetail, currentRetail, priceBasis, targets) {
   const payload = {
     pipeline: "finance",
+    mode: input.mode || "vat_only",
     registration: input.registration,
     supplierStockId: input.supplierStockId,
     dealerVatStatus,
     targetWixVatText,
-    retailPrice,
+    retailPrice: targetRetail,
+    currentRetailPrice: currentRetail,
     priceBasisOk: Boolean(priceBasis?.ok),
     dealerRetailPrice: priceBasis?.dealerRetailPrice ?? null,
     dealerCashPrice: priceBasis?.dealerCashPrice ?? null,
@@ -149,10 +179,11 @@ function fingerprintFor(input, dealerVatStatus, targetWixVatText, retailPrice, p
   return createHash("sha256").update(JSON.stringify(payload)).digest("hex");
 }
 
-function assertAllowedFields(fields = {}) {
+function assertAllowedFields(fields = {}, mode = "vat_only") {
+  const allowlist = mode === "vat_only" ? VAT_ALLOWED_PATCH_FIELDS : FINANCE_PRICE_VAT_ALLOWED_PATCH_FIELDS;
   for (const key of Object.keys(fields)) {
-    if (!VAT_ALLOWED_PATCH_FIELDS.has(key)) {
-      throw new VatUpdateError(500, `Field "${key}" is not permitted in a Finance Vans VAT update.`);
+    if (!allowlist.has(key)) {
+      throw new VatUpdateError(500, `Field "${key}" is not permitted in a Finance Vans ${mode} update.`);
     }
   }
 }
@@ -163,10 +194,10 @@ export function verifyHeldVatReview(input, preview) {
   const typedReg = normalizeFinanceRegistration(approval?.registration);
   if (typedReg !== preview.registration
     || approval?.confirmed !== true
-    || clean(approval?.decision, 100) !== HOLD_APPROVAL_DECISION) {
+    || !HOLD_APPROVAL_DECISIONS.has(clean(approval?.decision, 100))) {
     throw new VatUpdateError(
       409,
-      `This vehicle (${preview.registration}) has a historic pricing review hold. Inspect the live listing/detail comparison and DealerKit net/gross price basis, confirm reconciliation, and type the registration before updating VAT.`,
+      `This vehicle (${preview.registration}) has a historic pricing review hold. Inspect the live listing/detail comparison and DealerKit net/gross price basis, confirm reconciliation, and type the registration before updating.`,
       { code: "historic_pricing_review_hold", registration: preview.registration, reviewHold: preview.reviewHold },
     );
   }
@@ -204,41 +235,83 @@ export async function buildVatPreview(input, dependencies = {}) {
 
   const masterEntry = foundRows.find(({ collection }) => collection.id === "VANFINANCE-ALLVANS");
   const detailEntry = foundRows.find(({ collection }) => collection.id === "VANFINANCEPAGES");
+  const masterStatus = clean(masterEntry?.row?.data?.status, 100);
+  const detailStatus = clean(detailEntry?.row?.data?.status, 100);
+  if (isFinanceWixStatusReservedOrHeld(masterStatus) || isFinanceWixStatusReservedOrHeld(detailStatus)) {
+    throw new VatUpdateError(
+      409,
+      `Wix currently marks ${checked.registration} as reserved, deposit taken, or sold (${masterStatus || detailStatus}). Existing agreed customer quotations and holding deposits must not be altered.`,
+      { code: "vehicle_reserved_or_deposit_held", registration: checked.registration, masterStatus, detailStatus },
+    );
+  }
   const masterRetail = cashPriceNumber(masterEntry?.row?.data?.price);
   if (masterRetail === null) {
     throw new VatUpdateError(409, "VANFINANCE-ALLVANS retail price could not be parsed safely. Review Wix before updating VAT.");
   }
 
+  const mode = checked.mode || "vat_only";
+  const allowPriceChange = mode !== "vat_only";
   const wixVatRaw = clean(masterEntry?.row?.data?.vat, 100);
   const wixVatStatus = classifyPublishedFinanceVat(wixVatRaw);
   const detailVatStatus = classifyPublishedFinanceVat(detailEntry?.row?.data?.priceVat);
-  const priceBasis = verifyDealerKitVatPriceBasis(vehicle, masterRetail, wixVatStatus);
+  const detailRetail = extractDetailCashPrice(detailEntry?.row?.data?.priceVat);
+  const priceBasis = verifyDealerKitVatPriceBasis(vehicle, masterRetail, wixVatStatus, { allowPriceChange });
+  const vatDiffers = isFinanceVatDiscrepancy(dealerVatStatus, wixVatStatus);
+  const detailVatDiffers = isFinanceVatDiscrepancy(dealerVatStatus, detailVatStatus);
+  if (mode === "price_only" && (vatDiffers || detailVatDiffers)) {
+    priceBasis.blockers.push({
+      code: "vat_mismatch_requires_combined_update",
+      message: "Published VAT status disagrees with DealerKit. Use the combined Update Price & VAT workflow so price and VAT are reconciled together.",
+    });
+    priceBasis.ok = false;
+  }
+
+  const targetRetail = allowPriceChange
+    ? (priceBasis.dealerRetailPrice ?? masterRetail)
+    : masterRetail;
+  const scenarioInfo = classifyFinancePriceVatScenario({
+    dealerRetailPrice: priceBasis.dealerRetailPrice,
+    wixRetailPrice: masterRetail,
+    dealerVatStatus,
+    wixVatStatus,
+  });
 
   const targets = [];
   let monthlyPrice = null;
+  const priceOnlyVatConflict = mode === "price_only" && (vatDiffers || detailVatDiffers);
 
-  for (const { collection, row } of foundRows) {
-    if (!row) continue;
-    const patch = buildFinanceVatFieldPatch(collection, row.data || {}, {
-      dealerVatStatus,
-      expectedRetailPrice: masterRetail,
-    });
-    if (patch.error) throw new VatUpdateError(409, `${collection.id}: ${patch.error}`);
-    if (monthlyPrice === null && patch.monthlyPrice !== null) monthlyPrice = patch.monthlyPrice;
-    if (!patch.changed) continue;
-    assertAllowedFields(patch.fields);
+  if (!priceOnlyVatConflict) {
+    for (const { collection, row } of foundRows) {
+      if (!row) continue;
+      const patch = allowPriceChange
+        ? buildFinancePriceVatFieldPatch(collection, row.data || {}, {
+          dealerVatStatus,
+          targetRetailPrice: targetRetail,
+          currentWixVatStatus: wixVatStatus,
+          mode,
+          wasReferenceRetail: masterRetail,
+        })
+        : buildFinanceVatFieldPatch(collection, row.data || {}, {
+          dealerVatStatus,
+          expectedRetailPrice: masterRetail,
+        });
+      if (patch.error) throw new VatUpdateError(409, `${collection.id}: ${patch.error}`);
+      if (monthlyPrice === null && patch.monthlyPrice !== null) monthlyPrice = patch.monthlyPrice;
+      if (!patch.changed) continue;
+      assertAllowedFields(patch.fields, mode);
 
-    const proposed = patch.fields;
-    const current = Object.fromEntries(Object.keys(proposed).map((key) => [key, row.data?.[key]]));
-    targets.push({
-      collectionId: collection.id,
-      collectionLabel: collection.label,
-      kind: collection.kind,
-      itemId: row.id,
-      current,
-      proposed,
-      changedFields: Object.keys(proposed),
-    });
+      const proposed = patch.fields;
+      const current = Object.fromEntries(Object.keys(proposed).map((key) => [key, row.data?.[key]]));
+      targets.push({
+        collectionId: collection.id,
+        collectionLabel: collection.label,
+        kind: collection.kind,
+        itemId: row.id,
+        current,
+        proposed,
+        changedFields: Object.keys(proposed),
+      });
+    }
   }
 
   const financeBefore = calculateFinanceIllustrationForVat(
@@ -246,10 +319,15 @@ export async function buildVatPreview(input, dependencies = {}) {
     wixVatStatus !== "unknown" ? wixVatStatus : detailVatStatus,
   );
   const targetEffectiveVatStatus = targetWixVatText === "+VAT" ? "plus_vat" : "no_vat";
-  const financeAfter = calculateFinanceIllustrationForVat(masterRetail, targetEffectiveVatStatus);
-  const fingerprint = fingerprintFor(checked, dealerVatStatus, targetWixVatText, masterRetail, priceBasis, targets);
+  const financeAfter = calculateFinanceIllustrationForVat(targetRetail, targetEffectiveVatStatus);
+  if (monthlyPrice === null && financeAfter?.monthlyRounded != null) {
+    monthlyPrice = financeAfter.monthlyRounded;
+  }
+  const fingerprint = fingerprintFor(checked, dealerVatStatus, targetWixVatText, targetRetail, masterRetail, priceBasis, targets);
   const reviewHold = getVfcPricingReviewHold(checked.registration);
 
+  const listingMonthly = cashPriceNumber(clean(masterEntry?.row?.data?.salePrice, 200).replace(/^FROM\s+/i, ""));
+  const detailMonthly = cashPriceNumber(detailEntry?.row?.data?.mthPrice);
   const listingDetailComparison = {
     listing: {
       collectionId: "VANFINANCE-ALLVANS",
@@ -263,17 +341,27 @@ export async function buildVatPreview(input, dependencies = {}) {
       mthPrice: clean(detailEntry?.row?.data?.mthPrice, 200),
     },
     listingDetailVatDisagrees: wixVatStatus !== detailVatStatus,
+    listingDetailRetailDisagrees: detailRetail !== null && detailRetail !== masterRetail,
+    listingDetailMonthlyDisagrees: listingMonthly !== null && detailMonthly !== null && listingMonthly !== detailMonthly,
   };
 
   return {
     ok: true,
     pipeline: "finance",
+    mode,
+    reconciliationMode: mode,
     registration: checked.registration,
     supplierStockId: checked.supplierStockId,
     title: clean(masterEntry?.row?.data?.vanDescription || vehicle?.title || checked.registration, 400),
-    retailPrice: masterRetail,
-    retailPriceText: formatRetailPrice(masterRetail),
+    currentRetailPrice: masterRetail,
+    currentRetailPriceText: formatRetailPrice(masterRetail),
+    retailPrice: targetRetail,
+    retailPriceText: formatRetailPrice(targetRetail),
     dealerRetailPrice: priceBasis.dealerRetailPrice,
+    dealerRetailPriceText: priceBasis.dealerRetailPrice !== null ? formatRetailPrice(priceBasis.dealerRetailPrice) : "Not available",
+    priceDelta: scenarioInfo.priceDelta,
+    priceDifference: scenarioInfo.priceDifference,
+    priceDirection: scenarioInfo.priceDirection,
     dealerCashPrice: priceBasis.dealerCashPrice,
     dealerCashVatAmount: priceBasis.dealerCashVatAmount,
     monthlyPrice,
@@ -294,7 +382,9 @@ export async function buildVatPreview(input, dependencies = {}) {
     checkedCollections: VAT_FINANCE_COLLECTIONS.length,
     fingerprint,
     canApply: targets.length > 0 && priceBasis.ok,
-    warning: "Finance Vans only. Only VAT treatment and linked finance price display fields will change. Rent2Buy pricing, images, descriptions and unrelated vehicle information will not be altered.",
+    warning: allowPriceChange
+      ? "Finance Vans only. Only retail price, VAT treatment, and linked finance price display fields will change. Rent2Buy pricing, images, descriptions and unrelated vehicle information will not be altered."
+      : "Finance Vans only. Only VAT treatment and linked finance price display fields will change. Rent2Buy pricing, images, descriptions and unrelated vehicle information will not be altered.",
     targets: targets.map((item) => ({
       collectionId: item.collectionId,
       collectionLabel: item.collectionLabel,
@@ -307,9 +397,11 @@ export async function buildVatPreview(input, dependencies = {}) {
     // Server-only write plan, stripped before returning HTTP preview.
     _plan: {
       config,
+      mode,
       targets,
       vehicle,
       masterRetail,
+      targetRetail,
       monthlyPrice,
       dealerVatStatus,
       targetWixVatText,
@@ -320,8 +412,8 @@ export async function buildVatPreview(input, dependencies = {}) {
   };
 }
 
-async function patchItem(config, target, values, request = controlledWixRequest) {
-  assertAllowedFields(values);
+async function patchItem(config, target, values, request = controlledWixRequest, mode = "vat_only") {
+  assertAllowedFields(values, mode);
   const entries = Object.entries(values);
   if (!entries.length) return {};
   const fieldModifications = entries.map(([fieldPath, value]) => (
@@ -351,7 +443,7 @@ async function verifyRowValues(config, registration, target, expected, query = q
   return row;
 }
 
-async function verifyCanonicalLiveVat(config, registration, targetWixVatText, masterRetail, monthlyPrice, query = queryControlledRegistrationItems) {
+async function verifyCanonicalLiveVat(config, registration, targetWixVatText, targetRetail, monthlyPrice, query = queryControlledRegistrationItems) {
   const [masterRow, detailRow] = await Promise.all([
     readPublishedWixRow(config, "VANFINANCE-ALLVANS", registration, query),
     readPublishedWixRow(config, "VANFINANCEPAGES", registration, query),
@@ -359,20 +451,23 @@ async function verifyCanonicalLiveVat(config, registration, targetWixVatText, ma
   if (!masterRow || !detailRow) {
     throw new VatUpdateError(502, "Live verification could not read both VANFINANCE-ALLVANS and VANFINANCEPAGES.");
   }
+  const liveMasterPrice = cashPriceNumber(masterRow.data?.price);
   const liveMasterVat = clean(masterRow.data?.vat, 100);
   const liveDetailPriceVat = clean(detailRow.data?.priceVat, 500);
-  const expectedDetailPriceVat = `${formatRetailPrice(masterRetail)} ${targetWixVatText}`;
+  const expectedDetailPriceVat = `${formatRetailPrice(targetRetail)} ${targetWixVatText}`;
   const expectedSalePrice = `FROM £${monthlyPrice} P/M`;
   const expectedMthPrice = `£${monthlyPrice}`;
 
-  if (liveMasterVat !== targetWixVatText
+  if (liveMasterPrice !== targetRetail
+    || liveMasterVat !== targetWixVatText
     || liveDetailPriceVat !== expectedDetailPriceVat
     || clean(masterRow.data?.salePrice, 200) !== expectedSalePrice
     || clean(detailRow.data?.mthPrice, 200) !== expectedMthPrice) {
-    throw new VatUpdateError(502, "Live Wix verification did not confirm the corrected VAT and finance display across listing and detail records.");
+    throw new VatUpdateError(502, "Live Wix verification did not confirm the corrected retail price, VAT, and finance display across listing and detail records.");
   }
 
   return {
+    masterPrice: formatRetailPrice(liveMasterPrice),
     masterVat: liveMasterVat,
     detailPriceVat: liveDetailPriceVat,
     salePrice: clean(masterRow.data?.salePrice, 200),
@@ -533,6 +628,116 @@ export async function verifyPublicWebsiteVat({
   return check;
 }
 
+/**
+ * Read-only verification of both public Rent2Buy live quote calculators
+ * (vanfinancecompany.co.uk and rent2buyvans.co.uk) after a Finance Vans price change.
+ * Never modifies Rent2Buy Wix CMS or protected specials.
+ */
+export async function verifyPostFinanceRent2BuyCalculators({
+  registration,
+  vehicle = {},
+  targetRetail,
+  config,
+  query = queryControlledRegistrationItems,
+  fetchImplementation = fetch,
+  loadManualSpecial = loadActiveManualSpecialDeal,
+  environment = process.env,
+  currentYear = new Date().getUTCFullYear(),
+} = {}) {
+  const reg = normalizeFinanceRegistration(registration);
+  let r2bRow = null;
+  try {
+    r2bRow = await readPublishedWixRow(config, "ALLRENT2BUYVANS", reg, query);
+  } catch (error) {
+    return {
+      applicable: true,
+      verified: false,
+      error: `Could not check whether ${reg} is also listed on Rent2Buy (${clean(error?.message || error, 240)}).`,
+    };
+  }
+  if (!r2bRow) {
+    return { applicable: false, verified: true, reason: "not_published_on_rent2buy" };
+  }
+  if (isWixStatusReservedOrHeld(r2bRow.data?.status)) {
+    return { applicable: false, verified: true, reason: "rent2buy_reserved_or_deposit_held" };
+  }
+  if (pendingRent2BuySpecialDeal(reg)) {
+    return { applicable: false, verified: true, reason: "protected_legacy_special" };
+  }
+  try {
+    const manualSpecial = await loadManualSpecial(reg);
+    if (manualSpecial) {
+      return { applicable: false, verified: true, reason: "approved_manual_special" };
+    }
+  } catch (error) {
+    return {
+      applicable: true,
+      verified: false,
+      error: `Could not verify Rent2Buy manual special status for ${reg} (${clean(error?.message || error, 240)}).`,
+    };
+  }
+
+  const mileage = parseStrictVehicleMileage(vehicle?.mileage);
+  const registrationYear = extractRegistrationYear({ ...(vehicle || {}), registration: vehicle?.registration || reg });
+  if (mileage === null || !registrationYear) {
+    return {
+      applicable: true,
+      verified: false,
+      error: "Could not verify live Rent2Buy quote calculators because vehicle mileage or registration year is missing or invalid.",
+    };
+  }
+
+  const pricing = calculatePublishedRent2BuyPricing({
+    retailPrice: targetRetail,
+    registrationYear,
+    mileage,
+  });
+  if (!pricing) {
+    return {
+      applicable: true,
+      verified: false,
+      error: "Could not derive expected Rent2Buy matrix pricing for live calculator verification.",
+    };
+  }
+
+  const expectedInitialLadder = rent2BuyInitialRentalLadder(targetRetail);
+  const vfcOrigin = clean(environment?.VFC_PUBLIC_SITE_ORIGIN, 300).replace(/\/+$/, "") || DEFAULT_PUBLIC_VFC_ORIGIN;
+  const standaloneOrigin = clean(environment?.RENT2BUYVANS_PUBLIC_SITE_ORIGIN, 300).replace(/\/+$/, "") || DEFAULT_PUBLIC_STANDALONE_R2B_ORIGIN;
+
+  const [vfc, standalone] = await Promise.all([
+    verifyLivePublicRent2BuyCalculator(vfcOrigin, {
+      registration: reg,
+      pricing,
+      expectedInitialLadder,
+      fetchImplementation,
+    }),
+    verifyLivePublicRent2BuyCalculator(standaloneOrigin, {
+      registration: reg,
+      pricing,
+      expectedInitialLadder,
+      fetchImplementation,
+    }),
+  ]);
+  const verified = Boolean(vfc?.ok && standalone?.ok);
+  const reasons = [];
+  if (!vfc?.ok) reasons.push(`Van Finance Company Rent2Buy calculator: ${vfc?.error || "unverified"}`);
+  if (!standalone?.ok) reasons.push(`Rent2BuyVans.co.uk calculator: ${standalone?.error || "unverified"}`);
+
+  return {
+    applicable: true,
+    verified,
+    expectedPricing: {
+      retailPrice: targetRetail,
+      monthlyExVat: pricing.monthly,
+      initialExVat: pricing.upfront,
+      termMonths: pricing.followingPayments,
+    },
+    vanfinancecompany: vfc,
+    rent2buyvans: standalone,
+    error: verified ? null : reasons.join(" | "),
+  };
+}
+
 function rowMatchesRegistration(title, targetReg) {
   if (normalizeRegistration(title) === targetReg) return true;
   const match = clean(title, 500).toUpperCase().match(REGISTRATION_EXTRACT_PATTERN);
@@ -626,9 +831,11 @@ export async function clearPendingVatPublicVerification(registration, { getSupab
   return { cleared: true, updatedRows };
 }
 
-export async function syncFinanceMirrorVat(registration, { vat, salePrice }, { getSupabase = getSupabaseServiceAdmin } = {}) {
+export async function syncFinanceMirrorVat(registration, { vat, salePrice, price }, { getSupabase = getSupabaseServiceAdmin } = {}) {
   const reg = normalizeRegistration(registration);
-  if (!reg || !vat) return { synced: false, updatedRows: 0 };
+  if (!reg || (!vat && price == null) || (price != null && (!String(price).trim() || !Number.isFinite(Number(price))))) {
+    return { synced: false, updatedRows: 0 };
+  }
   const supabase = getSupabase();
   const { data: rows, error: readError } = await supabase
     .from("facebook_adverts")
@@ -637,23 +844,29 @@ export async function syncFinanceMirrorVat(registration, { vat, salePrice }, { g
     .limit(1000);
   if (readError) throw new Error(readError.message || "Could not read facebook_adverts.");
 
-  const matchingIds = (rows || [])
-    .filter((row) => rowMatchesRegistration(row?.title, reg) && row?.id != null)
-    .map((row) => row.id);
-  if (!matchingIds.length) return { synced: true, updatedRows: 0 };
+  const matchingRows = (rows || [])
+    .filter((row) => rowMatchesRegistration(row?.title, reg) && row?.id != null);
+  if (!matchingRows.length) return { synced: false, updatedRows: 0 };
 
-  const patch = { vat };
+  const patch = {};
+  if (vat) patch.vat = vat;
   if (salePrice) patch.salePrice = salePrice;
+  if (price !== undefined && price !== null && Number.isFinite(Number(price))) {
+    patch.price = Number(price);
+  }
 
-  const { error: updateError } = await supabase
+  const { data: updatedRows, error: updateError } = await supabase
     .from("facebook_adverts")
     .update(patch)
-    .in("id", matchingIds);
+    .eq("is_active", true)
+    .in("id", matchingRows.map((row) => row.id))
+    .in("title", [...new Set(matchingRows.map((row) => row.title))])
+    .select(["id", "title", "is_active", ...Object.keys(patch)].join(","));
   if (updateError) throw new Error(updateError.message || "Could not update facebook_adverts.");
-  return { synced: true, updatedRows: matchingIds.length };
+  return confirmDealerKitMirrorUpdate(matchingRows, updatedRows, "title", patch);
 }
 
-async function safeRollbackTarget(config, registration, entry, { query, write }) {
+async function safeRollbackTarget(config, registration, entry, { query, write, mode = "vat_only" }) {
   const { target, phase } = entry;
   let liveRow;
   try {
@@ -715,7 +928,7 @@ async function safeRollbackTarget(config, registration, entry, { query, write })
   }
 
   try {
-    await patchItem(config, target, fieldsToRestore, write);
+    await patchItem(config, target, fieldsToRestore, write, mode);
     await verifyRowValues(config, registration, target, target.current, query);
     return {
       collectionId: target.collectionId,
@@ -735,7 +948,7 @@ async function safeRollbackTarget(config, registration, entry, { query, write })
 }
 
 export async function applyVatPreview(input, preview, dependencies = {}) {
-  const { config, targets, targetWixVatText, masterRetail, monthlyPrice, priceBasis, financeAfter } = preview._plan;
+  const { config, mode = "vat_only", targets, targetWixVatText, masterRetail, targetRetail = masterRetail, monthlyPrice, priceBasis, financeAfter } = preview._plan;
   if (!priceBasis?.ok) {
     throw new VatUpdateError(
       409,
@@ -754,17 +967,21 @@ export async function applyVatPreview(input, preview, dependencies = {}) {
   // If persistence fails, block the update completely so an unverified correction
   // can never be silently dropped across failures or Stock Watch refreshes.
   const initialPendingState = {
+    mode,
     targetWixVatText,
     dealerVatStatus: preview._plan.dealerVatStatus,
     wixVatRaw: preview.wixVatRaw || "",
-    retailPrice: masterRetail,
+    retailPrice: targetRetail,
+    previousRetailPrice: masterRetail,
     monthlyPrice,
     traceId: clean(input.traceId, 120),
     updatedAt: new Date().toISOString(),
     observedApiRetail: null,
     observedApiVatStatus: null,
     observedDepositHelp: null,
-    error: "Finance Vans VAT update started; awaiting live Wix and public website verification.",
+    error: mode === "vat_only"
+      ? "Finance Vans VAT update started; awaiting live Wix and public website verification."
+      : "Finance Vans Price & VAT update started; awaiting live Wix and public website verification.",
   };
 
   let preWritePersistResult = null;
@@ -798,7 +1015,7 @@ export async function applyVatPreview(input, preview, dependencies = {}) {
       // is still inspected and safely rolled back if it actually committed.
       const entry = { target, phase: "uncertain" };
       attempted.push(entry);
-      await patchItem(config, target, target.proposed, write);
+      await patchItem(config, target, target.proposed, write, mode);
       entry.phase = "committed";
     }
     for (const { target } of attempted) {
@@ -808,7 +1025,7 @@ export async function applyVatPreview(input, preview, dependencies = {}) {
       config,
       input.registration,
       targetWixVatText,
-      masterRetail,
+      targetRetail,
       monthlyPrice,
       query,
     );
@@ -816,9 +1033,12 @@ export async function applyVatPreview(input, preview, dependencies = {}) {
     let crmMirrorSynced = false;
     let crmMirrorError = "";
     try {
+      const mirrorPatch = mode === "vat_only"
+        ? { vat: verifiedLive.masterVat, salePrice: verifiedLive.salePrice }
+        : { price: targetRetail, vat: verifiedLive.masterVat, salePrice: verifiedLive.salePrice };
       const mirror = dependencies.syncMirror
-        ? await dependencies.syncMirror(input.registration, { vat: verifiedLive.masterVat, salePrice: verifiedLive.salePrice })
-        : await syncFinanceMirrorVat(input.registration, { vat: verifiedLive.masterVat, salePrice: verifiedLive.salePrice });
+        ? await dependencies.syncMirror(input.registration, mirrorPatch)
+        : await syncFinanceMirrorVat(input.registration, mirrorPatch);
       crmMirrorSynced = Boolean(mirror?.synced);
     } catch (error) {
       crmMirrorError = clean(error?.message || error, 500);
@@ -829,21 +1049,61 @@ export async function applyVatPreview(input, preview, dependencies = {}) {
     const publicWebsiteVerification = dependencies.verifyPublicWebsite
       ? await dependencies.verifyPublicWebsite({
         registration: input.registration,
-        retailPrice: masterRetail,
+        retailPrice: targetRetail,
         targetWixVatText,
         monthlyPrice,
         expectedFinanceAfter: financeAfter,
       })
       : await verifyPublicWebsiteVat({
         registration: input.registration,
-        retailPrice: masterRetail,
+        retailPrice: targetRetail,
         targetWixVatText,
         monthlyPrice,
         expectedFinanceAfter: financeAfter,
         fetchImplementation: dependencies.publicFetch || fetch,
       });
 
-    const verified = Boolean(publicWebsiteVerification?.verified === true);
+    // After any Finance retail price change, also verify read-only that both live Rent2Buy quote
+    // calculators reflect the updated underlying retail source if this van is dual-listed on Rent2Buy.
+    let rent2buyCalculatorVerification = null;
+    if (mode !== "vat_only") {
+      rent2buyCalculatorVerification = dependencies.verifyRent2BuyCalculators
+        ? await dependencies.verifyRent2BuyCalculators({
+          registration: input.registration,
+          vehicle: preview._plan.vehicle,
+          targetRetail,
+        })
+        : await verifyPostFinanceRent2BuyCalculators({
+          registration: input.registration,
+          vehicle: preview._plan.vehicle,
+          targetRetail,
+          config,
+          query,
+          fetchImplementation: dependencies.publicFetch || fetch,
+          loadManualSpecial: dependencies.loadManualSpecial || loadActiveManualSpecialDeal,
+          environment: dependencies.environment || process.env,
+        });
+    }
+
+    const rent2buyCalculatorVerified = !rent2buyCalculatorVerification?.applicable
+      || rent2buyCalculatorVerification.verified === true;
+    const verified = Boolean(
+      publicWebsiteVerification?.verified === true
+      && crmMirrorSynced === true
+      && rent2buyCalculatorVerified,
+    );
+
+    const failureReasons = [];
+    if (publicWebsiteVerification?.verified !== true) {
+      failureReasons.push(publicWebsiteVerification?.error || "Public Van Finance Company website/calculator has not yet confirmed the updated price and VAT treatment.");
+    }
+    if (!crmMirrorSynced) {
+      failureReasons.push(`CRM Finance mirror (facebook_adverts) failed to sync${crmMirrorError ? `: ${crmMirrorError}` : "."}`);
+    }
+    if (!rent2buyCalculatorVerified) {
+      failureReasons.push(rent2buyCalculatorVerification?.error || "Live Rent2Buy quote calculators have not yet confirmed the updated underlying retail price.");
+    }
+
     const pendingPublicVerification = verified
       ? null
       : {
@@ -852,7 +1112,9 @@ export async function applyVatPreview(input, preview, dependencies = {}) {
         observedApiRetail: publicWebsiteVerification?.observedApiRetail || null,
         observedApiVatStatus: publicWebsiteVerification?.observedApiVatStatus || null,
         observedDepositHelp: publicWebsiteVerification?.observedDepositHelp || null,
-        error: publicWebsiteVerification?.error || "Public Van Finance Company website/calculator has not yet confirmed the updated VAT treatment.",
+        crmMirrorSynced,
+        rent2buyCalculatorVerified: rent2buyCalculatorVerification?.applicable ? rent2buyCalculatorVerified : null,
+        error: failureReasons.join(" | "),
       };
 
     let pendingStatePersisted = true;
@@ -861,7 +1123,7 @@ export async function applyVatPreview(input, preview, dependencies = {}) {
       if (verified) {
         await clearPending(input.registration);
       } else {
-        // Refresh persisted pending state with observed public-site diagnostics;
+        // Refresh persisted pending state with observed public-site / CRM mirror diagnostics;
         // even if this refresh fails, the pre-write persisted marker remains safely stored.
         await persistPending(input.registration, preview._plan.vehicle, pendingPublicVerification);
       }
@@ -870,12 +1132,14 @@ export async function applyVatPreview(input, preview, dependencies = {}) {
     }
 
     return {
+      mode,
       wixVerified: true,
       verified,
       changedRecords: attempted.length,
       collections: attempted.map(({ target }) => target.collectionId),
       verifiedLive,
       publicWebsiteVerification,
+      rent2buyCalculatorVerification,
       pendingPublicVerification,
       pendingStatePersisted,
       pendingStateError: pendingStateError || null,
@@ -885,7 +1149,7 @@ export async function applyVatPreview(input, preview, dependencies = {}) {
   } catch (error) {
     const rollback = [];
     for (const entry of [...attempted].reverse()) {
-      rollback.push(await safeRollbackTarget(config, input.registration, entry, { query, write }));
+      rollback.push(await safeRollbackTarget(config, input.registration, entry, { query, write, mode }));
     }
     const rollbackFullyVerified = rollback.every((item) => item.restored === true);
     // Preserve pending verification state through failures (never clear on error or rollback).
@@ -922,16 +1186,18 @@ export async function runVerifyPublicAction(input, dependencies = {}) {
   const logAction = dependencies.logAction || writeStockWatchActionLog;
 
   const preview = await buildPreview(input);
+  const mode = preview.mode || input.mode || "vat_only";
   if (preview.changedRecords > 0) {
     return {
       ok: true,
+      mode,
       wixVerified: false,
       verified: false,
       previewOnly: !allowDbWrites,
       writesEnabled: allowDbWrites,
       registration: input.registration,
       targetWixVatText: preview.targetWixVatText,
-      message: "Published Wix collections do not yet match DealerKit VAT status.",
+      message: "Published Wix collections do not yet match DealerKit retail price and VAT status.",
       publicWebsiteVerification: null,
       pendingStatePersisted: false,
     };
@@ -945,20 +1211,88 @@ export async function runVerifyPublicAction(input, dependencies = {}) {
     expectedFinanceAfter: preview.financeAfter,
     retryDelayMs: 0,
   });
-  const verified = Boolean(publicWebsiteVerification?.verified);
+
+  let rent2buyCalculatorVerification = null;
+  if (mode !== "vat_only") {
+    if (dependencies.verifyRent2BuyCalculators) {
+      rent2buyCalculatorVerification = await dependencies.verifyRent2BuyCalculators({
+        registration: input.registration,
+        vehicle: preview._plan?.vehicle,
+        targetRetail: preview.retailPrice,
+      });
+    } else if (preview._plan?.config) {
+      rent2buyCalculatorVerification = await verifyPostFinanceRent2BuyCalculators({
+        registration: input.registration,
+        vehicle: preview._plan.vehicle,
+        targetRetail: preview.retailPrice,
+        config: preview._plan.config,
+        query: dependencies.query || queryControlledRegistrationItems,
+        fetchImplementation: dependencies.publicFetch || fetch,
+        loadManualSpecial: dependencies.loadManualSpecial || loadActiveManualSpecialDeal,
+        environment,
+      });
+    }
+  }
+  const rent2buyCalculatorVerified = !rent2buyCalculatorVerification?.applicable
+    || rent2buyCalculatorVerification.verified === true;
+
+  let crmMirrorSynced = true;
+  let crmMirrorError = "";
+  const shouldSyncMirror = allowDbWrites
+    && publicWebsiteVerification?.verified === true
+    && rent2buyCalculatorVerified
+    && (typeof dependencies.syncMirror === "function" || !dependencies.clearPendingState);
+  if (shouldSyncMirror) {
+    try {
+      const mirrorPatch = mode === "vat_only"
+        ? { vat: preview.targetWixVatText, salePrice: `FROM £${preview.monthlyPrice} P/M` }
+        : { price: preview.retailPrice, vat: preview.targetWixVatText, salePrice: `FROM £${preview.monthlyPrice} P/M` };
+      const mirror = dependencies.syncMirror
+        ? await dependencies.syncMirror(input.registration, mirrorPatch)
+        : await syncFinanceMirrorVat(input.registration, mirrorPatch);
+      crmMirrorSynced = Boolean(mirror?.synced);
+      if (!crmMirrorSynced) {
+        crmMirrorError = "CRM Finance mirror (facebook_adverts) did not confirm sync.";
+      }
+    } catch (error) {
+      crmMirrorSynced = false;
+      crmMirrorError = clean(error?.message || error, 500);
+    }
+  }
+
+  const verified = Boolean(
+    publicWebsiteVerification?.verified === true
+    && rent2buyCalculatorVerified
+    && crmMirrorSynced,
+  );
+  const failureReasons = [];
+  if (publicWebsiteVerification?.verified !== true) {
+    failureReasons.push(publicWebsiteVerification?.error || "Public Van Finance Company website/calculator has not yet confirmed the updated price and VAT treatment.");
+  }
+  if (!rent2buyCalculatorVerified) {
+    failureReasons.push(rent2buyCalculatorVerification?.error || "Live Rent2Buy quote calculators have not yet confirmed the updated underlying retail price.");
+  }
+  if (!crmMirrorSynced) {
+    failureReasons.push(`CRM Finance mirror (facebook_adverts) failed to sync${crmMirrorError ? `: ${crmMirrorError}` : "."}`);
+  }
+
   const pendingPublicVerification = verified
     ? null
     : {
+      mode,
       targetWixVatText: preview.targetWixVatText,
       dealerVatStatus: preview.dealerVatStatus,
       wixVatRaw: preview.wixVatRaw || "",
       retailPrice: preview.retailPrice,
+      previousRetailPrice: preview.currentRetailPrice ?? preview.retailPrice,
       monthlyPrice: preview.monthlyPrice,
       updatedAt: new Date().toISOString(),
       observedApiRetail: publicWebsiteVerification?.observedApiRetail || null,
       observedApiVatStatus: publicWebsiteVerification?.observedApiVatStatus || null,
       observedDepositHelp: publicWebsiteVerification?.observedDepositHelp || null,
-      error: publicWebsiteVerification?.error || "Public Van Finance Company website/calculator has not yet confirmed the updated VAT treatment.",
+      crmMirrorSynced,
+      rent2buyCalculatorVerified: rent2buyCalculatorVerification?.applicable ? rent2buyCalculatorVerified : null,
+      error: failureReasons.join(" | "),
     };
 
   let pendingStatePersisted = false;
@@ -979,7 +1313,13 @@ export async function runVerifyPublicAction(input, dependencies = {}) {
           matchedRecords: 1,
           changedRecords: 0,
           failureCount: 0,
-          result: { targetWixVatText: preview.targetWixVatText, verified: true, publicWebsiteVerification },
+          result: {
+            targetWixVatText: preview.targetWixVatText,
+            verified: true,
+            crmMirrorSynced,
+            publicWebsiteVerification,
+            rent2buyCalculatorVerification,
+          },
         });
       } else {
         const saved = await persistPending(input.registration, preview._plan?.vehicle, pendingPublicVerification);
@@ -1000,7 +1340,10 @@ export async function runVerifyPublicAction(input, dependencies = {}) {
     targetWixVatText: preview.targetWixVatText,
     retailPrice: preview.retailPrice,
     monthlyPrice: preview.monthlyPrice,
+    crmMirrorSynced,
+    crmMirrorError: crmMirrorError || null,
     publicWebsiteVerification,
+    rent2buyCalculatorVerification,
     pendingPublicVerification,
     pendingStatePersisted,
   };
@@ -1092,15 +1435,23 @@ export default async function handler(request, response) {
     }
 
     traceId = createStockWatchTraceId();
+    const auditAction = preview.mode === "vat_only"
+      ? "vat_update"
+      : preview.mode === "price_only"
+        ? "finance_price_update"
+        : "finance_price_vat_update";
     await writeStockWatchActionLog({
       traceId,
       pipeline: "finance",
-      action: "vat_update",
+      action: auditAction,
       registration: input.registration,
       authority: "DealerKit to Van Finance Wix",
       status: "started",
       matchedRecords: preview.changedRecords,
       result: {
+        mode: preview.mode,
+        fromRetailPrice: preview.currentRetailPrice,
+        toRetailPrice: preview.retailPrice,
         fromVat: preview.wixVatRaw || preview.wixVatStatus,
         toVat: preview.targetWixVatText,
         dealerVatStatus: preview.dealerVatStatus,
@@ -1113,7 +1464,7 @@ export default async function handler(request, response) {
     await writeStockWatchActionLog({
       traceId,
       pipeline: "finance",
-      action: "vat_update",
+      action: auditAction,
       registration: input.registration,
       authority: "DealerKit to Van Finance Wix",
       status: "completed",
@@ -1122,6 +1473,9 @@ export default async function handler(request, response) {
       changedRecords: result.changedRecords,
       failureCount: 0,
       result: {
+        mode: preview.mode,
+        fromRetailPrice: preview.currentRetailPrice,
+        toRetailPrice: preview.retailPrice,
         targetWixVatText: preview.targetWixVatText,
         collections: result.collections,
         wixVerified: result.wixVerified,
@@ -1135,7 +1489,9 @@ export default async function handler(request, response) {
 
     return response.status(200).json({
       ok: true,
+      mode: preview.mode,
       registration: input.registration,
+      currentRetailPrice: preview.currentRetailPrice,
       targetWixVatText: preview.targetWixVatText,
       dealerVatStatus: preview.dealerVatStatus,
       retailPrice: preview.retailPrice,
@@ -1144,10 +1500,15 @@ export default async function handler(request, response) {
     });
   } catch (error) {
     if (traceId && input) {
+      const failedAction = input.mode === "price_only"
+        ? "finance_price_update"
+        : input.mode === "combined_price_and_vat"
+          ? "finance_price_vat_update"
+          : "vat_update";
       await writeStockWatchActionLog({
         traceId,
         pipeline: "finance",
-        action: "vat_update",
+        action: failedAction,
         registration: input.registration,
         authority: "DealerKit to Van Finance Wix",
         status: "failed",

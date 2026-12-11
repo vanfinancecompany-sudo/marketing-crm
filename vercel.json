@@ -1,6 +1,7 @@
 {
   "git": {
     "deploymentEnabled": {
+      "feature/dealerkit-price-vat-reconciliation": false,
       "codex/reel-candidate-recovery": false,
       "codex/facebook-reel-reporting": false,
       "codex/youtube-shorts": false,
@@ -163,6 +164,9 @@
       "maxDuration": 60
     },
     "api/dealerkit-vat-update.js": {
+      "maxDuration": 60
+    },
+    "api/dealerkit-rent2buy-price-update.js": {
       "maxDuration": 60
     },
     "api/buffer-facebook-automation-worker.js": {

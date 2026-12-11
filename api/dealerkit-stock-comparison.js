@@ -1,6 +1,14 @@
 import { fetchDealerKitStockSnapshot } from "./_dealerkit-stock-adapter.js";
 import { getSupabaseServiceAdmin, normalizeRegistration } from "./_vansco-cache-utils.js";
 import { dealerKitVehicleBelongsToPipeline } from "../lib/dealerKitVehicleSegmentation.js";
+import { isFinanceVatDiscrepancy } from "../lib/dealerKitVatWatch.js";
+import { pendingRent2BuySpecialDeal } from "../lib/rent2BuyProtectedSpecialDeals.mjs";
+import { quoteRent2BuyMatrix } from "../lib/rent2BuyFlexiblePricing.mjs";
+import {
+  isWixStatusReservedOrHeld,
+  parseRent2BuyMonthlyValue,
+  parseStrictVehicleMileage,
+} from "../lib/dealerKitRent2BuyPriceWatch.js";
 
 const API_KEY_HEADER = "x-marketing-customer-database-key";
 const REGISTRATION_PATTERN = /\b([A-Z]{2}[0-9]{2}\s?[A-Z]{3}|[A-Z][0-9]{1,3}\s?[A-Z]{3}|[A-Z]{3}\s?[0-9]{1,3}[A-Z]|[0-9]{1,4}\s?[A-Z]{1,3})\b/i;
@@ -49,19 +57,51 @@ function isSourceAvailable(status) {
   return ["available", "due_in"].includes(clean(status, 100).toLowerCase());
 }
 
-function safePriceDifference(sourceVehicle, localVehicle) {
+export function safePriceDifference(sourceVehicle, localVehicle) {
   const sourcePrice = finiteNumber(sourceVehicle?.retailPrice);
   const localPrice = finiteNumber(localVehicle?.price);
   const sourceVat = clean(sourceVehicle?.vatStatus, 50) || "unknown";
   const localVat = classifyLocalVat(localVehicle?.vat);
-  if (sourcePrice === null || localPrice === null || sourcePrice === localPrice) return null;
-  if (sourceVat === "unknown" || localVat === "unknown" || sourceVat !== localVat) return null;
+  if (sourcePrice === null || localPrice === null || Math.abs(localPrice - sourcePrice) <= 0.01) return null;
+  const vatDiffers = sourceVat !== "unknown" && isFinanceVatDiscrepancy(sourceVat, localVat);
   return {
     sourcePrice,
     localPrice,
-    difference: Math.abs(localPrice - sourcePrice),
+    difference: Number(Math.abs(localPrice - sourcePrice).toFixed(2)),
     direction: localPrice > sourcePrice ? "source_lower" : "source_higher",
     vatStatus: sourceVat,
+    localVatStatus: localVat,
+    vatDiffers,
+    combinedPriceAndVat: vatDiffers,
+    reconciliationMode: vatDiffers ? "combined_price_and_vat" : "price_only",
+  };
+}
+
+export function safeRent2BuyPriceDifference(sourceVehicle, rentRow) {
+  const registration = clean(sourceVehicle?.registration, 20);
+  if (!registration || pendingRent2BuySpecialDeal(registration)) return null;
+  if (isWixStatusReservedOrHeld(rentRow?.status)) return null;
+  const sourcePrice = finiteNumber(sourceVehicle?.retailPrice ?? sourceVehicle?.advertisedPrice);
+  const year = finiteNumber(sourceVehicle?.year ?? sourceVehicle?.registrationYear);
+  const mileage = parseStrictVehicleMileage(sourceVehicle?.mileage);
+  const localMonthly = parseRent2BuyMonthlyValue(rentRow?.monthly);
+  if (sourcePrice === null || year === null || mileage === null || localMonthly === null) return null;
+  const matrix = quoteRent2BuyMatrix({
+    retailPrice: sourcePrice,
+    registrationYear: year,
+    vehicleMileage: mileage,
+    milesPerMonth: 1000,
+  });
+  if (matrix?.status !== "ok") return null;
+  if (localMonthly === matrix.monthlyExVat) return null;
+  return {
+    sourcePrice,
+    localMonthly,
+    expectedMonthly: matrix.monthlyExVat,
+    expectedInitial: matrix.initialExVat,
+    expectedTermMonths: matrix.termMonths,
+    difference: Math.abs(localMonthly - matrix.monthlyExVat),
+    direction: localMonthly > matrix.monthlyExVat ? "source_lower" : "source_higher",
   };
 }
 
@@ -146,9 +186,11 @@ export function buildDealerKitComparison({ snapshot = {}, financeRows = [], rent
   let financeMatches = 0;
   let financeMissing = 0;
   let financePriceDifferences = 0;
+  let financeCombinedPriceVatDifferences = 0;
   let financeStatusWarnings = 0;
   let financeFivePlusImageMatches = 0;
   let rentMatches = 0;
+  let rentPriceDifferences = 0;
   let rentStatusWarnings = 0;
 
   for (const vehicle of sourceVehicles) {
@@ -166,6 +208,7 @@ export function buildDealerKitComparison({ snapshot = {}, financeRows = [], rent
         const priceDifference = safePriceDifference(vehicle, finance);
         if (priceDifference) {
           financePriceDifferences += 1;
+          if (priceDifference.combinedPriceAndVat) financeCombinedPriceVatDifferences += 1;
           reviewRecords.push(sourceRecord(vehicle, "finance", "price_difference", finance, priceDifference));
         }
       }
@@ -180,6 +223,12 @@ export function buildDealerKitComparison({ snapshot = {}, financeRows = [], rent
       if (isReservedLike(vehicle.status)) {
         rentStatusWarnings += 1;
         reviewRecords.push(sourceRecord(vehicle, "rent2buy", "source_status_changed", rent));
+      } else {
+        const rentDiff = safeRent2BuyPriceDifference(vehicle, rent);
+        if (rentDiff) {
+          rentPriceDifferences += 1;
+          reviewRecords.push(sourceRecord(vehicle, "rent2buy", "price_difference", rent, rentDiff));
+        }
       }
     }
   }
@@ -216,6 +265,7 @@ export function buildDealerKitComparison({ snapshot = {}, financeRows = [], rent
       exactMatches: financeMatches,
       missingFromFinance: financeMissing,
       priceDifferences: financePriceDifferences,
+      combinedPriceVatDifferences: financeCombinedPriceVatDifferences,
       sourceStatusWarnings: financeStatusWarnings,
       localNotSeen: financeLocalNotSeen,
       sourceFivePlusImageMatches: financeFivePlusImageMatches,
@@ -223,6 +273,7 @@ export function buildDealerKitComparison({ snapshot = {}, financeRows = [], rent
     rent2buy: {
       localVehicles: rentByRegistration.size,
       exactMatches: rentMatches,
+      priceDifferences: rentPriceDifferences,
       sourceStatusWarnings: rentStatusWarnings,
       localNotSeen: rentLocalNotSeen,
     },

@@ -20,6 +20,10 @@ import {
   parseVatPendingVerification,
   stripVatPendingVerificationMarker,
 } from "../lib/dealerKitVatWatch.js";
+import {
+  parseRent2BuyPendingVerification,
+  stripRent2BuyPendingVerificationMarker,
+} from "../lib/dealerKitRent2BuyPriceWatch.js";
 
 const API_KEY_HEADER = "x-marketing-customer-database-key";
 const RECENT_SOURCE_STATE_DAYS = 14;
@@ -313,8 +317,9 @@ export function vehicleRecord(vehicle, action = null) {
     workflowStatus,
     workflow_status: workflowStatus,
     watchActionId: clean(action?.id || action?.watchActionId, 100),
-    notes: stripVatPendingVerificationMarker(action?.notes ?? ""),
+    notes: stripRent2BuyPendingVerificationMarker(stripVatPendingVerificationMarker(action?.notes ?? "")),
     vatPublicVerificationPending: parseVatPendingVerification(action?.notes ?? ""),
+    rent2buyPublicVerificationPending: parseRent2BuyPendingVerification(action?.notes ?? ""),
     actionMatched: Boolean(action),
     make: clean(vehicle.make, 200),
     model: clean(vehicle.model, 300),
