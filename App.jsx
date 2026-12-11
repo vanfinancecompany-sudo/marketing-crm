@@ -71,6 +71,7 @@ import PremiumVehicleReelsPage from "./pages/PremiumVehicleReelsPage.jsx";
 import ReelLabBetaPage from "./pages/ReelLabBetaPage.jsx";
 import YouTubeGeneratorPage from "./pages/YouTubeGeneratorPage.jsx";
 import YouTubeShortsPage from "./pages/YouTubeShortsPage.jsx";
+import SeoRankingCentrePage from "./pages/SeoRankingCentrePage.jsx";
 import CreativeLibraryPage from "./pages/CreativeLibraryPage.jsx";
 import PostingDeskPage from "./pages/PostingDeskPage.jsx";
 import FacebookGroupsAgentPage from "./pages/FacebookGroupsAgentPage.jsx";
@@ -483,6 +484,7 @@ const VIEW_PATHS = {
   "Reel Lab Beta": "/reel-lab",
   "YouTube Generator": "/youtube-generator",
   "YouTube Shorts": "/youtube-shorts",
+  "SEO Ranking Centre": "/seo-ranking-centre",
   "Creative Library": "/creative-library",
   "Van Finance Facebook": "/van-finance-facebook",
   "Rent2Buy Facebook": "/rent2buy-facebook",
@@ -518,6 +520,7 @@ function viewFromPath() {
   if (path === "/reel-lab") return "Reel Lab Beta";
   if (path === "/youtube-generator" || path === "/youtube-shorts-beta") return "YouTube Generator";
   if (path === "/youtube-shorts") return "YouTube Shorts";
+  if (path === "/seo-ranking-centre") return "SEO Ranking Centre";
   if (path === "/creative-library") return "Creative Library";
   if (path === "/van-finance-facebook") return "Van Finance Facebook";
   if (path === "/rent2buy-facebook") return "Rent2Buy Facebook";
@@ -2830,6 +2833,8 @@ async function handleClearTodayReels() {
         return <PremiumVehicleReelsPage />;
       case "YouTube Shorts":
         return <YouTubeShortsPage />;
+      case "SEO Ranking Centre":
+        return <SeoRankingCentrePage />;
       case "Premium Reel Studio":
         return (
           <PremiumReelStudioBetaPage

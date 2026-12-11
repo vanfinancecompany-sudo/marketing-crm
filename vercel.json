@@ -115,11 +115,21 @@
     {
       "path": "/api/youtube-shorts-worker",
       "schedule": "*/15 * * * *"
+    },
+    {
+      "path": "/api/seo-ranking-sync",
+      "schedule": "0 6 * * *"
     }
   ],
   "functions": {
     "api/youtube-shorts-worker.js": {
       "maxDuration": 300
+    },
+    "api/seo-ranking-sync.js": {
+      "maxDuration": 300
+    },
+    "api/seo-ranking-centre.js": {
+      "maxDuration": 60
     },
     "api/youtube-shorts.js": {
       "maxDuration": 180
