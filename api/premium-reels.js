@@ -28,7 +28,7 @@ import { isAllowedPhotoUrl, listBrandStock, normaliseRegistration } from "../lib
 import { liveVehicleCheck } from "../lib/premiumReels/liveVehicleCheck.js";
 export { primaryPhoto } from "../lib/premiumReels/liveVehicleCheck.js";
 import { automationHandlers } from "../lib/premiumReels/automationApi.js";
-import { HANDOFF_LINK_GRACE_MS, HANDOFF_LINK_MAX_MS } from "../lib/premiumReels/automation.js";
+import { HANDOFF_LINK_GRACE_MS, HANDOFF_LINK_MAX_MS, READY_MAX_AGE_MS } from "../lib/premiumReels/automation.js";
 
 export const config = { maxDuration: 300 };
 
@@ -100,7 +100,10 @@ async function render(body, ledger, supabase, { origin = "manual", handoffDueAt 
   if (!registration) throw new ApiError(400, "A registration is required.");
 
   // 1. availability and prices, live, before anything is rendered
-  const check = await liveVehicleCheck(supabase, brand, registration);
+  const check = await liveVehicleCheck(supabase, brand, registration).catch((error) => {
+    if (origin === "automation") error.preflight = true;
+    throw error;
+  });
   if (!check.renderable) throw new ApiError(409, check.problems.join(" "), "not_renderable");
   if (body.expectedFingerprint && body.expectedFingerprint !== check.fingerprint) {
     throw new ApiError(409, "The price or availability changed since this vehicle was loaded. Reload it and check the new figures before rendering.", "price_changed");
@@ -115,7 +118,8 @@ async function render(body, ledger, supabase, { origin = "manual", handoffDueAt 
   // 2. duplicates: the same vehicle, photo, prices and template is made once
   const key = dedupeKey({ brand, templateId: template.id, registration, photoId: photo.id, fingerprint: check.fingerprint + (origin === "manual" ? "" : `|${origin}`) });
   if (!body.force) {
-    const existing = (await ledger.listJobs({ brand, limit: 200 })).find((job) => job.dedupeKey === key && job.status === "ready" && job.output?.blobUrl && (job.origin || "manual") === origin);
+    const existing = (await ledger.listJobs({ brand, limit: 200 })).find((job) => job.dedupeKey === key && job.status === "ready" && job.output?.blobUrl && (job.origin || "manual") === origin &&
+      (origin === "manual" || Date.now() - new Date(job.finishedAt || job.startedAt || 0).getTime() < READY_MAX_AGE_MS));
     if (existing) return { duplicate: true, job: existing };
   }
   const jobId = newJobId(registration);
