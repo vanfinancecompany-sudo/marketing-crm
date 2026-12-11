@@ -1,3 +1,4 @@
+import { BlobPreconditionFailedError } from "@vercel/blob";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
@@ -97,7 +98,8 @@ test("price fingerprint changes when price, term or availability changes", () =>
 
 function fakeStore() {
   const blobs = new Map();
-  let clock = Date.now();
+  const clock = Date.now();
+  let sequence = 0;
   return {
     blobs,
     // ages every stored blob, as if `ms` had passed since it was written
@@ -105,9 +107,10 @@ function fakeStore() {
     accessUsed: new Set(),
     async put(pathname, body, options) {
       this.accessUsed.add(options.access);
+      if (options.ifMatch && blobs.get(pathname)?.etag !== options.ifMatch) throw new BlobPreconditionFailedError();
       if (blobs.has(pathname) && !options.allowOverwrite) throw new Error("This blob already exists");
       const url = `https://blob.test/${pathname}`;
-      blobs.set(pathname, { pathname, url, body: String(body), uploadedAt: new Date(clock).toISOString() });
+      blobs.set(pathname, { pathname, url, body: String(body), etag: String(++sequence), uploadedAt: new Date(clock).toISOString() });
       return { url, downloadUrl: `${url}?download=1`, pathname };
     },
     async list({ prefix }) {
@@ -117,8 +120,8 @@ function fakeStore() {
       for (const [key, value] of blobs) if (value.url === url) blobs.delete(key);
     },
     async get(url) {
-      const blob = [...blobs.values()].find((b) => b.url === url);
-      return blob ? { statusCode: 200, stream: new Response(blob.body).body, blob: { size: blob.body.length } } : null;
+      const blob = blobs.get(url) || [...blobs.values()].find((b) => b.url === url);
+      return blob ? { statusCode: 200, stream: new Response(blob.body).body, blob: { size: blob.body.length, uploadedAt: blob.uploadedAt, etag: blob.etag } } : null;
     },
   };
 }
@@ -135,7 +138,8 @@ test("ledger: immutable events, latest state wins, lock blocks duplicates and ex
   assert.equal(second.acquired, false);
   assert.equal(second.heldBy, "job-a");
   store.advance(9 * 60 * 1000);
-  assert.equal((await ledger.acquireLock(key, "job-c")).acquired, true, "abandoned lock replaced");
+  const contenders = await Promise.all([ledger.acquireLock(key, "job-c"), ledger.acquireLock(key, "job-e")]);
+  assert.equal(contenders.filter(({ acquired }) => acquired).length, 1, "only one contender replaces an abandoned lock");
   await ledger.releaseLock(key);
   assert.equal((await ledger.acquireLock(key, "job-d")).acquired, true);
 

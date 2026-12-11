@@ -4,7 +4,10 @@ import { londonDateKey } from "../lib/marketingDailyOperations.js";
 import { loadRent2BuyPhotoProvenanceMap } from "../lib/rent2BuyPhotoProvenance.js";
 import { VAN_FINANCE_RENT2BUY_WIX_SITE_ID } from "../lib/dealerKitRent2BuyWixPlan.js";
 import { buildApprovedDailyReelFallback, resolveDailyReelFeed } from "../lib/dailyReelFeedRecovery.js";
+import { loadRecentGeneration } from "../lib/reelCandidateHistory.js";
+import { readReelStock } from "../lib/reelActiveStock.js";
 import {
+  DAILY_REEL_HISTORY_SOURCES,
   DAILY_YOUTUBE_MIN_IMAGES,
   DAILY_YOUTUBE_SOURCE,
   DAILY_YOUTUBE_TARGET_PER_PRODUCT,
@@ -17,7 +20,6 @@ import {
 
 const API_KEY_HEADER = "x-marketing-customer-database-key";
 const HISTORY_LOOKBACK_DAYS = 30;
-const HISTORY_SOURCES = [DAILY_YOUTUBE_SOURCE, "youtube_generator"];
 const WIX_FEEDS = {
   vanFinance: "https://www.vanfinancecompany.co.uk/_functions/marketingVanFinanceImages",
   rent2buy: "https://www.vanfinancecompany.co.uk/_functions/marketingRent2BuyImages",
@@ -117,7 +119,7 @@ async function loadHistoryRows(supabase) {
   const result = await supabase
     .from("marketing_daily_activity_events")
     .select("id,activity_date,activity_type,source,source_id,metadata,occurred_at")
-    .in("source", HISTORY_SOURCES)
+    .in("source", DAILY_REEL_HISTORY_SOURCES)
     .gte("occurred_at", since)
     .order("occurred_at", { ascending: false })
     .limit(1000);
@@ -173,24 +175,10 @@ async function fetchWixFeed(key) {
 
 async function loadStockRows(supabase) {
   const [finance, rent2buy] = await Promise.all([
-    supabase
-      .from("facebook_adverts")
-      .select(
-        "id,title,picture,price,vat,salePrice,vanDescription,vanSpec,weblink,is_active",
-      )
-      .eq("is_active", true)
-      .limit(500),
-    supabase
-      .from("rent_vehicles")
-      .select(
-        "id,registration,picture,monthly,week,initialRental,vanDescription,vanSpec,webLink,is_active",
-      )
-      .eq("is_active", true)
-      .limit(500),
+    readReelStock(supabase, "facebook_adverts", "id,title,picture,price,vat,salePrice,vanDescription,vanSpec,weblink"),
+    readReelStock(supabase, "rent_vehicles", "id,registration,picture,monthly,week,initialRental,vanDescription,vanSpec,webLink"),
   ]);
-  if (finance.error) throw finance.error;
-  if (rent2buy.error) throw rent2buy.error;
-  return { finance: finance.data || [], rent2buy: rent2buy.data || [] };
+  return { finance, rent2buy };
 }
 
 function buildFinanceCandidates(feedItems, stockRows) {
@@ -325,7 +313,7 @@ async function loadApprovedPhotoFallback(supabase, key, stock) {
   });
 }
 
-async function candidateOverview(supabase, historyRows) {
+export async function candidateOverview(supabase, historyRows, exclusions = null) {
   const stock = await loadStockRows(supabase);
   // Independent resolution: one unavailable brand must not block the other.
   const [financeResult, rentResult] = await Promise.all([
@@ -353,7 +341,8 @@ async function candidateOverview(supabase, historyRows) {
   const finance = selectDailyYouTubeCandidates({
     candidates: buildFinanceCandidates(financeFeed, stock.finance),
     historyRows,
-    generatedToday: financeToday,
+    generatedToday: exclusions ? 0 : financeToday,
+    reservedRegistrations: exclusions?.vanFinance,
   });
   const financeRegistrations = finance.map((item) => item.registration);
 
@@ -372,8 +361,8 @@ async function candidateOverview(supabase, historyRows) {
   const rent2buy = selectDailyYouTubeCandidates({
     candidates: buildRent2BuyCandidates(rentFeed, stock.rent2buy, rent2buyProvenance),
     historyRows,
-    generatedToday: rentToday,
-    reservedRegistrations: financeRegistrations,
+    generatedToday: exclusions ? 0 : rentToday,
+    reservedRegistrations: [...financeRegistrations, ...(exclusions?.rent2buy || [])],
   });
 
   return {
@@ -493,7 +482,8 @@ export default async function handler(request, response) {
     const body = parseBody(request);
     const action = clean(body.action || "overview");
     const supabase = getSupabase();
-    let historyRows = await loadHistoryRows(supabase);
+    let historyRows = action === "buffer-candidates"
+      ? await loadRecentGeneration(supabase, Date.now()) : await loadHistoryRows(supabase);
 
     if (action === "overview") {
       return response.status(200).json({
@@ -504,8 +494,13 @@ export default async function handler(request, response) {
       });
     }
 
-    if (action === "candidates") {
-      const candidates = await candidateOverview(supabase, historyRows);
+    if (action === "candidates" || action === "buffer-candidates") {
+      const registrations = (key) => Array.isArray(body.excluded?.[key]) ? body.excluded[key] : [];
+      const exclusions = action === "buffer-candidates"
+        ? { vanFinance: registrations("vanFinance"), rent2buy: registrations("rent2buy") }
+        : null;
+      const candidates = await candidateOverview(supabase, historyRows, exclusions);
+      if (exclusions) return response.status(200).json({ ok: true, ...candidates });
       return response.status(200).json({
         ok: true,
         date: londonDateKey(),

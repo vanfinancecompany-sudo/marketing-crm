@@ -4,6 +4,7 @@ import coreHealth from "./system-health.js";
 import {buildMonitorIssues,isMonitorTestEvent,withoutFacebookSessions} from "../lib/conversationsMonitor.js";
 import {WORKERS,workerHealth,normaliseExisting,healthCounts,isCurrentServiceRow} from "../lib/crmHealthRegistry.js";
 import {premiumReelHealthRows} from "../lib/premiumReels/health.js";
+import {reelPublishingHealthRows} from "../lib/reelPublishingHealth.js";
 import {reelCommentHealthRows} from "../lib/reelComments/health.js";
 import {youtubeShortsHealthRows} from "../lib/youtubeShortsHealth.js";
 import {seoRankingHealthRows} from "../lib/seoRankingHealth.js";
@@ -37,6 +38,7 @@ export async function collectAgentHealth(db,{now=new Date(),environment=process.
      .eq("send_type","production").eq("status","delivered").gte("last_event_at",since).order("last_event_at",{ascending:false}).limit(1).maybeSingle());
    return [item("email-delivery","Email delivery","Integrations",latest?"healthy":"idle",latest?"SendGrid recorded a delivered production email in the last 24 hours.":"No production delivery receipt in the last 24 hours. Campaign failures and unknown provider outcomes are reported separately.",{lastAt:latest?.last_event_at,source:"Delivery webhook receipt"})];
   }),
+  probe("reel-publishing","Daily Reel publishing targets","Reel publishing",()=>reelPublishingHealthRows(item,db,now)),
   probe("worker-telemetry","Scheduled worker telemetry","Scheduled workers",async()=>{
    const rows=await data(db.from("crm_worker_health").select("worker_key,started_at,completed_at,outcome,http_status,detail,last_success_at"));
    const map=new Map((rows||[]).map(x=>[x.worker_key,x]));
