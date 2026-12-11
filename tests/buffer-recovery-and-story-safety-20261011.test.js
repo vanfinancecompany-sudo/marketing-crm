@@ -4,6 +4,8 @@ import { readFile } from "node:fs/promises";
 import { selectVanFinanceInstagramMirrors } from "../lib/bufferInstagramMirror.js";
 import { storyImageWithinBufferLimit, inspectStoryImage, compactWixBrandedStoryImageUrl } from "../api/buffer-facebook-story-automation.js";
 import { preflightPublicMedia } from "../api/buffer-instagram-mirror.js";
+import { createNextReel } from "../api/buffer-facebook-automation-worker.js";
+import { DEFAULT_BUFFER_AUTOMATION_CONFIG } from "../lib/bufferAutomation.js";
 
 function fbReel(dueAt, status = "sent") {
   return {
@@ -64,12 +66,40 @@ test("Story copy is distinct and a second suitable image is attempted after a re
 });
 
 test("Ready Rent2Buy reels are rechecked against active CRM stock before Buffer publication", async () => {
-  const worker = await readFile(new URL("../api/buffer-facebook-automation-worker.js", import.meta.url), "utf8");
-  const generator = await readFile(new URL("../api/youtube-daily-batch.js", import.meta.url), "utf8");
-  assert.match(generator, /\.from\("rent_vehicles"\)[\s\S]{0,190}\.eq\("is_active", true\)/);
-  assert.match(worker, /const activeRent2BuyStock = productKey === "rent2buy"/);
-  assert.match(worker, /stillAdvertised\(reel\.registration\)/);
-  assert.match(worker, /inactive_rent2buy_stock/);
+  const vehicle = { registration: "AB12CDE", is_active: true, vanDescription: "Ford Transit" };
+  const tray = { metadata: { registration: vehicle.registration, download_url: "https://example.test/ready.mp4" } };
+  const activeFilters = [];
+  const supabase = { from(table) {
+    const query = {
+      select: () => query,
+      eq(key, value) {
+        if (table === "rent_vehicles") activeFilters.push([key, value]);
+        return query;
+      },
+      order: () => query,
+      range: async () => ({ data: vehicle.is_active ? [vehicle] : [] }),
+      limit: async () => ({ data: table === "rent_vehicles" ? [vehicle] : [tray] }),
+    };
+    return query;
+  } };
+  const scheduled = [];
+  const input = {
+    request: {}, supabase, automationConfig: DEFAULT_BUFFER_AUTOMATION_CONFIG,
+    productKey: "rent2buy", dateKey: "2026-12-11", now: Date.parse("2026-12-11T07:15:00Z"),
+    freshRenderBudget: { remaining: 0 }, eligibility: {},
+    createScheduledPost: async (post) => {
+      scheduled.push(post);
+      return { id: "buffer-1", dueAt: post.dueAt };
+    },
+  };
+  const active = await createNextReel({ ...input, posts: [] });
+  assert.equal(active.reusedReadyReel, true);
+  assert.equal(scheduled[0].mediaUrl, tray.metadata.download_url);
+  vehicle.is_active = false;
+  const inactive = await createNextReel({ ...input, posts: [] });
+  assert.equal(inactive.skipped, "fresh_render_deferred");
+  assert.equal(scheduled.length, 1, "the now-inactive ready Reel never reaches Buffer");
+  assert.ok(activeFilters.length >= 2 && activeFilters.every(([key, value]) => key === "is_active" && value === true));
 });
 
 test("Instagram rejects known 8.1MB vehicle images before creating Buffer posts", async () => {

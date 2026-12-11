@@ -899,7 +899,10 @@ async function maintainPremiumReels({ request, supabase, posts, dateKey, now, pr
   return { ...sync, withdrawn, prepare };
 }
 
-async function createNextReel({ request, supabase, posts, automationConfig, productKey, dateKey, now, freshRenderBudget, premiumBudget, eligibility }) {
+export async function createNextReel({
+  request, supabase, posts, automationConfig, productKey, dateKey, now,
+  freshRenderBudget, premiumBudget, eligibility, createScheduledPost = createBufferScheduledPost,
+}) {
   if (queuedCount(posts, productKey) >= CHANNEL_QUEUE_LIMIT) {
     return { skipped: "buffer_queue_full" };
   }
@@ -920,7 +923,7 @@ async function createNextReel({ request, supabase, posts, automationConfig, prod
     const premium = await safeStep(`${productKey} premium Reel`, () => createPremiumReel({
       request, posts, productKey, slotInfo, excluded, supabase, premiumBudget, eligibility,
     }));
-    if (premium?.created || premium?.skipped === "no_ready_reel") return premium;
+    if (premium?.created || ["no_ready_reel", "registration_reserved"].includes(premium?.skipped)) return premium;
     console.warn("[buffer-facebook-automation] premium Reel unavailable; using the legacy generator", { result: premium });
   }
   // A legacy video can remain in the tray after the van leaves advertised stock.
@@ -958,7 +961,7 @@ async function createNextReel({ request, supabase, posts, automationConfig, prod
     title: reel.title,
     slotIndex: slotInfo.existing,
   });
-  const post = await createBufferScheduledPost({
+  const post = await createScheduledPost({
     destination,
     text,
     mediaUrl: reel.downloadUrl,
