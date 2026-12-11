@@ -6,6 +6,11 @@ import {
   normalizeRegistration,
   normalizeUrl,
 } from "./_vansco-cache-utils.js";
+import {
+  encodeVatPendingVerificationInNotes,
+  parseVatPendingVerification,
+  stripVatPendingVerificationMarker,
+} from "../lib/dealerKitVatWatch.js";
 
 const ALLOWED_MATCH_STATUSES = new Set([
   "missing",
@@ -174,6 +179,13 @@ async function removeExistingAction({ supabase, pipeline, registration, stockUrl
   return deleted;
 }
 
+function canQueryExistingAction(supabase) {
+  const probe = supabase?.from?.(WATCH_TABLE);
+  if (!probe || typeof probe.select !== "function") return false;
+  const selected = probe.select("*");
+  return Boolean(selected && typeof selected.eq === "function");
+}
+
 export async function handleVanscoWatchAction(
   request,
   response,
@@ -204,6 +216,37 @@ export async function handleVanscoWatchAction(
     const payload = safeActionPayload(pipeline, record, workflowStatus, notes);
 
     if (requestedWorkflowStatus === "new") {
+      // Fail closed on any existing-action lookup error: never proceed to deletion
+      // when we cannot verify whether pending VAT verification state is stored.
+      const existingForReset = canQueryExistingAction(supabase)
+        ? await findExistingAction({ supabase, pipeline, registration, stockUrl, actionId })
+        : null;
+      const incomingPendingVat = parseVatPendingVerification(record?.notes || "")
+        || (record?.vatPublicVerificationPending?.targetWixVatText ? record.vatPublicVerificationPending : null);
+      if (!existingForReset && incomingPendingVat && !canQueryExistingAction(supabase)) {
+        throw new Error("Could not verify existing Stock Watch action record before reset.");
+      }
+      const pendingVat = parseVatPendingVerification(existingForReset?.notes || "");
+      if (existingForReset?.id && pendingVat) {
+        const preservedNotes = encodeVatPendingVerificationInNotes(notes, pendingVat);
+        const { data: savedReset, error: resetError } = await supabase
+          .from(WATCH_TABLE)
+          .update({ workflow_status: "new", notes: preservedNotes, updated_at: new Date().toISOString() })
+          .eq("id", existingForReset.id)
+          .select("*")
+          .single();
+        if (resetError) throw resetError;
+        const normalizedReset = normalizeActionRecord(savedReset);
+        response.status(200).json({
+          ok: true,
+          record: {
+            ...normalizedReset,
+            notes: stripVatPendingVerificationMarker(normalizedReset.notes),
+            vatPublicVerificationPending: parseVatPendingVerification(savedReset?.notes || ""),
+          },
+        });
+        return;
+      }
       await removeExistingAction({ supabase, pipeline, registration, stockUrl, actionId });
       response.status(200).json({
         ok: true,
@@ -219,6 +262,12 @@ export async function handleVanscoWatchAction(
     }
 
     const existing = await findExistingAction({ supabase, pipeline, registration, stockUrl, actionId });
+    const existingPendingVat = parseVatPendingVerification(existing?.notes || "")
+      || parseVatPendingVerification(record?.notes || "")
+      || (record?.vatPublicVerificationPending?.targetWixVatText ? record.vatPublicVerificationPending : null);
+    if (existingPendingVat) {
+      payload.notes = encodeVatPendingVerificationInNotes(payload.notes, existingPendingVat);
+    }
 
     const query = existing
       ? supabase.from(WATCH_TABLE).update(payload).eq("id", existing.id).select("*").single()
@@ -227,7 +276,15 @@ export async function handleVanscoWatchAction(
     const { data: saved, error: saveError } = await query;
     if (saveError) throw saveError;
 
-    response.status(200).json({ ok: true, record: normalizeActionRecord(saved) });
+    const normalized = normalizeActionRecord(saved);
+    response.status(200).json({
+      ok: true,
+      record: {
+        ...normalized,
+        notes: stripVatPendingVerificationMarker(normalized.notes),
+        vatPublicVerificationPending: parseVatPendingVerification(saved?.notes || ""),
+      },
+    });
   } catch (error) {
     response.status(500).json({ ok: false, message: error?.message || "Could not save Vansco Stock Watch action." });
   }
