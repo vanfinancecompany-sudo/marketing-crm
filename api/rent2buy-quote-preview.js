@@ -14,7 +14,7 @@ function parseRequest(raw){
   if(typeof raw==="string"){try{value=JSON.parse(raw)}catch{return null}}
   if(!value||typeof value!=="object"||Array.isArray(value))return null;
   const reg=registration(value.registration);
-  if(!/^[A-Z]{2}[0-9]{2}[A-Z]{3}$/.test(reg))return null;
+  if(!/^(?:[A-Z]{2}[0-9]{2}[A-Z]{3}|[A-Z][0-9]{1,3}[A-Z]{3}|[A-Z]{3}[0-9]{1,3}[A-Z]|[A-Z]{1,3}[0-9]{1,4}|[0-9]{1,4}[A-Z]{1,3})$/.test(reg))return null;
   if(value.action!=="choices"&&value.action!=="issue")return null;
   if(value.action==="choices")return {action:"choices",registration:reg};
   if(!value.selection||typeof value.selection!=="object"||Array.isArray(value.selection))
