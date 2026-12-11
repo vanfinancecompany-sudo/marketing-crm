@@ -1,3 +1,4 @@
+import { confirmDealerKitMirrorUpdate } from "../lib/dealerKitMirrorConfirmation.js";
 import { createHash } from "node:crypto";
 import { fetchDealerKitStockDetail } from "./_dealerkit-stock-adapter.js";
 import {
@@ -832,7 +833,9 @@ export async function clearPendingVatPublicVerification(registration, { getSupab
 
 export async function syncFinanceMirrorVat(registration, { vat, salePrice, price }, { getSupabase = getSupabaseServiceAdmin } = {}) {
   const reg = normalizeRegistration(registration);
-  if (!reg || (!vat && price == null)) return { synced: false, updatedRows: 0 };
+  if (!reg || (!vat && price == null) || (price != null && (!String(price).trim() || !Number.isFinite(Number(price))))) {
+    return { synced: false, updatedRows: 0 };
+  }
   const supabase = getSupabase();
   const { data: rows, error: readError } = await supabase
     .from("facebook_adverts")
@@ -841,10 +844,9 @@ export async function syncFinanceMirrorVat(registration, { vat, salePrice, price
     .limit(1000);
   if (readError) throw new Error(readError.message || "Could not read facebook_adverts.");
 
-  const matchingIds = (rows || [])
-    .filter((row) => rowMatchesRegistration(row?.title, reg) && row?.id != null)
-    .map((row) => row.id);
-  if (!matchingIds.length) return { synced: true, updatedRows: 0 };
+  const matchingRows = (rows || [])
+    .filter((row) => rowMatchesRegistration(row?.title, reg) && row?.id != null);
+  if (!matchingRows.length) return { synced: false, updatedRows: 0 };
 
   const patch = {};
   if (vat) patch.vat = vat;
@@ -853,12 +855,15 @@ export async function syncFinanceMirrorVat(registration, { vat, salePrice, price
     patch.price = Number(price);
   }
 
-  const { error: updateError } = await supabase
+  const { data: updatedRows, error: updateError } = await supabase
     .from("facebook_adverts")
     .update(patch)
-    .in("id", matchingIds);
+    .eq("is_active", true)
+    .in("id", matchingRows.map((row) => row.id))
+    .in("title", [...new Set(matchingRows.map((row) => row.title))])
+    .select(["id", "title", "is_active", ...Object.keys(patch)].join(","));
   if (updateError) throw new Error(updateError.message || "Could not update facebook_adverts.");
-  return { synced: true, updatedRows: matchingIds.length };
+  return confirmDealerKitMirrorUpdate(matchingRows, updatedRows, "title", patch);
 }
 
 async function safeRollbackTarget(config, registration, entry, { query, write, mode = "vat_only" }) {

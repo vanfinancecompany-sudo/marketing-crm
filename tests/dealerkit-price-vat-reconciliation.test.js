@@ -1280,7 +1280,8 @@ test("Finding 5: Neither Finance nor Rent2Buy clears pending state when CRM mirr
     buildPreview: async () => ({ ...finPreview, changedRecords: 0 }),
     verifyPublicWebsite: async () => ({ verified: true }),
     verifyRent2BuyCalculators: async () => ({ applicable: false, verified: true }),
-    syncMirror: async () => ({ synced: false, updatedRows: 0 }),
+    syncMirror: (reg, patch) => syncFinanceMirrorVat(reg, patch, mockMirrorReturn("facebook_adverts",
+      [{ id: 501, title: reg, is_active: true }], [])),
     clearPendingState: async () => { finVerifyClears += 1; return { cleared: true }; },
     persistPendingState: async () => ({ persisted: true, actionId: "act-f1", affectedRows: 1 }),
     logAction: async () => {},
@@ -1329,7 +1330,9 @@ test("Finding 5: Neither Finance nor Rent2Buy clears pending state when CRM mirr
     environment: { VERCEL_ENV: "production" },
     buildPreview: async () => ({ ...r2bPreview, changedRecords: 0 }),
     verifyPublicWebsites: async () => ({ verified: true, vfcVerified: true, standaloneVerified: true, vfcCalculatorVerified: true, standaloneCalculatorVerified: true }),
-    syncMirror: async () => { throw new Error("rent_vehicles unavailable"); },
+    syncMirror: (reg, patch) => syncRent2BuyMirrorPricing(reg, patch, mockMirrorReturn("rent_vehicles",
+      [{ id: 502, registration: reg, is_active: true }],
+      [{ id: 502, registration: reg, is_active: true, ...patch, monthly: "£1 PM" }])),
     clearPendingState: async () => { r2bVerifyClears += 1; return { cleared: true }; },
     persistPendingState: async () => ({ persisted: true, actionId: "act-r1", affectedRows: 1 }),
     logAction: async () => {},
@@ -1506,3 +1509,54 @@ test("Holding-deposit & reserved vehicles (LF19YVL, NU21YTK) are excluded from r
     (err) => err.status === 409 && err.details?.code === "vehicle_reserved_or_deposit_held",
   );
 });
+
+function mockMirrorReturn(table, searchRows, returnedRows) {
+  const writes = [];
+  const getSupabase = () => ({
+    from(actualTable) {
+      assert.equal(actualTable, table);
+      return {
+        select: () => ({ eq: () => ({ limit: async () => ({ data: searchRows }) }) }),
+        update(patch) {
+          const write = { patch, filters: [] };
+          writes.push(write);
+          const query = {
+            eq(field, value) { write.filters.push([field, value]); return query; },
+            in(field, values) { write.filters.push([field, values]); return query; },
+            async select(fields) { write.fields = fields.split(","); return { data: returnedRows, error: null }; },
+          };
+          return query;
+        },
+      };
+    },
+  });
+  return { writes, getSupabase };
+}
+
+for (const [table, identity, sync, patch, changedField, changedValue] of [
+  ["facebook_adverts", "title", syncFinanceMirrorVat, { price: 11995, vat: "+VAT", salePrice: "FROM £253 P/M" }, "price", "11994.99"],
+  ["rent_vehicles", "registration", syncRent2BuyMirrorPricing, { monthly: "£435 PM", week: "x36", initialRental: "INITIAL RENTAL £1,460 +VAT" }, "week", "x48"],
+]) {
+  test(table + " requires the exact active rows and persisted mirror pricing", async () => {
+    const search = [1, 2].map((id) => ({ id, [identity]: "AB23 CDE", is_active: true }));
+    const saved = search.map((row) => ({ ...row, ...patch, ...(table === "facebook_adverts" ? { price: "11995.00" } : {}) }));
+    for (const [input, returned, count, synced] of [
+      [search, saved, 2, true],
+      [[], [], 0, false],
+      [search, null, 0, false],
+      [search, [saved[0]], 1, false],
+      [search, [saved[0], { ...saved[1], id: 99 }], 1, false],
+      [search, [saved[0], { ...saved[1], [identity]: "ZZ23 ABC" }], 1, false],
+      [search, [saved[0], { ...saved[1], is_active: false }], 1, false],
+      [search, [saved[0], { ...saved[1], [changedField]: changedValue }], 1, false],
+    ]) {
+      const mock = mockMirrorReturn(table, input, returned);
+      assert.deepEqual(await sync("AB23CDE", patch, mock), { synced, updatedRows: count });
+      if (!input.length) assert.equal(mock.writes.length, 0);
+      else {
+        assert.deepEqual(mock.writes[0].filters, [["is_active", true], ["id", [1, 2]], [identity, ["AB23 CDE"]]]);
+        assert.deepEqual(mock.writes[0].fields, ["id", identity, "is_active", ...Object.keys(mock.writes[0].patch)]);
+      }
+    }
+  });
+}

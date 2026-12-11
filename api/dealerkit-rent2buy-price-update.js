@@ -1,3 +1,4 @@
+import { confirmDealerKitMirrorUpdate } from "../lib/dealerKitMirrorConfirmation.js";
 import { createHash } from "node:crypto";
 import { fetchDealerKitStockDetail } from "./_dealerkit-stock-adapter.js";
 import {
@@ -782,10 +783,9 @@ export async function syncRent2BuyMirrorPricing(registration, { monthly, week, i
     .limit(1000);
   if (readError) throw new Error(readError.message || "Could not read rent_vehicles.");
 
-  const matchingIds = (rows || [])
-    .filter((row) => normalizeRegistration(row?.registration) === reg && row?.id != null)
-    .map((row) => row.id);
-  if (!matchingIds.length) return { synced: true, updatedRows: 0 };
+  const matchingRows = (rows || [])
+    .filter((row) => normalizeRegistration(row?.registration) === reg && row?.id != null);
+  if (!matchingRows.length) return { synced: false, updatedRows: 0 };
 
   const patch = { monthly };
   if (week) patch.week = week;
@@ -793,12 +793,15 @@ export async function syncRent2BuyMirrorPricing(registration, { monthly, week, i
     patch.initialRental = normalizeAdvertisedRent2BuyInitialRental(initialRental, { vatStatus: "plus_vat" }) || initialRental;
   }
 
-  const { error: updateError } = await supabase
+  const { data: updatedRows, error: updateError } = await supabase
     .from("rent_vehicles")
     .update(patch)
-    .in("id", matchingIds);
+    .eq("is_active", true)
+    .in("id", matchingRows.map((row) => row.id))
+    .in("registration", [...new Set(matchingRows.map((row) => row.registration))])
+    .select(["id", "registration", "is_active", ...Object.keys(patch)].join(","));
   if (updateError) throw new Error(updateError.message || "Could not update rent_vehicles.");
-  return { synced: true, updatedRows: matchingIds.length };
+  return confirmDealerKitMirrorUpdate(matchingRows, updatedRows, "registration", patch);
 }
 
 async function safeRollbackTarget(config, registration, entry, { query, write }) {
