@@ -18,7 +18,7 @@ export async function checkIncomingRent2BuyQuote({token,registration}={},{
   if(typeof token!=="string"||token.length>4096||!token)
     return fail("missing_quote_token");
   const identity=reg(registration);
-  if(!/^[A-Z]{2}[0-9]{2}[A-Z]{3}$/.test(identity))return fail("invalid_registration");
+  if(!/^(?:[A-Z]{2}[0-9]{2}[A-Z]{3}|[A-Z][0-9]{1,3}[A-Z]{3}|[A-Z]{3}[0-9]{1,3}[A-Z]|[A-Z]{1,3}[0-9]{1,4}|[0-9]{1,4}[A-Z]{1,3})$/.test(identity))return fail("invalid_registration");
   const signed=verifyRent2BuyQuoteToken(token,env.RENT2BUY_QUOTE_SIGNING_SECRET,{
     registration:identity,now,
   });
