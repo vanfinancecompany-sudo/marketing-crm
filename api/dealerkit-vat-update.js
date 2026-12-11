@@ -23,10 +23,14 @@ import {
   formatPublishedVatLabel,
   isHighRiskUnderstatedVat,
   targetWixVatTextForDealerKit,
+  verifyDealerKitVatPriceBasis,
 } from "../lib/dealerKitVatWatch.js";
 
 const clean = (value, limit = 1000) => String(value ?? "").trim().slice(0, limit);
 const API_KEY_HEADER = "x-marketing-customer-database-key";
+const DEFAULT_PUBLIC_VFC_ORIGIN = "https://www.vanfinancecompany.co.uk";
+const HOLD_APPROVAL_DECISION = "reconcile_vat_with_verified_dealerkit_basis";
+const REGISTRATION_EXTRACT_PATTERN = /\b([A-Z]{2}[0-9]{2}\s?[A-Z]{3}|[A-Z][0-9]{1,3}\s?[A-Z]{3}|[A-Z]{3}\s?[0-9]{1,3}[A-Z]|[0-9]{1,4}\s?[A-Z]{1,3})\b/i;
 
 export class VatUpdateError extends Error {
   constructor(status, message, details = {}) {
@@ -34,6 +38,11 @@ export class VatUpdateError extends Error {
     this.status = status;
     this.details = details;
   }
+}
+
+export function isVatWriteEnvironmentAllowed(environment = process.env) {
+  return clean(environment?.VERCEL_ENV, 40).toLowerCase() === "production"
+    && environment?.DEALERKIT_VAT_UPDATE_DISABLED !== "true";
 }
 
 function authorised(request, environment = process.env) {
@@ -112,7 +121,7 @@ function sameValue(left, right) {
   return JSON.stringify(left) === JSON.stringify(right);
 }
 
-function fingerprintFor(input, dealerVatStatus, targetWixVatText, retailPrice, targets) {
+function fingerprintFor(input, dealerVatStatus, targetWixVatText, retailPrice, priceBasis, targets) {
   const payload = {
     pipeline: "finance",
     registration: input.registration,
@@ -120,6 +129,9 @@ function fingerprintFor(input, dealerVatStatus, targetWixVatText, retailPrice, t
     dealerVatStatus,
     targetWixVatText,
     retailPrice,
+    priceBasisOk: Boolean(priceBasis?.ok),
+    dealerRetailPrice: priceBasis?.dealerRetailPrice ?? null,
+    dealerCashPrice: priceBasis?.dealerCashPrice ?? null,
     targets: targets.map((item) => ({
       collectionId: item.collectionId,
       itemId: item.itemId,
@@ -135,6 +147,28 @@ function assertAllowedFields(fields = {}) {
     if (!VAT_ALLOWED_PATCH_FIELDS.has(key)) {
       throw new VatUpdateError(500, `Field "${key}" is not permitted in a Finance Vans VAT update.`);
     }
+  }
+}
+
+export function verifyHeldVatReview(input, preview) {
+  if (!preview?.reviewHold) return;
+  const approval = input?.holdReview || input?.hold_review || null;
+  const typedReg = normalizeFinanceRegistration(approval?.registration);
+  if (typedReg !== preview.registration
+    || approval?.confirmed !== true
+    || clean(approval?.decision, 100) !== HOLD_APPROVAL_DECISION) {
+    throw new VatUpdateError(
+      409,
+      `This vehicle (${preview.registration}) has a historic pricing review hold. Inspect the live listing/detail comparison and DealerKit net/gross price basis, confirm reconciliation, and type the registration before updating VAT.`,
+      { code: "historic_pricing_review_hold", registration: preview.registration, reviewHold: preview.reviewHold },
+    );
+  }
+  if (!preview.priceBasis?.ok) {
+    throw new VatUpdateError(
+      409,
+      "This held vehicle still has an unverified or ambiguous DealerKit net/gross price basis. Reconcile retail price and VAT together before applying.",
+      { code: "held_vehicle_price_basis_blocked", blockers: preview.priceBasis?.blockers || [] },
+    );
   }
 }
 
@@ -171,6 +205,7 @@ export async function buildVatPreview(input, dependencies = {}) {
   const wixVatRaw = clean(masterEntry?.row?.data?.vat, 100);
   const wixVatStatus = classifyPublishedFinanceVat(wixVatRaw);
   const detailVatStatus = classifyPublishedFinanceVat(detailEntry?.row?.data?.priceVat);
+  const priceBasis = verifyDealerKitVatPriceBasis(vehicle, masterRetail, wixVatStatus);
 
   const targets = [];
   let monthlyPrice = null;
@@ -205,7 +240,23 @@ export async function buildVatPreview(input, dependencies = {}) {
   );
   const targetEffectiveVatStatus = targetWixVatText === "+VAT" ? "plus_vat" : "no_vat";
   const financeAfter = calculateFinanceIllustrationForVat(masterRetail, targetEffectiveVatStatus);
-  const fingerprint = fingerprintFor(checked, dealerVatStatus, targetWixVatText, masterRetail, targets);
+  const fingerprint = fingerprintFor(checked, dealerVatStatus, targetWixVatText, masterRetail, priceBasis, targets);
+  const reviewHold = getVfcPricingReviewHold(checked.registration);
+
+  const listingDetailComparison = {
+    listing: {
+      collectionId: "VANFINANCE-ALLVANS",
+      price: clean(masterEntry?.row?.data?.price, 200),
+      vat: wixVatRaw,
+      salePrice: clean(masterEntry?.row?.data?.salePrice, 200),
+    },
+    detail: {
+      collectionId: "VANFINANCEPAGES",
+      priceVat: clean(detailEntry?.row?.data?.priceVat, 300),
+      mthPrice: clean(detailEntry?.row?.data?.mthPrice, 200),
+    },
+    listingDetailVatDisagrees: wixVatStatus !== detailVatStatus,
+  };
 
   return {
     ok: true,
@@ -215,7 +266,9 @@ export async function buildVatPreview(input, dependencies = {}) {
     title: clean(masterEntry?.row?.data?.vanDescription || vehicle?.title || checked.registration, 400),
     retailPrice: masterRetail,
     retailPriceText: formatRetailPrice(masterRetail),
-    dealerRetailPrice: cashPriceNumber(vehicle?.retailPrice),
+    dealerRetailPrice: priceBasis.dealerRetailPrice,
+    dealerCashPrice: priceBasis.dealerCashPrice,
+    dealerCashVatAmount: priceBasis.dealerCashVatAmount,
     monthlyPrice,
     dealerVatStatus,
     dealerVatLabel: formatDealerKitVatLabel(dealerVatStatus, vehicle?.sourceVatStatus),
@@ -225,13 +278,15 @@ export async function buildVatPreview(input, dependencies = {}) {
     detailVatStatus,
     targetWixVatText,
     highRiskUnderstatedVat: isHighRiskUnderstatedVat(dealerVatStatus, wixVatStatus),
+    priceBasis,
+    listingDetailComparison,
     financeBefore,
     financeAfter,
-    reviewHold: getVfcPricingReviewHold(checked.registration),
+    reviewHold,
     changedRecords: targets.length,
     checkedCollections: VAT_FINANCE_COLLECTIONS.length,
     fingerprint,
-    canApply: targets.length > 0,
+    canApply: targets.length > 0 && priceBasis.ok,
     warning: "Finance Vans only. Only VAT treatment and linked finance price display fields will change. Rent2Buy pricing, images, descriptions and unrelated vehicle information will not be altered.",
     targets: targets.map((item) => ({
       collectionId: item.collectionId,
@@ -251,6 +306,8 @@ export async function buildVatPreview(input, dependencies = {}) {
       monthlyPrice,
       dealerVatStatus,
       targetWixVatText,
+      priceBasis,
+      financeAfter,
       fingerprint,
     },
   };
@@ -258,7 +315,9 @@ export async function buildVatPreview(input, dependencies = {}) {
 
 async function patchItem(config, target, values, request = controlledWixRequest) {
   assertAllowedFields(values);
-  const fieldModifications = Object.entries(values).map(([fieldPath, value]) => (
+  const entries = Object.entries(values);
+  if (!entries.length) return {};
+  const fieldModifications = entries.map(([fieldPath, value]) => (
     value === undefined
       ? { fieldPath, action: "REMOVE_FIELD" }
       : { fieldPath, action: "SET_FIELD", setFieldOptions: { value } }
@@ -314,7 +373,158 @@ async function verifyCanonicalLiveVat(config, registration, targetWixVatText, ma
   };
 }
 
-const REGISTRATION_EXTRACT_PATTERN = /\b([A-Z]{2}[0-9]{2}\s?[A-Z]{3}|[A-Z][0-9]{1,3}\s?[A-Z]{3}|[A-Z]{3}\s?[0-9]{1,3}[A-Z]|[0-9]{1,4}\s?[A-Z]{1,3})\b/i;
+function formatGbp2(value) {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return "";
+  return `£${number.toLocaleString("en-GB", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export async function verifyPublicWebsiteVat({
+  registration,
+  retailPrice,
+  targetWixVatText,
+  monthlyPrice,
+  expectedFinanceAfter,
+  environment = process.env,
+  fetchImplementation = fetch,
+  retryDelayMs = 1500,
+} = {}) {
+  const reg = normalizeFinanceRegistration(registration);
+  const origin = clean(environment?.VFC_PUBLIC_SITE_ORIGIN, 500).replace(/\/+$/, "") || DEFAULT_PUBLIC_VFC_ORIGIN;
+  const pageUrl = `${origin}/vans/${reg.toLowerCase()}`;
+  const apiUrl = `${origin}/api/jasmine-vehicle?registration=${encodeURIComponent(reg)}`;
+  const expectPlusVat = targetWixVatText === "+VAT";
+  const expectedDepositText = formatGbp2(expectedFinanceAfter?.defaultDeposit ?? 0);
+  const expectedCashText = formatGbp2(expectedFinanceAfter?.cashPrice ?? retailPrice);
+  const expectedRetailFormatted = formatRetailPrice(retailPrice);
+  const expectedMonthlyText = `£${monthlyPrice}`;
+
+  async function probeOnce() {
+    let pageStatus = 0;
+    let apiStatus = 0;
+    let html = "";
+    let apiPayload = null;
+    try {
+      const [pageResponse, apiResponse] = await Promise.all([
+        fetchImplementation(pageUrl, { method: "GET", cache: "no-store", signal: AbortSignal.timeout(10000) }),
+        fetchImplementation(apiUrl, { method: "GET", cache: "no-store", headers: { Accept: "application/json" }, signal: AbortSignal.timeout(10000) }),
+      ]);
+      pageStatus = pageResponse.status;
+      apiStatus = apiResponse.status;
+      html = pageResponse.ok ? await pageResponse.text() : "";
+      apiPayload = apiResponse.ok ? await apiResponse.json().catch(() => null) : null;
+    } catch (error) {
+      return {
+        verified: false,
+        url: pageUrl,
+        apiUrl,
+        pageHttpStatus: pageStatus,
+        apiHttpStatus: apiStatus,
+        calculatorPresent: false,
+        calculatorVatMatched: false,
+        retailVatMatched: false,
+        monthlyMatched: false,
+        observedDepositHelp: null,
+        observedApiVatStatus: null,
+        observedApiRetail: null,
+        observedApiMonthly: null,
+        pendingCacheRevalidation: false,
+        error: clean(error?.message || error, 500) || "Public Van Finance Company website could not be reached.",
+      };
+    }
+
+    const calculatorPresent = /YOUR FINANCE ILLUSTRATION|Estimated monthly repayment/i.test(html);
+    const hasVatLine = /VAT included in cash price/i.test(html);
+    const depositHelpMatch = html.match(/Defaults to £[0-9,.]+[^<.]*/i);
+    const observedDepositHelp = depositHelpMatch ? depositHelpMatch[0] : null;
+    const htmlContainsCashPrice = expectedCashText ? html.includes(expectedCashText) : false;
+
+    const apiVehicle = apiPayload?.vehicle || null;
+    const observedApiVatStatus = clean(apiVehicle?.vat_status, 120) || null;
+    const observedApiRetail = clean(apiVehicle?.pricing?.finance_retail_vat ?? apiVehicle?.pricing?.retail, 200) || null;
+    const observedApiMonthly = clean(apiVehicle?.pricing?.finance_monthly ?? apiVehicle?.pricing?.monthly, 120) || null;
+
+    const apiVatNorm = classifyPublishedFinanceVat(observedApiVatStatus || observedApiRetail || "");
+    const apiRetailAmount = cashPriceNumber(observedApiRetail);
+    const retailPriceMatches = apiRetailAmount === cashPriceNumber(retailPrice);
+
+    const calculatorVatMatched = expectPlusVat
+      ? Boolean(
+        calculatorPresent
+        && hasVatLine
+        && observedDepositHelp
+        && observedDepositHelp.includes(expectedDepositText)
+        && /the VAT amount/i.test(observedDepositHelp)
+        && htmlContainsCashPrice,
+      )
+      : Boolean(
+        calculatorPresent
+        && !hasVatLine
+        && observedDepositHelp
+        && observedDepositHelp.includes("£0.00")
+        && !/the VAT amount/i.test(observedDepositHelp)
+        && htmlContainsCashPrice,
+      );
+
+    const retailVatMatched = expectPlusVat
+      ? Boolean(
+        retailPriceMatches
+        && apiVatNorm === "plus_vat"
+        && /\+\s*VAT/i.test(observedApiRetail || "")
+        && html.includes(expectedRetailFormatted),
+      )
+      : Boolean(
+        retailPriceMatches
+        && apiVatNorm === "no_vat"
+        && !/\+\s*VAT/i.test(observedApiRetail || "")
+        && html.includes(expectedRetailFormatted),
+      );
+
+    const monthlyMatched = Boolean(
+      observedApiMonthly
+      && observedApiMonthly.replace(/\s+/g, "") === expectedMonthlyText,
+    );
+
+    const verified = pageStatus === 200 && apiStatus === 200 && calculatorVatMatched && retailVatMatched && monthlyMatched;
+    const pendingCacheRevalidation = pageStatus === 200 && apiStatus === 200 && !verified;
+
+    return {
+      verified,
+      url: pageUrl,
+      apiUrl,
+      pageHttpStatus: pageStatus,
+      apiHttpStatus: apiStatus,
+      calculatorPresent,
+      calculatorVatMatched,
+      retailVatMatched,
+      monthlyMatched,
+      observedDepositHelp,
+      observedApiVatStatus,
+      observedApiRetail,
+      observedApiMonthly,
+      expectedDepositText,
+      expectedCashText,
+      expectedMonthlyText,
+      pendingCacheRevalidation,
+      error: verified
+        ? null
+        : pageStatus !== 200 || apiStatus !== 200
+          ? `Public website returned page HTTP ${pageStatus}, API HTTP ${apiStatus}.`
+          : "Public Van Finance Company website/calculator has not yet reflected the updated VAT treatment (may be awaiting cache refresh).",
+    };
+  }
+
+  let check = await probeOnce();
+  if (!check.verified && check.pendingCacheRevalidation && retryDelayMs > 0) {
+    await sleep(retryDelayMs);
+    check = await probeOnce();
+  }
+  return check;
+}
 
 function rowMatchesRegistration(title, targetReg) {
   if (normalizeRegistration(title) === targetReg) return true;
@@ -349,19 +559,111 @@ export async function syncFinanceMirrorVat(registration, { vat, salePrice }, { g
   return { synced: true, updatedRows: matchingIds.length };
 }
 
+async function safeRollbackTarget(config, registration, entry, { query, write }) {
+  const { target, phase } = entry;
+  let liveRow;
+  try {
+    liveRow = await readPublishedWixRow(config, target.collectionId, registration, query);
+  } catch (readError) {
+    return {
+      collectionId: target.collectionId,
+      phase,
+      outcome: "unverified_read_failed",
+      restored: false,
+      message: `Could not read ${target.collectionId} before rollback; avoided blind overwrite (${clean(readError?.message || readError, 300)}).`,
+    };
+  }
+
+  if (!liveRow || liveRow.id !== target.itemId) {
+    return {
+      collectionId: target.collectionId,
+      phase,
+      outcome: "skipped_identity_changed",
+      restored: false,
+      message: `Wix item identity changed in ${target.collectionId}; rollback skipped to protect concurrent changes.`,
+    };
+  }
+
+  const fieldsToRestore = {};
+  const concurrentFields = [];
+
+  for (const field of Object.keys(target.proposed)) {
+    const liveValue = liveRow.data?.[field];
+    const originalValue = target.current?.[field];
+    const proposedValue = target.proposed?.[field];
+
+    if (sameValue(liveValue, originalValue)) continue;
+    if (sameValue(liveValue, proposedValue)) {
+      fieldsToRestore[field] = originalValue;
+    } else {
+      concurrentFields.push(field);
+    }
+  }
+
+  if (concurrentFields.length > 0) {
+    return {
+      collectionId: target.collectionId,
+      phase,
+      outcome: "skipped_concurrent_edit",
+      restored: false,
+      concurrentFields,
+      message: `Concurrent edit detected on ${target.collectionId} (${concurrentFields.join(", ")}); rollback skipped to avoid overwriting it.`,
+    };
+  }
+
+  if (Object.keys(fieldsToRestore).length === 0) {
+    return {
+      collectionId: target.collectionId,
+      phase,
+      outcome: "unchanged_confirmed",
+      restored: true,
+    };
+  }
+
+  try {
+    await patchItem(config, target, fieldsToRestore, write);
+    await verifyRowValues(config, registration, target, target.current, query);
+    return {
+      collectionId: target.collectionId,
+      phase,
+      outcome: phase === "uncertain" ? "timed_out_commit_reverted_and_verified" : "reverted_and_verified",
+      restored: true,
+    };
+  } catch (rollbackError) {
+    return {
+      collectionId: target.collectionId,
+      phase,
+      outcome: "rollback_write_or_verify_failed",
+      restored: false,
+      message: clean(rollbackError?.message || rollbackError, 500),
+    };
+  }
+}
+
 export async function applyVatPreview(input, preview, dependencies = {}) {
-  const { config, targets, targetWixVatText, masterRetail, monthlyPrice } = preview._plan;
+  const { config, targets, targetWixVatText, masterRetail, monthlyPrice, priceBasis, financeAfter } = preview._plan;
+  if (!priceBasis?.ok) {
+    throw new VatUpdateError(
+      409,
+      priceBasis?.blockers?.[0]?.message || "DealerKit net/gross price basis is not verified. Nothing was changed.",
+      { blockers: priceBasis?.blockers || [] },
+    );
+  }
   const query = dependencies.query || queryControlledRegistrationItems;
   const write = dependencies.request || controlledWixRequest;
-  const applied = [];
+  const attempted = [];
 
   try {
     for (const target of targets) {
       await verifyRowValues(config, input.registration, target, target.current, query);
+      // Record BEFORE sending PATCH so a request that times out after committing on Wix
+      // is still inspected and safely rolled back if it actually committed.
+      const entry = { target, phase: "uncertain" };
+      attempted.push(entry);
       await patchItem(config, target, target.proposed, write);
-      applied.push(target);
+      entry.phase = "committed";
     }
-    for (const target of targets) {
+    for (const { target } of attempted) {
       await verifyRowValues(config, input.registration, target, target.proposed, query);
     }
     const verifiedLive = await verifyCanonicalLiveVat(
@@ -384,42 +686,59 @@ export async function applyVatPreview(input, preview, dependencies = {}) {
       crmMirrorError = clean(error?.message || error, 500);
     }
 
+    // Verify the live public Van Finance Company website and its finance calculator.
+    // Do not roll back an already-verified Wix update if the public edge cache is still refreshing.
+    const publicWebsiteVerification = dependencies.verifyPublicWebsite
+      ? await dependencies.verifyPublicWebsite({
+        registration: input.registration,
+        retailPrice: masterRetail,
+        targetWixVatText,
+        monthlyPrice,
+        expectedFinanceAfter: financeAfter,
+      })
+      : await verifyPublicWebsiteVat({
+        registration: input.registration,
+        retailPrice: masterRetail,
+        targetWixVatText,
+        monthlyPrice,
+        expectedFinanceAfter: financeAfter,
+        fetchImplementation: dependencies.publicFetch || fetch,
+      });
+
     return {
-      verified: true,
-      changedRecords: applied.length,
-      collections: applied.map((item) => item.collectionId),
+      wixVerified: true,
+      verified: Boolean(publicWebsiteVerification?.verified === true),
+      changedRecords: attempted.length,
+      collections: attempted.map(({ target }) => target.collectionId),
       verifiedLive,
+      publicWebsiteVerification,
       crmMirrorSynced,
       crmMirrorError: crmMirrorError || null,
     };
   } catch (error) {
     const rollback = [];
-    for (const target of [...applied].reverse()) {
-      try {
-        await patchItem(config, target, target.current, write);
-        await verifyRowValues(config, input.registration, target, target.current, query);
-        rollback.push({ collectionId: target.collectionId, restored: true });
-      } catch (rollbackError) {
-        rollback.push({
-          collectionId: target.collectionId,
-          restored: false,
-          message: clean(rollbackError?.message || rollbackError, 500),
-        });
-      }
+    for (const entry of [...attempted].reverse()) {
+      rollback.push(await safeRollbackTarget(config, input.registration, entry, { query, write }));
     }
+    const rollbackFullyVerified = rollback.every((item) => item.restored === true);
     throw new VatUpdateError(
       502,
-      "VAT update could not be verified live on Wix. Previously changed records were rolled back where possible. The discrepancy remains open.",
-      { cause: clean(error?.message, 1000), rollback },
+      rollbackFullyVerified
+        ? "VAT update did not complete and all affected Wix records were verified back in their original state. The discrepancy remains open."
+        : "VAT update did not complete and one or more Wix records could not be verified as restored (or had concurrent edits). Review Wix manually before retrying.",
+      { cause: clean(error?.message, 1000), rollback, rollbackFullyVerified },
     );
   }
 }
 
 function publicPreview(preview, environment = process.env) {
   const { _plan, ...publicData } = preview;
+  const vercelEnv = clean(environment?.VERCEL_ENV, 40).toLowerCase() || "development";
   return {
     ...publicData,
-    writesEnabled: environment.DEALERKIT_VAT_UPDATE_DISABLED !== "true",
+    writesEnabled: isVatWriteEnvironmentAllowed(environment),
+    previewOnly: vercelEnv !== "production",
+    environmentMode: vercelEnv,
   };
 }
 
@@ -435,11 +754,54 @@ export default async function handler(request, response) {
   try {
     input = checkedInput(request.body);
     const action = clean(input.action, 20).toLowerCase();
-    if (!["preview", "apply"].includes(action)) {
+    if (!["preview", "apply", "verify_public"].includes(action)) {
       throw new VatUpdateError(400, "Unsupported VAT action.");
     }
-    if (action === "apply" && process.env.DEALERKIT_VAT_UPDATE_DISABLED === "true") {
-      throw new VatUpdateError(423, "Finance Vans VAT writes are temporarily disabled by configuration.");
+
+    if (action === "verify_public") {
+      const preview = await buildVatPreview(input);
+      if (preview.changedRecords > 0) {
+        return response.status(200).json({
+          ok: true,
+          wixVerified: false,
+          verified: false,
+          registration: input.registration,
+          targetWixVatText: preview.targetWixVatText,
+          message: "Published Wix collections do not yet match DealerKit VAT status.",
+          publicWebsiteVerification: null,
+        });
+      }
+      const publicWebsiteVerification = await verifyPublicWebsiteVat({
+        registration: input.registration,
+        retailPrice: preview.retailPrice,
+        targetWixVatText: preview.targetWixVatText,
+        monthlyPrice: preview.monthlyPrice,
+        expectedFinanceAfter: preview.financeAfter,
+        retryDelayMs: 0,
+      });
+      return response.status(200).json({
+        ok: true,
+        wixVerified: true,
+        verified: Boolean(publicWebsiteVerification.verified),
+        registration: input.registration,
+        targetWixVatText: preview.targetWixVatText,
+        retailPrice: preview.retailPrice,
+        monthlyPrice: preview.monthlyPrice,
+        publicWebsiteVerification,
+      });
+    }
+
+    if (action === "apply") {
+      if (clean(process.env.VERCEL_ENV, 40).toLowerCase() !== "production") {
+        throw new VatUpdateError(
+          409,
+          "Preview and development environments are read-only. Live Finance Vans VAT updates are only permitted from an approved production deployment.",
+          { previewOnly: true, vercelEnv: clean(process.env.VERCEL_ENV, 40) || "development" },
+        );
+      }
+      if (process.env.DEALERKIT_VAT_UPDATE_DISABLED === "true") {
+        throw new VatUpdateError(423, "Finance Vans VAT writes are temporarily disabled by configuration.");
+      }
     }
 
     const preview = await buildVatPreview(input);
@@ -453,14 +815,33 @@ export default async function handler(request, response) {
     if (normalizeFinanceRegistration(input.confirmRegistration) !== input.registration) {
       throw new VatUpdateError(400, "Type the full registration to confirm the Finance Vans VAT update.");
     }
+    if (!preview.priceBasis?.ok) {
+      throw new VatUpdateError(
+        409,
+        preview.priceBasis?.blockers?.[0]?.message || "DealerKit net/gross price basis is not verified. Nothing was changed.",
+        { blockers: preview.priceBasis?.blockers || [] },
+      );
+    }
+    verifyHeldVatReview(input, preview);
+
     if (!preview.canApply) {
+      const publicWebsiteVerification = await verifyPublicWebsiteVat({
+        registration: input.registration,
+        retailPrice: preview.retailPrice,
+        targetWixVatText: preview.targetWixVatText,
+        monthlyPrice: preview.monthlyPrice,
+        expectedFinanceAfter: preview.financeAfter,
+        retryDelayMs: 0,
+      });
       return response.status(200).json({
         ok: true,
-        verified: true,
+        wixVerified: true,
+        verified: Boolean(publicWebsiteVerification.verified),
         registration: input.registration,
         targetWixVatText: preview.targetWixVatText,
         changedRecords: 0,
         collections: [],
+        publicWebsiteVerification,
       });
     }
 
@@ -478,6 +859,7 @@ export default async function handler(request, response) {
         toVat: preview.targetWixVatText,
         dealerVatStatus: preview.dealerVatStatus,
         retailPrice: preview.retailPrice,
+        historicHoldReconciled: Boolean(preview.reviewHold),
       },
     });
 
@@ -496,9 +878,12 @@ export default async function handler(request, response) {
       result: {
         targetWixVatText: preview.targetWixVatText,
         collections: result.collections,
+        wixVerified: result.wixVerified,
         verified: result.verified,
         verifiedLive: result.verifiedLive,
+        publicWebsiteVerification: result.publicWebsiteVerification,
         crmMirrorSynced: result.crmMirrorSynced,
+        historicHoldReconciled: Boolean(preview.reviewHold),
       },
     });
 

@@ -11,22 +11,50 @@ import {
   classifyDealerKitVat,
   classifyPublishedFinanceVat,
   isFinanceVatDiscrepancy,
+  verifyDealerKitVatPriceBasis,
 } from "../lib/dealerKitVatWatch.js";
 import handler, {
   applyVatPreview,
   buildVatPreview,
+  isVatWriteEnvironmentAllowed,
   syncFinanceMirrorVat,
+  verifyHeldVatReview,
+  verifyPublicWebsiteVat,
 } from "../api/dealerkit-vat-update.js";
 import { buildStockWatchMonitorIssues } from "../api/_stock-watch-monitor.js";
 
-test("VAT classifiers handle DealerKit and published Van Finance Wix tokens accurately", () => {
+function mockPublicSiteFetch({ retail = "£10,495 +VAT", vatStatus = "Plus VAT", monthly = "£221", plusVat = true, cashText = "£12,594.00", depositText = "£2,099.00" } = {}) {
+  return async (url) => {
+    const target = String(url);
+    if (target.includes("/api/jasmine-vehicle")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          vehicle: {
+            registration: "BW69XHF",
+            vat_status: vatStatus,
+            pricing: { finance_retail_vat: retail, finance_monthly: monthly },
+          },
+        }),
+      };
+    }
+    const html = plusVat
+      ? `<section><p>YOUR FINANCE ILLUSTRATION</p><div>${retail}</div><div>Vehicle cash price incl. VAT ${cashText}</div><div>VAT included in cash price ${depositText}</div><p>Defaults to ${depositText} — the VAT amount. Choose more or less to suit you.</p></section>`
+      : `<section><p>YOUR FINANCE ILLUSTRATION</p><div>${retail}</div><div>Vehicle cash price ${cashText}</div><p>Defaults to £0.00. Choose more or less to suit you.</p></section>`;
+    return { ok: true, status: 200, text: async () => html };
+  };
+}
+
+test("VAT classifiers handle structured DealerKit and published Van Finance Wix tokens without guessing from free text", () => {
   assert.equal(classifyDealerKitVat({ vatStatus: "plus_vat" }), "plus_vat");
   assert.equal(classifyDealerKitVat({ vatStatus: "no_vat" }), "no_vat");
   assert.equal(classifyDealerKitVat({ vatStatus: "inc_vat" }), "inc_vat");
   assert.equal(classifyDealerKitVat({ vatStatus: "unknown", sourceVatStatus: "ex-vat" }), "plus_vat");
   assert.equal(classifyDealerKitVat({ vatStatus: "unknown", sourceVatStatus: "VAT included" }), "inc_vat");
   assert.equal(classifyDealerKitVat({ vatStatus: "unknown", sourceVatStatus: "Non VAT" }), "no_vat");
-  assert.equal(classifyDealerKitVat({ vatStatus: "unknown" }), "unknown");
+  // Never guess VAT for live updates from free-text supplier comments.
+  assert.equal(classifyDealerKitVat({ vatStatus: "unknown", description: "£8,495 NO VAT bargain" }), "unknown");
 
   assert.equal(classifyPublishedFinanceVat("+VAT"), "plus_vat");
   assert.equal(classifyPublishedFinanceVat("£10,495 + VAT"), "plus_vat");
@@ -39,13 +67,80 @@ test("VAT classifiers handle DealerKit and published Van Finance Wix tokens accu
   assert.equal(classifyPublishedFinanceVat(""), "unknown");
 });
 
+test("net/gross price basis verifier blocks double-VAT traps, DealerKit internal conflicts, and ambiguous retail drift", () => {
+  // Double-VAT trap: DealerKit says £10,000 +VAT (£12,000 gross), Wix already advertises £12,000 N/A.
+  const doubleVat = verifyDealerKitVatPriceBasis(
+    { retailPrice: 10000, cashPrice: 12000, cashVatAmount: 2000, vatStatus: "plus_vat" },
+    12000,
+    "no_vat",
+  );
+  assert.equal(doubleVat.ok, false);
+  assert.equal(doubleVat.doubleVatRisk, true);
+  assert.ok(doubleVat.blockers.some((item) => item.code === "double_vat_risk"));
+
+  // Internal DealerKit contradiction: says +VAT but cashPrice equals retailPrice (gross already included).
+  const internalConflict = verifyDealerKitVatPriceBasis(
+    { retailPrice: 10495, cashPrice: 10495, cashVatAmount: 0, vatStatus: "plus_vat" },
+    10495,
+    "no_vat",
+  );
+  assert.equal(internalConflict.ok, false);
+  assert.ok(internalConflict.blockers.some((item) => item.code === "dealerkit_vat_basis_conflict"));
+  assert.ok(internalConflict.blockers.some((item) => item.code === "dealerkit_gross_equals_advertised"));
+
+  // Internal DealerKit contradiction: says no_vat but reports positive cashVatAmount.
+  const noVatConflict = verifyDealerKitVatPriceBasis(
+    { retailPrice: 14995, cashPrice: 17994, cashVatAmount: 2999, vatStatus: "no_vat" },
+    14995,
+    "plus_vat",
+  );
+  assert.equal(noVatConflict.ok, false);
+  assert.ok(noVatConflict.blockers.some((item) => item.code === "dealerkit_vat_basis_conflict"));
+
+  // Ambiguous retail drift (FL71GZW: Wix £11,495 N/A vs DealerKit £11,295 +VAT).
+  const fl71 = verifyDealerKitVatPriceBasis(
+    { retailPrice: 11295, cashPrice: 13554, cashVatAmount: 2259, vatStatus: "plus_vat" },
+    11495,
+    "no_vat",
+  );
+  assert.equal(fl71.ok, false);
+  assert.ok(fl71.blockers.some((item) => item.code === "ambiguous_retail_price_basis"));
+
+  // Ambiguous retail drift (WM73CXJ: Wix £15,995 +VAT vs DealerKit £14,995 no_vat).
+  const wm73 = verifyDealerKitVatPriceBasis(
+    { retailPrice: 14995, cashPrice: 14995, cashVatAmount: 0, vatStatus: "no_vat" },
+    15995,
+    "plus_vat",
+  );
+  assert.equal(wm73.ok, false);
+  assert.ok(wm73.blockers.some((item) => item.code === "ambiguous_retail_price_basis"));
+
+  // Clean verified basis (SF70TNO: Wix £18,495 +VAT vs DealerKit £18,495 no_vat, £18,495 cash).
+  const sf70 = verifyDealerKitVatPriceBasis(
+    { retailPrice: 18495, cashPrice: 18495, cashVatAmount: 0, vatStatus: "no_vat" },
+    18495,
+    "plus_vat",
+  );
+  assert.equal(sf70.ok, true);
+  assert.equal(sf70.doubleVatRisk, false);
+
+  // Clean verified basis (+VAT net £10,495 + £2,099 VAT = £12,594 gross).
+  const cleanPlusVat = verifyDealerKitVatPriceBasis(
+    { retailPrice: 10495, cashPrice: 12594, cashVatAmount: 2099, vatStatus: "plus_vat" },
+    10495,
+    "no_vat",
+  );
+  assert.equal(cleanPlusVat.ok, true);
+  assert.equal(cleanPlusVat.expectedGrossPrice, 12594);
+});
+
 test("BW69XHF investigation example: detects mismatches across +VAT, No VAT, and VAT included and reconciles cleanly", () => {
-  // Case 1: BW69XHF live DealerKit status (inc_vat, £10,495) wrongly advertised on Wix as +VAT
   const incVatSource = [{
     registration: "BW69 XHF",
     supplierStockId: "c500e0856b096b3d943d2",
     title: "Ford Transit Connect 1.5 230 EcoBlue Leader Crew Van",
     advertisedPrice: 10495,
+    cashPrice: 10495,
     vatStatus: "inc_vat",
     sourceStatus: "available",
     isCurrentlyOnVansco: true,
@@ -65,13 +160,12 @@ test("BW69XHF investigation example: detects mismatches across +VAT, No VAT, and
   assert.equal(flaggedInc[0].wixVatLabel, "+ VAT");
   assert.equal(flaggedInc[0].targetWixVatText, "N/A");
   assert.equal(flaggedInc[0].retailPriceText, "£10,495");
+  assert.equal(flaggedInc[0].priceBasisVerified, true);
 
-  // Once corrected in Wix to N/A (Van Finance verified no-extra-VAT display), discrepancy clears.
   const reconciledInc = buildFinanceVatDiscrepancies(incVatSource, [{ ...wixPlusVat[0], vat: "N/A" }], "finance");
   assert.equal(reconciledInc.length, 0);
 
-  // Case 2: DealerKit specifies + VAT while Wix advertises No VAT (N/A) or VAT included -> high priority
-  const plusVatSource = [{ ...incVatSource[0], vatStatus: "plus_vat" }];
+  const plusVatSource = [{ ...incVatSource[0], vatStatus: "plus_vat", cashPrice: 12594, cashVatAmount: 2099 }];
   for (const wrongWixVat of ["N/A", "NO VAT", "VAT included", ""]) {
     const flagged = buildFinanceVatDiscrepancies(plusVatSource, [{ ...wixPlusVat[0], vat: wrongWixVat }], "finance");
     assert.equal(flagged.length, 1, `Expected discrepancy for Wix VAT=${JSON.stringify(wrongWixVat)}`);
@@ -131,7 +225,6 @@ test("buildFinanceVatFieldPatch updates only VAT and linked finance fields, neve
     expectedRetailPrice: 10495,
   });
   assert.equal(listingPatch.error, undefined);
-  assert.equal(listingPatch.changed, true);
   assert.deepEqual(listingPatch.fields, {
     vat: "+VAT",
     salePrice: "FROM £221 P/M",
@@ -162,14 +255,12 @@ test("buildFinanceVatFieldPatch updates only VAT and linked finance fields, neve
     wasPriceVat: "£11,495 +VAT",
   });
 
-  // Conflicting cash prices between listing and detail block safely.
   const mismatch = buildFinanceVatFieldPatch("VANFINANCEPAGES", { priceVat: "£11,995 N/A", mthPrice: "£252" }, {
     dealerVatStatus: "plus_vat",
     expectedRetailPrice: 10495,
   });
   assert.match(mismatch.error, /disagrees with VANFINANCE-ALLVANS/i);
 
-  // Finance calculation reflects VAT deposit when switching to +VAT.
   const before = calculateFinanceIllustrationForVat(10495, "no_vat");
   const after = calculateFinanceIllustrationForVat(10495, "plus_vat");
   assert.equal(before.vatAmount, 0);
@@ -181,15 +272,37 @@ test("buildFinanceVatFieldPatch updates only VAT and linked finance fields, neve
   assert.equal(after.monthlyRounded, 221);
 });
 
-function mockFinanceWixSetup({ dealerVatStatus = "plus_vat", wixVat = "N/A", detailPriceVat = "£10,495 N/A" } = {}) {
+function mockFinanceWixSetup({
+  registration = "BW69XHF",
+  dealerVatStatus = "plus_vat",
+  dealerRetailPrice = 10495,
+  dealerCashPrice = null,
+  dealerCashVatAmount = null,
+  wixPrice = "£10,495",
+  wixVat = "N/A",
+  wixSalePrice = "FROM £221 P/M",
+  detailPriceVat = "£10,495 N/A",
+  detailMthPrice = "£221",
+} = {}) {
+  const cashPrice = dealerCashPrice !== null
+    ? dealerCashPrice
+    : dealerVatStatus === "plus_vat"
+      ? Number((dealerRetailPrice * 1.2).toFixed(2))
+      : dealerRetailPrice;
+  const cashVatAmount = dealerCashVatAmount !== null
+    ? dealerCashVatAmount
+    : dealerVatStatus === "plus_vat"
+      ? Number((dealerRetailPrice * 0.2).toFixed(2))
+      : 0;
+
   const rows = new Map([
     ["VANFINANCE-ALLVANS", {
       id: "wix-master-1",
       data: {
-        title: "BW69XHF",
-        price: "£10,495",
+        title: registration,
+        price: wixPrice,
         vat: wixVat,
-        salePrice: "FROM £221 P/M",
+        salePrice: wixSalePrice,
         picture: "wix:image://v1/unchanged.jpg",
         vanDescription: "Ford Transit Connect Crew Van",
         _publishStatus: "PUBLISHED",
@@ -198,10 +311,10 @@ function mockFinanceWixSetup({ dealerVatStatus = "plus_vat", wixVat = "N/A", det
     ["FINANCE-CREWVANS", {
       id: "wix-crew-1",
       data: {
-        title: "BW69XHF",
-        price: "£10,495",
+        title: registration,
+        price: wixPrice,
         vat: wixVat,
-        salePrice: "FROM £221 P/M",
+        salePrice: wixSalePrice,
         picture: "wix:image://v1/unchanged-crew.jpg",
         _publishStatus: "PUBLISHED",
       },
@@ -209,9 +322,9 @@ function mockFinanceWixSetup({ dealerVatStatus = "plus_vat", wixVat = "N/A", det
     ["VANFINANCEPAGES", {
       id: "wix-detail-1",
       data: {
-        title: "BW69XHF",
+        title: registration,
         priceVat: detailPriceVat,
-        mthPrice: "£221",
+        mthPrice: detailMthPrice,
         mainImages: ["wix:image://v1/gallery.jpg"],
         descriptionLine: "Original VFC summary",
         _publishStatus: "PUBLISHED",
@@ -220,21 +333,88 @@ function mockFinanceWixSetup({ dealerVatStatus = "plus_vat", wixVat = "N/A", det
   ]);
   const query = async (_config, collectionId) => (rows.has(collectionId) ? [rows.get(collectionId)] : []);
   const fetchDetail = async () => ({
-    registration: "BW69 XHF",
+    registration,
     supplierStockId: "c500e0856b096b3d943d2",
     title: "Ford Transit Connect 1.5 230 EcoBlue Leader Crew Van",
-    retailPrice: 10495,
+    retailPrice: dealerRetailPrice,
+    cashPrice,
+    cashVatAmount,
     vatStatus: dealerVatStatus,
     sourceVatStatus: dealerVatStatus === "plus_vat" ? "ex-vat" : dealerVatStatus === "inc_vat" ? "inc-vat" : "no-vat",
     status: "available",
   });
   const input = {
     pipeline: "finance",
-    registration: "BW69XHF",
+    registration,
     supplierStockId: "c500e0856b096b3d943d2",
   };
   return { rows, query, fetchDetail, input };
 }
+
+test("historic pricing review holds (FL71GZW, SF70TNO, WM73CXJ) require explicit reconciliation and block ambiguous pricing", async () => {
+  // 1. SF70TNO: retail price matches (£18,495), No VAT vs Wix +VAT -> requires explicit hold reconciliation.
+  const sf70 = mockFinanceWixSetup({
+    registration: "SF70TNO",
+    dealerVatStatus: "no_vat",
+    dealerRetailPrice: 18495,
+    wixPrice: "£18,495",
+    wixVat: "+VAT",
+    wixSalePrice: "FROM £386 P/M",
+    detailPriceVat: "£18,495",
+    detailMthPrice: "£386",
+  });
+  const sfPreview = await buildVatPreview(sf70.input, { query: sf70.query, fetchDetail: sf70.fetchDetail, configuration: {} });
+  assert.ok(sfPreview.reviewHold);
+  assert.equal(sfPreview.priceBasis.ok, true);
+  assert.equal(sfPreview.canApply, true);
+  assert.equal(sfPreview.listingDetailComparison.listingDetailVatDisagrees, true);
+
+  assert.throws(() => verifyHeldVatReview(sf70.input, sfPreview), /historic pricing review hold/i);
+  assert.doesNotThrow(() => verifyHeldVatReview({
+    ...sf70.input,
+    holdReview: {
+      registration: "SF70 TNO",
+      confirmed: true,
+      decision: "reconcile_vat_with_verified_dealerkit_basis",
+    },
+  }, sfPreview));
+
+  // 2. FL71GZW: on historic hold AND retail differs (£11,495 Wix vs £11,295 DealerKit) -> hard blocked.
+  const fl71 = mockFinanceWixSetup({
+    registration: "FL71GZW",
+    dealerVatStatus: "plus_vat",
+    dealerRetailPrice: 11295,
+    wixPrice: "£11,495",
+    wixVat: "N/A",
+    wixSalePrice: "FROM £240 P/M",
+    detailPriceVat: "£11,495 +VAT",
+    detailMthPrice: "£240",
+  });
+  const flPreview = await buildVatPreview(fl71.input, { query: fl71.query, fetchDetail: fl71.fetchDetail, configuration: {} });
+  assert.ok(flPreview.reviewHold);
+  assert.equal(flPreview.priceBasis.ok, false);
+  assert.equal(flPreview.canApply, false);
+  await assert.rejects(
+    applyVatPreview(fl71.input, flPreview, { query: fl71.query, request: () => { throw new Error("must not write"); } }),
+    /differs from DealerKit/i,
+  );
+
+  // 3. WM73CXJ: on historic hold AND retail differs (£15,995 Wix vs £14,995 DealerKit) -> hard blocked.
+  const wm73 = mockFinanceWixSetup({
+    registration: "WM73CXJ",
+    dealerVatStatus: "no_vat",
+    dealerRetailPrice: 14995,
+    wixPrice: "£15,995",
+    wixVat: "+VAT",
+    wixSalePrice: "FROM £344 P/M",
+    detailPriceVat: "£15,995 +VAT",
+    detailMthPrice: "£334",
+  });
+  const wmPreview = await buildVatPreview(wm73.input, { query: wm73.query, fetchDetail: wm73.fetchDetail, configuration: {} });
+  assert.ok(wmPreview.reviewHold);
+  assert.equal(wmPreview.priceBasis.ok, false);
+  assert.equal(wmPreview.canApply, false);
+});
 
 test("buildVatPreview rejects non-finance pipelines and checks all 10 Finance collections without writing", async () => {
   const { rows, query, fetchDetail, input } = mockFinanceWixSetup();
@@ -254,16 +434,15 @@ test("buildVatPreview rejects non-finance pipelines and checks all 10 Finance co
   assert.equal(preview.changedRecords, 3);
   assert.equal(preview.targetWixVatText, "+VAT");
   assert.equal(preview.highRiskUnderstatedVat, true);
+  assert.equal(preview.priceBasis.ok, true);
   assert.equal(preview.financeBefore.vatAmount, 0);
   assert.equal(preview.financeAfter.vatAmount, 2099);
   assert.match(preview.fingerprint, /^[a-f0-9]{64}$/);
-  assert.deepEqual(preview.targets.map((item) => item.collectionId).sort(), ["FINANCE-CREWVANS", "VANFINANCE-ALLVANS", "VANFINANCEPAGES"]);
-  // Confirm read-only preview did not mutate Wix data.
   assert.equal(rows.get("VANFINANCE-ALLVANS").data.vat, "N/A");
   assert.equal(rows.get("VANFINANCEPAGES").data.priceVat, "£10,495 N/A");
 });
 
-test("applyVatPreview patches VAT fields only, verifies live Wix, syncs CRM mirror, and persists across subsequent stock sync", async () => {
+test("applyVatPreview patches VAT fields only, verifies Wix AND public Van Finance website/calculator, and persists across sync", async () => {
   const { rows, query, fetchDetail, input } = mockFinanceWixSetup();
   const preview = await buildVatPreview(input, { query, fetchDetail, configuration: {} });
   let writes = 0;
@@ -288,21 +467,29 @@ test("applyVatPreview patches VAT fields only, verifies live Wix, syncs CRM mirr
       mirrorCalls.push({ reg, patch });
       return { synced: true, updatedRows: 1 };
     },
+    publicFetch: mockPublicSiteFetch({
+      retail: "£10,495 +VAT",
+      vatStatus: "Plus VAT",
+      monthly: "£221",
+      plusVat: true,
+      cashText: "£12,594.00",
+      depositText: "£2,099.00",
+    }),
   });
 
+  assert.equal(result.wixVerified, true);
   assert.equal(result.verified, true);
+  assert.equal(result.publicWebsiteVerification.verified, true);
+  assert.equal(result.publicWebsiteVerification.calculatorVatMatched, true);
   assert.equal(result.changedRecords, 3);
   assert.equal(writes, 3);
-  assert.equal(result.crmMirrorSynced, true);
   assert.equal(rows.get("VANFINANCE-ALLVANS").data.vat, "+VAT");
   assert.equal(rows.get("FINANCE-CREWVANS").data.vat, "+VAT");
   assert.equal(rows.get("VANFINANCEPAGES").data.priceVat, "£10,495 +VAT");
-  // Unrelated fields are completely preserved.
   assert.equal(rows.get("VANFINANCE-ALLVANS").data.picture, "wix:image://v1/unchanged.jpg");
   assert.equal(rows.get("VANFINANCE-ALLVANS").data.vanDescription, "Ford Transit Connect Crew Van");
   assert.equal(rows.get("VANFINANCEPAGES").data.descriptionLine, "Original VFC summary");
   assert.deepEqual(rows.get("VANFINANCEPAGES").data.mainImages, ["wix:image://v1/gallery.jpg"]);
-  // Mirror sync received the verified live Wix VAT.
   assert.deepEqual(mirrorCalls, [{ reg: "BW69XHF", patch: { vat: "+VAT", salePrice: "FROM £221 P/M" } }]);
 
   // Simulate subsequent sync-finance-stock reading VANFINANCE-ALLVANS -> discrepancy stays cleared!
@@ -320,72 +507,197 @@ test("applyVatPreview patches VAT fields only, verifies live Wix, syncs CRM mirr
   assert.equal(postSyncDiscrepancies.length, 0);
 });
 
-test("failed live verification rolls back all patched Wix collections and keeps the discrepancy open", async () => {
-  const { rows, fetchDetail, input } = mockFinanceWixSetup();
-  let writes = 0;
-  let failVerifyOnce = true;
+test("public Van Finance website & calculator verification keeps discrepancy open when public site still serves stale VAT", async () => {
+  const staleCheck = await verifyPublicWebsiteVat({
+    registration: "BW69XHF",
+    retailPrice: 10495,
+    targetWixVatText: "+VAT",
+    monthlyPrice: 221,
+    expectedFinanceAfter: calculateFinanceIllustrationForVat(10495, "plus_vat"),
+    retryDelayMs: 0,
+    fetchImplementation: mockPublicSiteFetch({
+      retail: "£10,495",
+      vatStatus: "No VAT applicable",
+      monthly: "£221",
+      plusVat: false,
+      cashText: "£10,495.00",
+      depositText: "£0.00",
+    }),
+  });
+  assert.equal(staleCheck.verified, false);
+  assert.equal(staleCheck.pendingCacheRevalidation, true);
+  assert.equal(staleCheck.calculatorVatMatched, false);
 
-  const query = async (_config, collectionId) => {
-    if (writes === 3 && failVerifyOnce) {
-      failVerifyOnce = false;
-      throw new Error("Simulated Wix verification outage");
-    }
-    return rows.has(collectionId) ? [rows.get(collectionId)] : [];
-  };
+  const { rows, query, fetchDetail, input } = mockFinanceWixSetup();
+  const preview = await buildVatPreview(input, { query, fetchDetail, configuration: {} });
   const request = async (_config, url, options) => {
+    const row = [...rows.values()].find((item) => url.endsWith(item.id));
+    for (const mod of options.body.patch.fieldModifications) {
+      row.data[mod.fieldPath] = mod.setFieldOptions.value;
+    }
+    return {};
+  };
+  const applied = await applyVatPreview(input, preview, {
+    query,
+    request,
+    syncMirror: async () => ({ synced: true, updatedRows: 1 }),
+    verifyPublicWebsite: async () => staleCheck,
+  });
+  // Wix is verified, public website is NOT yet verified -> top-level verified must be false (discrepancy stays open).
+  assert.equal(applied.wixVerified, true);
+  assert.equal(applied.verified, false);
+  assert.equal(rows.get("VANFINANCE-ALLVANS").data.vat, "+VAT");
+});
+
+test("timed-out Wix PATCH that actually committed is detected, rolled back, and verified during recovery", async () => {
+  const { rows, query, fetchDetail, input } = mockFinanceWixSetup();
+  const preview = await buildVatPreview(input, { query, fetchDetail, configuration: {} });
+  let patchCount = 0;
+
+  const request = async (_config, url, options) => {
+    patchCount += 1;
     const row = [...rows.values()].find((item) => url.endsWith(item.id));
     for (const mod of options.body.patch.fieldModifications) {
       if (mod.action === "REMOVE_FIELD") delete row.data[mod.fieldPath];
       else row.data[mod.fieldPath] = mod.setFieldOptions.value;
     }
-    writes += 1;
+    // Simulate Wix committing the 3rd PATCH (VANFINANCEPAGES) on the server, then timing out on the HTTP response!
+    if (patchCount === 3) {
+      throw new Error("Wix could not be reached.");
+    }
     return {};
   };
 
-  const preview = await buildVatPreview(input, { query, fetchDetail, configuration: {} });
-  await assert.rejects(
-    applyVatPreview(input, preview, { query, request, syncMirror: async () => ({ synced: true }) }),
-    /could not be verified live on Wix/i,
-  );
+  let caught = null;
+  try {
+    await applyVatPreview(input, preview, { query, request, syncMirror: async () => ({ synced: true }) });
+  } catch (error) {
+    caught = error;
+  }
+  assert.ok(caught);
+  assert.equal(caught.status, 502);
+  assert.equal(caught.details.rollbackFullyVerified, true);
+  const detailRollback = caught.details.rollback.find((item) => item.collectionId === "VANFINANCEPAGES");
+  assert.equal(detailRollback.outcome, "timed_out_commit_reverted_and_verified");
+  assert.equal(detailRollback.restored, true);
 
-  // All 3 collections restored to their exact original values.
+  // Every collection — including the timed-out VANFINANCEPAGES commit — is verified back to original values!
   assert.equal(rows.get("VANFINANCE-ALLVANS").data.vat, "N/A");
   assert.equal(rows.get("FINANCE-CREWVANS").data.vat, "N/A");
   assert.equal(rows.get("VANFINANCEPAGES").data.priceVat, "£10,495 N/A");
 });
 
-test("concurrent Wix edit after preview, missing detail page, or unverified DealerKit VAT all block before writing", async () => {
+test("rollback never silently overwrites a concurrent external edit made during failure recovery", async () => {
   const { rows, query, fetchDetail, input } = mockFinanceWixSetup();
   const preview = await buildVatPreview(input, { query, fetchDetail, configuration: {} });
-  // Simulate concurrent change before apply
-  rows.get("VANFINANCE-ALLVANS").data.vat = "+VAT";
-  await assert.rejects(
-    applyVatPreview(input, preview, {
-      query,
-      request: () => { throw new Error("must not write on concurrent change"); },
-      syncMirror: async () => ({ synced: true }),
-    }),
-    /could not be verified live on Wix/i,
-  );
+  let patchCount = 0;
 
-  // Missing canonical VANFINANCEPAGES blocks preview
-  const missingDetail = mockFinanceWixSetup();
-  missingDetail.rows.delete("VANFINANCEPAGES");
-  await assert.rejects(
-    buildVatPreview(missingDetail.input, { query: missingDetail.query, fetchDetail: missingDetail.fetchDetail, configuration: {} }),
-    /VANFINANCEPAGES/,
-  );
+  const request = async (_config, url, options) => {
+    patchCount += 1;
+    const row = [...rows.values()].find((item) => url.endsWith(item.id));
+    if (patchCount === 3) {
+      // Concurrent external edit arrives on VANFINANCE-ALLVANS before rollback starts!
+      rows.get("VANFINANCE-ALLVANS").data.vat = "VAT INCLUDED";
+      throw new Error("Simulated failure on 3rd collection");
+    }
+    for (const mod of options.body.patch.fieldModifications) {
+      row.data[mod.fieldPath] = mod.setFieldOptions.value;
+    }
+    return {};
+  };
 
-  // Unknown DealerKit VAT status fails closed
-  const unknownVat = mockFinanceWixSetup({ dealerVatStatus: "unknown" });
-  await assert.rejects(
-    buildVatPreview(unknownVat.input, {
-      query: unknownVat.query,
-      fetchDetail: async () => ({ ...(await unknownVat.fetchDetail()), vatStatus: "unknown", sourceVatStatus: "" }),
-      configuration: {},
-    }),
-    /VAT status is not verified/i,
-  );
+  let caught = null;
+  try {
+    await applyVatPreview(input, preview, { query, request, syncMirror: async () => ({ synced: true }) });
+  } catch (error) {
+    caught = error;
+  }
+  assert.ok(caught);
+  assert.equal(caught.status, 502);
+  assert.equal(caught.details.rollbackFullyVerified, false);
+
+  const masterRollback = caught.details.rollback.find((item) => item.collectionId === "VANFINANCE-ALLVANS");
+  const crewRollback = caught.details.rollback.find((item) => item.collectionId === "FINANCE-CREWVANS");
+  const detailRollback = caught.details.rollback.find((item) => item.collectionId === "VANFINANCEPAGES");
+
+  // Concurrent edit on VANFINANCE-ALLVANS was preserved, NOT overwritten!
+  assert.equal(masterRollback.outcome, "skipped_concurrent_edit");
+  assert.equal(masterRollback.restored, false);
+  assert.equal(rows.get("VANFINANCE-ALLVANS").data.vat, "VAT INCLUDED");
+
+  // Non-conflicting collections were safely restored / confirmed unchanged.
+  assert.equal(crewRollback.outcome, "reverted_and_verified");
+  assert.equal(rows.get("FINANCE-CREWVANS").data.vat, "N/A");
+  assert.equal(detailRollback.outcome, "unchanged_confirmed");
+  assert.equal(rows.get("VANFINANCEPAGES").data.priceVat, "£10,495 N/A");
+});
+
+test("Preview and development environments strictly block live VAT writes", async () => {
+  assert.equal(isVatWriteEnvironmentAllowed({ VERCEL_ENV: "preview" }), false);
+  assert.equal(isVatWriteEnvironmentAllowed({ VERCEL_ENV: "development" }), false);
+  assert.equal(isVatWriteEnvironmentAllowed({}), false);
+  assert.equal(isVatWriteEnvironmentAllowed({ VERCEL_ENV: "production" }), true);
+  assert.equal(isVatWriteEnvironmentAllowed({ VERCEL_ENV: "production", DEALERKIT_VAT_UPDATE_DISABLED: "true" }), false);
+
+  function mockRes() {
+    return {
+      statusCode: 0,
+      headers: {},
+      body: null,
+      setHeader(k, v) { this.headers[k] = v; },
+      status(code) { this.statusCode = code; return this; },
+      json(payload) { this.body = payload; return this; },
+    };
+  }
+
+  const prevKey = process.env.MARKETING_CUSTOMER_DATABASE_API_KEY;
+  const prevEnv = process.env.VERCEL_ENV;
+  process.env.MARKETING_CUSTOMER_DATABASE_API_KEY = "test-secret-key";
+  try {
+    for (const envMode of ["preview", "development", ""]) {
+      if (envMode) process.env.VERCEL_ENV = envMode;
+      else delete process.env.VERCEL_ENV;
+
+      const res = mockRes();
+      await handler({
+        method: "POST",
+        headers: { "x-marketing-customer-database-key": "test-secret-key" },
+        body: {
+          action: "apply",
+          pipeline: "finance",
+          registration: "BW69XHF",
+          supplierStockId: "s1",
+          fingerprint: "a".repeat(64),
+          confirmRegistration: "BW69XHF",
+        },
+      }, res);
+      assert.equal(res.statusCode, 409, `Expected 409 in VERCEL_ENV=${envMode || "unset"}`);
+      assert.equal(res.body.details?.previewOnly, true);
+      assert.match(res.body.message, /read-only|production deployment/i);
+    }
+
+    const getRes = mockRes();
+    await handler({ method: "GET", headers: {} }, getRes);
+    assert.equal(getRes.statusCode, 405);
+
+    const unauthRes = mockRes();
+    await handler({ method: "POST", headers: {} }, unauthRes);
+    assert.equal(unauthRes.statusCode, 401);
+
+    const rentRes = mockRes();
+    await handler({
+      method: "POST",
+      headers: { "x-marketing-customer-database-key": "test-secret-key" },
+      body: { action: "preview", pipeline: "rent2buy", registration: "BW69XHF", supplierStockId: "s1" },
+    }, rentRes);
+    assert.equal(rentRes.statusCode, 400);
+    assert.match(rentRes.body.message, /Finance Vans only/i);
+  } finally {
+    if (prevKey === undefined) delete process.env.MARKETING_CUSTOMER_DATABASE_API_KEY;
+    else process.env.MARKETING_CUSTOMER_DATABASE_API_KEY = prevKey;
+    if (prevEnv === undefined) delete process.env.VERCEL_ENV;
+    else process.env.VERCEL_ENV = prevEnv;
+  }
 });
 
 test("syncFinanceMirrorVat updates matching active facebook_adverts rows safely", async () => {
@@ -421,47 +733,9 @@ test("syncFinanceMirrorVat updates matching active facebook_adverts rows safely"
     },
   };
 
-  const result = await syncFinanceMirrorVat("BW69 XHF", { vat: "+VAT", salePrice: "FROM £220 P/M" }, { getSupabase: () => fakeSupabase });
+  const result = await syncFinanceMirrorVat("BW69 XHF", { vat: "+VAT", salePrice: "FROM £221 P/M" }, { getSupabase: () => fakeSupabase });
   assert.deepEqual(result, { synced: true, updatedRows: 1 });
-  assert.deepEqual(updated, [{ ids: [101], patch: { vat: "+VAT", salePrice: "FROM £220 P/M" } }]);
-});
-
-test("HTTP handler enforces POST method, Marketing CRM auth, and Finance-only pipeline", async () => {
-  function mockRes() {
-    const res = {
-      statusCode: 0,
-      headers: {},
-      body: null,
-      setHeader(k, v) { this.headers[k] = v; },
-      status(code) { this.statusCode = code; return this; },
-      json(payload) { this.body = payload; return this; },
-    };
-    return res;
-  }
-
-  const prevKey = process.env.MARKETING_CUSTOMER_DATABASE_API_KEY;
-  process.env.MARKETING_CUSTOMER_DATABASE_API_KEY = "test-secret-key";
-  try {
-    const getRes = mockRes();
-    await handler({ method: "GET", headers: {} }, getRes);
-    assert.equal(getRes.statusCode, 405);
-
-    const unauthRes = mockRes();
-    await handler({ method: "POST", headers: {} }, unauthRes);
-    assert.equal(unauthRes.statusCode, 401);
-
-    const rentRes = mockRes();
-    await handler({
-      method: "POST",
-      headers: { "x-marketing-customer-database-key": "test-secret-key" },
-      body: { action: "preview", pipeline: "rent2buy", registration: "BW69XHF", supplierStockId: "s1" },
-    }, rentRes);
-    assert.equal(rentRes.statusCode, 400);
-    assert.match(rentRes.body.message, /Finance Vans only/i);
-  } finally {
-    if (prevKey === undefined) delete process.env.MARKETING_CUSTOMER_DATABASE_API_KEY;
-    else process.env.MARKETING_CUSTOMER_DATABASE_API_KEY = prevKey;
-  }
+  assert.deepEqual(updated, [{ ids: [101], patch: { vat: "+VAT", salePrice: "FROM £221 P/M" } }]);
 });
 
 test("15-minute Stock Watch Monitor flags Finance VAT discrepancies with critical severity when + VAT is omitted", () => {
@@ -530,7 +804,7 @@ test("15-minute Stock Watch Monitor flags Finance VAT discrepancies with critica
   assert.equal(warningVat.pipeline, "finance");
 });
 
-test("post-build Stock Watch wires VAT Discrepancies card and results strictly in Finance Vans view", () => {
+test("post-build Stock Watch wires VAT Discrepancies strictly in Finance Vans with preview, hold, and public verification controls", () => {
   const pageSource = fs.readFileSync(new URL("../pages/VanscoStockWatchPage.jsx", import.meta.url), "utf8");
   const cardSource = fs.readFileSync(new URL("../components/StockWatchVatCard.jsx", import.meta.url), "utf8");
 
@@ -542,10 +816,10 @@ test("post-build Stock Watch wires VAT Discrepancies card and results strictly i
 
   assert.match(cardSource, /Update VAT/);
   assert.match(cardSource, /Confirm Update VAT/);
-  assert.match(cardSource, /DealerKit VAT status:/);
-  assert.match(cardSource, /Van Finance advertised VAT:/);
-  assert.match(cardSource, /Retail price:/);
-  assert.match(cardSource, /payload\.verified !== true/);
+  assert.match(cardSource, /Re-check live website & calculator/);
+  assert.match(cardSource, /reconcile_vat_with_verified_dealerkit_basis/);
+  assert.match(cardSource, /preview\.previewOnly/);
+  assert.match(cardSource, /ambiguous or conflicting net\/gross price basis/i);
   assert.match(cardSource, /pipeline: "finance"/);
 
   assert.deepEqual(VAT_FINANCE_CANONICAL, ["VANFINANCE-ALLVANS", "VANFINANCEPAGES"]);

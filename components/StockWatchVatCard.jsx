@@ -1,10 +1,18 @@
 import { useState } from "react";
 import { buildMarketingAccessHeaders } from "../services/marketingAccess.js";
 
+const HOLD_APPROVAL_DECISION = "reconcile_vat_with_verified_dealerkit_basis";
+
 function money(value) {
   const number = Number(value);
   if (!Number.isFinite(number)) return "—";
   return `£${number.toLocaleString("en-GB", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+function wholeMoney(value) {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return "—";
+  return `£${number.toLocaleString("en-GB", { maximumFractionDigits: 2 })}`;
 }
 
 function formatFieldSummary(fields = {}) {
@@ -36,6 +44,8 @@ export default function StockWatchVatCard({ record, onApplied }) {
   const [busy, setBusy] = useState("");
   const [preview, setPreview] = useState(null);
   const [typedReg, setTypedReg] = useState("");
+  const [holdConfirmed, setHoldConfirmed] = useState(false);
+  const [pendingPublicVerify, setPendingPublicVerify] = useState(null);
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
 
@@ -62,18 +72,29 @@ export default function StockWatchVatCard({ record, onApplied }) {
       if (action === "preview") {
         setPreview(payload);
         setTypedReg("");
+        setHoldConfirmed(false);
         return;
       }
 
-      if (payload.verified !== true) {
-        throw new Error("Live Wix VAT verification did not complete. The discrepancy remains open.");
+      if (payload.verified === true) {
+        setPreview(null);
+        setPendingPublicVerify(null);
+        setSuccess(
+          `Verified live on Wix and Van Finance Company website (${payload.targetWixVatText}). Refreshing Stock Watch...`,
+        );
+        if (onApplied) await onApplied();
+        return;
       }
 
-      setPreview(null);
-      setSuccess(
-        `Live Wix VAT verified (${payload.targetWixVatText}) across ${payload.changedRecords} collection(s). Refreshing Stock Watch...`,
-      );
-      if (onApplied) await onApplied();
+      if (payload.wixVerified === true) {
+        setPreview(null);
+        setPendingPublicVerify(payload.publicWebsiteVerification || {
+          error: "Public Van Finance Company website/calculator has not yet confirmed the change.",
+        });
+        return;
+      }
+
+      throw new Error(payload.message || "Live VAT verification did not complete. The discrepancy remains open.");
     } catch (cause) {
       setError(cause?.message || "Finance Vans VAT update failed.");
       if (action === "apply") setPreview(null);
@@ -86,6 +107,18 @@ export default function StockWatchVatCard({ record, onApplied }) {
   const retailDiffersFromDealerKit = Number.isFinite(record.dealerRetailPrice)
     && Number.isFinite(record.retailPrice)
     && record.dealerRetailPrice !== record.retailPrice;
+
+  const hasHold = Boolean(preview?.reviewHold);
+  const priceBasisBlockers = Array.isArray(preview?.priceBasis?.blockers) ? preview.priceBasis.blockers : [];
+  const priceBasisOk = preview?.priceBasis?.ok === true;
+  const canConfirm = Boolean(
+    preview?.canApply
+    && preview?.writesEnabled
+    && !preview?.previewOnly
+    && priceBasisOk
+    && normalizedTyped === record.registration
+    && (!hasHold || holdConfirmed),
+  );
 
   return (
     <article
@@ -111,20 +144,28 @@ export default function StockWatchVatCard({ record, onApplied }) {
               Advertised without + VAT
             </span>
           ) : null}
+          {record.doubleVatRisk ? (
+            <span
+              className="status-pill"
+              style={{ background: "#fff7ed", color: "#9a3412", border: "1px solid #fed7aa" }}
+            >
+              Double-VAT price check required
+            </span>
+          ) : null}
         </div>
         <h3>{record.title || "Untitled vehicle"}</h3>
         <div className="vehicle-card__meta">Registration: <strong>{record.registration}</strong></div>
         <div className="vehicle-card__meta"><strong>Retail price:</strong> {record.retailPriceText}</div>
         {retailDiffersFromDealerKit ? (
-          <div className="vehicle-card__meta">
-            DealerKit retail: {record.dealerRetailPriceText} (Update VAT preserves the retail figure; review Price differences separately)
+          <div className="vehicle-card__meta" style={{ color: "#9a3412" }}>
+            <strong>DealerKit retail:</strong> {record.dealerRetailPriceText} ({record.dealerVatLabel}) — retail price differs from Wix; VAT-only writes stay blocked until net/gross price basis matches.
           </div>
         ) : null}
         <div className="vehicle-card__meta"><strong>DealerKit VAT status:</strong> {record.dealerVatLabel}</div>
         <div className="vehicle-card__meta"><strong>Van Finance advertised VAT:</strong> {record.wixVatLabel}</div>
 
         <div className="card-actions">
-          {!success && (
+          {!success && !pendingPublicVerify && (
             <button
               className="button button--primary"
               type="button"
@@ -132,6 +173,16 @@ export default function StockWatchVatCard({ record, onApplied }) {
               onClick={() => requestVat("preview")}
             >
               {busy === "preview" ? "Checking DealerKit and Wix..." : "Update VAT"}
+            </button>
+          )}
+          {pendingPublicVerify && !success && (
+            <button
+              className="button button--primary"
+              type="button"
+              disabled={Boolean(busy)}
+              onClick={() => requestVat("verify_public")}
+            >
+              {busy === "verify_public" ? "Checking public website..." : "Re-check live website & calculator"}
             </button>
           )}
           {record.localStockUrl ? (
@@ -145,6 +196,32 @@ export default function StockWatchVatCard({ record, onApplied }) {
             </a>
           ) : null}
         </div>
+
+        {pendingPublicVerify && !success ? (
+          <div
+            role="status"
+            style={{
+              marginTop: 10,
+              padding: "10px 12px",
+              background: "#fffbeb",
+              border: "1px solid #fde68a",
+              borderRadius: 8,
+              color: "#92400e",
+              fontSize: 12,
+              display: "grid",
+              gap: 4,
+            }}
+          >
+            <strong>Wix CMS updated &amp; verified — awaiting live public website confirmation</strong>
+            <div>{pendingPublicVerify.error || "Public Van Finance Company page/calculator has not yet reflected the updated VAT treatment."}</div>
+            {pendingPublicVerify.observedApiRetail || pendingPublicVerify.observedDepositHelp ? (
+              <div style={{ fontSize: 11 }}>
+                Observed live: {pendingPublicVerify.observedApiRetail || "—"} ({pendingPublicVerify.observedApiVatStatus || "—"}) · Calculator: {pendingPublicVerify.observedDepositHelp || "not yet matched"}
+              </div>
+            ) : null}
+            <div style={{ fontSize: 11 }}>The discrepancy stays open until the live public Van Finance Company page and finance calculator confirm the change.</div>
+          </div>
+        ) : null}
 
         {preview && (
           <div
@@ -162,8 +239,26 @@ export default function StockWatchVatCard({ record, onApplied }) {
           >
             <strong>Confirm Finance Vans VAT update: {preview.wixVatLabel} → {preview.targetWixVatText}</strong>
             <div>
-              Retail price: <strong>{preview.retailPriceText}</strong> · Target Wix VAT: <strong>{preview.targetWixVatText}</strong> · Published collections to update: <strong>{preview.changedRecords}</strong> (of {preview.checkedCollections} checked)
+              Published retail: <strong>{preview.retailPriceText}</strong>
+              {" · "}DealerKit retail: <strong>{wholeMoney(preview.dealerRetailPrice)}</strong> ({preview.dealerVatLabel})
+              {preview.priceBasis?.expectedGrossPrice ? ` · Expected gross: ${wholeMoney(preview.priceBasis.expectedGrossPrice)}` : ""}
+              {preview.dealerCashPrice ? ` · DealerKit cash: ${wholeMoney(preview.dealerCashPrice)}` : ""}
             </div>
+            <div>
+              Target Wix VAT: <strong>{preview.targetWixVatText}</strong> · Published collections to update: <strong>{preview.changedRecords}</strong> (of {preview.checkedCollections} checked)
+            </div>
+
+            {preview.listingDetailComparison ? (
+              <div style={{ padding: 8, borderRadius: 8, background: "#f8fafc", border: "1px solid #e2e8f0", fontSize: 11, display: "grid", gap: 3 }}>
+                <strong>Live Wix Listing vs Detail comparison</strong>
+                <div>
+                  VANFINANCE-ALLVANS: {preview.listingDetailComparison.listing.price || "blank"} · VAT: {preview.listingDetailComparison.listing.vat || "blank"} · {preview.listingDetailComparison.listing.salePrice || "blank"}
+                </div>
+                <div>
+                  VANFINANCEPAGES: {preview.listingDetailComparison.detail.priceVat || "blank"} · Monthly: {preview.listingDetailComparison.detail.mthPrice || "blank"}
+                </div>
+              </div>
+            ) : null}
 
             <div style={{ padding: 8, borderRadius: 8, background: "#f8fafc", border: "1px solid #e2e8f0", display: "grid", gap: 4 }}>
               <strong style={{ fontSize: 11 }}>Finance calculation impact (9.9% APR / 60 months)</strong>
@@ -179,15 +274,53 @@ export default function StockWatchVatCard({ record, onApplied }) {
               </div>
             ))}
 
-            {preview.reviewHold ? (
-              <div style={{ padding: 8, borderRadius: 8, background: "#fffbeb", border: "1px solid #fde68a", color: "#92400e", fontSize: 11 }}>
-                <strong>Historic review note:</strong> {preview.reviewHold.issue} {preview.reviewHold.check}
+            {!priceBasisOk && priceBasisBlockers.length > 0 ? (
+              <div
+                role="alert"
+                style={{
+                  padding: "9px 11px",
+                  background: "#fef2f2",
+                  border: "1px solid #fecaca",
+                  borderRadius: 8,
+                  color: "#991b1b",
+                  display: "grid",
+                  gap: 4,
+                }}
+              >
+                <strong>Update blocked: ambiguous or conflicting net/gross price basis</strong>
+                {priceBasisBlockers.map((blocker) => (
+                  <div key={blocker.code || blocker.message}>{blocker.message}</div>
+                ))}
+              </div>
+            ) : null}
+
+            {hasHold ? (
+              <div style={{ padding: 8, borderRadius: 8, background: "#fffbeb", border: "1px solid #fde68a", color: "#92400e", fontSize: 11, display: "grid", gap: 6 }}>
+                <div>
+                  <strong>Historic pricing review hold ({record.registration}):</strong> {preview.reviewHold.issue} {preview.reviewHold.evidence} Required check: {preview.reviewHold.check}
+                </div>
+                {priceBasisOk && preview.writesEnabled && !preview.previewOnly ? (
+                  <label style={{ display: "flex", alignItems: "flex-start", gap: 6, cursor: "pointer" }}>
+                    <input
+                      type="checkbox"
+                      checked={holdConfirmed}
+                      onChange={(event) => setHoldConfirmed(event.target.checked)}
+                    />
+                    <span>I have reconciled this historic hold against the live Wix listing/detail comparison and verified DealerKit net/gross price basis.</span>
+                  </label>
+                ) : null}
               </div>
             ) : null}
 
             <div style={{ fontSize: 11, color: "#475569" }}>{preview.warning}</div>
 
-            {preview.canApply && preview.writesEnabled ? (
+            {preview.previewOnly || !preview.writesEnabled ? (
+              <div role="status" style={{ padding: "9px 11px", background: "#fff7ed", border: "1px solid #fed7aa", borderRadius: 8, color: "#9a3412", fontWeight: 700 }}>
+                {preview.previewOnly
+                  ? `Preview / ${preview.environmentMode || "development"} mode is read-only. Live Finance Vans VAT writes are only enabled in an approved production deployment.`
+                  : "Preview only. Finance Vans VAT writes are currently disabled by configuration."}
+              </div>
+            ) : preview.canApply ? (
               <>
                 <label style={{ display: "grid", gap: 4 }}>
                   <span>Type the full registration ({record.registration}) to approve this live VAT update</span>
@@ -203,30 +336,43 @@ export default function StockWatchVatCard({ record, onApplied }) {
                   <button
                     className="button button--primary"
                     type="button"
-                    disabled={Boolean(busy) || normalizedTyped !== record.registration}
+                    disabled={Boolean(busy) || !canConfirm}
                     onClick={() => requestVat("apply", {
                       fingerprint: preview.fingerprint,
                       confirmRegistration: typedReg,
+                      ...(hasHold ? {
+                        holdReview: {
+                          registration: normalizedTyped,
+                          confirmed: holdConfirmed,
+                          decision: HOLD_APPROVAL_DECISION,
+                        },
+                      } : {}),
                     })}
                   >
-                    {busy === "apply" ? "Updating and verifying live Wix..." : "Confirm Update VAT"}
+                    {busy === "apply" ? "Updating and verifying live website..." : hasHold ? "Reconcile hold & Confirm Update VAT" : "Confirm Update VAT"}
                   </button>
                   <button
                     className="button button--ghost"
                     type="button"
                     disabled={Boolean(busy)}
-                    onClick={() => { setPreview(null); setTypedReg(""); }}
+                    onClick={() => { setPreview(null); setTypedReg(""); setHoldConfirmed(false); }}
                   >
                     Cancel
                   </button>
                 </div>
               </>
-            ) : preview.canApply ? (
-              <div role="status" style={{ padding: "9px 11px", background: "#fff7ed", border: "1px solid #fed7aa", borderRadius: 8, color: "#9a3412", fontWeight: 700 }}>
-                Preview only. Finance Vans VAT writes are currently disabled by configuration.
-              </div>
-            ) : (
+            ) : priceBasisOk ? (
               <div>Published Wix Finance records already match DealerKit VAT status. No update is required.</div>
+            ) : (
+              <div className="card-actions">
+                <button
+                  className="button button--ghost"
+                  type="button"
+                  onClick={() => { setPreview(null); setTypedReg(""); setHoldConfirmed(false); }}
+                >
+                  Close preview
+                </button>
+              </div>
             )}
           </div>
         )}
