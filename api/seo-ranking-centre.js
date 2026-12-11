@@ -38,10 +38,11 @@ import {
   assertBackfillEligibility,
   measureLiveStorage,
   runSeoSync,
+  summarizeSyncOutcomeError,
 } from "../lib/seoRankingSync.js";
 import { nextDailyCronIso } from "../lib/seoRankingHealth.js";
 
-export const config = { maxDuration: 60 };
+export const config = { maxDuration: 120 };
 
 const ACCESS_HEADER = "x-marketing-customer-database-key";
 const clean = (value, limit = 500) => String(value ?? "").trim().slice(0, limit);
@@ -92,13 +93,127 @@ function clampInt(value, fallback, min, max) {
   return Math.max(min, Math.min(max, Math.floor(n)));
 }
 
+function buildFallbackCoverage(series = [], rangeDays = 90) {
+  const dates = (Array.isArray(series) ? series : [])
+    .filter((d) => d?.is_finalized !== false && d?.date)
+    .map((d) => d.date)
+    .sort();
+  const earliest = dates[0] || null;
+  const latest = dates[dates.length - 1] || null;
+  const importedDays = dates.length;
+  const countWithin = (daysBack, endOffset = 0) => {
+    if (!latest) return 0;
+    const endDate = endOffset === 0 ? latest : addDaysIso(latest, -endOffset);
+    const startExclusive = addDaysIso(latest, -daysBack);
+    return dates.filter((d) => d > startExclusive && d <= endDate).length;
+  };
+  const days7 = countWithin(7);
+  const days28 = countWithin(28);
+  const daysPrev28 = countWithin(56, 28);
+  const days90 = countWithin(90);
+  const daysRange = countWithin(rangeDays);
+  const hasPrevDay = latest ? dates.includes(addDaysIso(latest, -1)) : false;
+  return {
+    earliest_finalized_date: earliest,
+    latest_finalized_date: latest,
+    imported_finalized_days: importedDays,
+    days_in_7d_window: days7,
+    days_in_28d_window: days28,
+    days_in_prev_28d_window: daysPrev28,
+    days_in_90d_window: days90,
+    days_in_selected_range: daysRange,
+    selected_range_days: rangeDays,
+    is_7d_complete: days7 >= 7,
+    is_28d_complete: days28 >= 28,
+    has_prev_28d_baseline: daysPrev28 >= 7,
+    is_90d_complete: days90 >= 90,
+    is_selected_range_complete: daysRange >= rangeDays,
+    has_consecutive_prior_day: hasPrevDay,
+  };
+}
+
+export async function persistSampleVerificationResults({ db, report, storage, nowIso = new Date().toISOString() }) {
+  const persistedSites = [];
+  const persistenceErrors = [];
+
+  for (const prop of report?.properties || []) {
+    const site = resolveSeoSite(prop.site_key);
+    if (!site) continue;
+    if (!prop.accessible || !prop.sample_metrics) {
+      persistenceErrors.push({
+        site_key: site.key,
+        error: prop.error || `Property ${site.gscProperty} was not accessible or returned no sample metrics.`,
+      });
+      continue;
+    }
+
+    const existingRes = await db
+      .from("seo_sync_state")
+      .select("site_id,backfill_status")
+      .eq("site_id", site.siteId)
+      .maybeSingle();
+
+    if (existingRes?.error) {
+      persistenceErrors.push({
+        site_key: site.key,
+        error: existingRes.error.message || "Could not load existing sync state before saving verification.",
+      });
+      continue;
+    }
+
+    const currentBackfillStatus = existingRes?.data?.backfill_status || "sample_pending";
+    const patch = {
+      site_id: site.siteId,
+      property_verified_at: nowIso,
+      sample_measured_at: nowIso,
+      sample_verified_ok: true,
+      sample_report: prop,
+      // Only promote sample_pending -> sample_measured; never auto-enable historical backfill
+      ...(currentBackfillStatus === "sample_pending" ? { backfill_status: "sample_measured" } : {}),
+      ...(storage?.ok ? {
+        last_storage_bytes: storage.seo_total_bytes,
+        last_db_total_bytes: storage.database_total_bytes,
+      } : {}),
+      updated_at: nowIso,
+    };
+
+    const saveRes = existingRes?.data
+      ? await db
+          .from("seo_sync_state")
+          .update(patch)
+          .eq("site_id", site.siteId)
+          .select("site_id,property_verified_at,sample_measured_at,sample_verified_ok,backfill_status")
+          .single()
+      : await db
+          .from("seo_sync_state")
+          .insert({ ...patch, backfill_status: "sample_measured" })
+          .select("site_id,property_verified_at,sample_measured_at,sample_verified_ok,backfill_status")
+          .single();
+
+    if (saveRes?.error || !saveRes?.data) {
+      persistenceErrors.push({
+        site_key: site.key,
+        error: saveRes?.error?.message || "Database update affected 0 rows while saving sample verification.",
+      });
+      continue;
+    }
+
+    persistedSites.push({
+      site_key: site.key,
+      ...saveRes.data,
+    });
+  }
+
+  return { persistedSites, persistenceErrors };
+}
+
 async function handleOverview(db, site, query) {
   const deviceCode = resolveDeviceCode(query.device);
   const rangeDays = clampInt(query.days, 90, 7, 485);
 
-  const [siteRowRes, syncStateRes, categoriesRes, storage, recentRunsRes, aggRes] = await Promise.all([
+  const [siteRowRes, allStatesRes, categoriesRes, storage, recentRunsRes, aggRes] = await Promise.all([
     db.from("seo_sites").select("*").eq("site_id", site.siteId).maybeSingle(),
-    db.from("seo_sync_state").select("*").eq("site_id", site.siteId).maybeSingle(),
+    db.from("seo_sync_state").select("*").order("site_id"),
     db.from("seo_categories").select("id,slug,label,is_commercial,sort_order,match_patterns").eq("site_id", site.siteId).order("sort_order"),
     measureLiveStorage(db),
     db.from("seo_sync_runs").select("id,run_mode,started_at,completed_at,status,dates_processed,rows_written,storage_bytes,db_total_bytes,error_kind,error_message").eq("site_id", site.siteId).order("started_at", { ascending: false }).limit(8),
@@ -110,8 +225,13 @@ async function handleOverview(db, site, query) {
   ]);
 
   const agg = checked(aggRes, "Could not load SEO overview aggregates.") || {};
-  const syncState = syncStateRes.data || {};
+  const allStates = allStatesRes.data || [];
+  const syncState = allStates.find((s) => s.site_id === site.siteId) || {};
   const categories = (categoriesRes.data || []).length ? categoriesRes.data : DEFAULT_SEO_CATEGORIES[site.key];
+  const coverage = agg.coverage || buildFallbackCoverage(agg.daily_series, rangeDays);
+  const persistedSamples = allStates
+    .map((s) => s.sample_report)
+    .filter((r) => r && typeof r === "object" && r.site_key);
 
   return {
     site: { ...site, ...(siteRowRes.data || {}) },
@@ -126,8 +246,10 @@ async function handleOverview(db, site, query) {
       next_scheduled_at: nextDailyCronIso(new Date(), 6, 0),
       has_provisional_data: Boolean(agg.provisional_latest || syncState.latest_provisional_date),
     },
+    persisted_samples: persistedSamples,
     storage: storage.ok ? storage : { ok: false, error: storage.error },
     recent_runs: recentRunsRes.data || [],
+    coverage,
     headline: agg.headline || {},
     daily_series: agg.daily_series || [],
     provisional_latest: agg.provisional_latest || null,
@@ -386,36 +508,27 @@ export default async function handler(request, response) {
       const db = getSupabase(process.env, { forWrite: false });
       const action = clean(request.query?.action || "overview", 40);
       if (action === "verify") {
-        const storage = await measureLiveStorage(db);
+        const previewBlocked = isPreviewWriteBlocked(process.env);
+        const verifyDb = previewBlocked ? db : getSupabase(process.env, { forWrite: true });
+        const storage = await measureLiveStorage(verifyDb);
         const currentDbGib = storage.ok ? storage.database_total_gib : 7.65;
         const report = await verifyAndMeasureGscProperties({ currentDatabaseGib: currentDbGib });
-        const previewBlocked = isPreviewWriteBlocked(process.env);
 
-        // Persist server-side verification & sample state ONLY when DB writes are allowed (never in Preview against live prod DB)
+        let persistedSites = [];
+        let persistenceErrors = [];
+        // Persist server-side verification & sample state ONLY when DB writes are allowed
         if (!previewBlocked) {
-          const nowIso = new Date().toISOString();
-          for (const prop of report.properties) {
-            const site = resolveSeoSite(prop.site_key);
-            if (!site) continue;
-            if (prop.accessible && prop.sample_metrics) {
-              await db.from("seo_sync_state").update({
-                property_verified_at: nowIso,
-                sample_measured_at: nowIso,
-                sample_verified_ok: true,
-                sample_report: prop,
-                backfill_status: "sample_measured",
-                last_storage_bytes: storage.ok ? storage.seo_total_bytes : null,
-                last_db_total_bytes: storage.ok ? storage.database_total_bytes : null,
-                updated_at: nowIso,
-              }).eq("site_id", site.siteId).in("backfill_status", ["sample_pending", "sample_measured", "paused"]);
-            }
-          }
+          const persisted = await persistSampleVerificationResults({ db: verifyDb, report, storage });
+          persistedSites = persisted.persistedSites;
+          persistenceErrors = persisted.persistenceErrors;
         }
         return response.status(200).json({
           ok: true,
           preview_read_only: previewBlocked,
           storage: storage.ok ? storage : { ok: false, error: storage.error },
           verification: report,
+          persisted_sites: persistedSites,
+          persistence_errors: persistenceErrors,
         });
       }
 
@@ -454,6 +567,34 @@ export default async function handler(request, response) {
 
     const body = parseBody(request);
     const action = clean(body.action, 50);
+
+    if (action === "verifySample") {
+      const storage = await measureLiveStorage(db);
+      const currentDbGib = storage.ok ? storage.database_total_gib : 7.65;
+      const report = await verifyAndMeasureGscProperties({ currentDatabaseGib: currentDbGib });
+      const { persistedSites, persistenceErrors } = await persistSampleVerificationResults({ db, report, storage });
+      if (persistenceErrors.length && persistedSites.length === 0) {
+        const detail = persistenceErrors.map((e) => `${e.site_key}: ${e.error}`).join(" · ");
+        return response.status(500).json({
+          ok: false,
+          error: `Could not persist sample verification: ${detail}`,
+          preview_read_only: false,
+          storage: storage.ok ? storage : { ok: false, error: storage.error },
+          verification: report,
+          persisted_sites: persistedSites,
+          persistence_errors: persistenceErrors,
+        });
+      }
+      return response.status(200).json({
+        ok: true,
+        preview_read_only: false,
+        storage: storage.ok ? storage : { ok: false, error: storage.error },
+        verification: report,
+        persisted_sites: persistedSites,
+        persistence_errors: persistenceErrors,
+      });
+    }
+
     const site = resolveSeoSite(body.site || "vanfinance");
     if (!site) return response.status(400).json({ ok: false, error: "Unknown website key." });
 
@@ -562,11 +703,23 @@ export default async function handler(request, response) {
             .range(from, from + pageSize - 1),
           "Could not load keywords for reclassification.",
         ) || [];
+        const idsBySlug = new Map();
         for (const row of unlocked) {
           const nextSlug = classifySeoKeyword(site.key, row.query, categories);
           if (nextSlug !== row.category_slug) {
-            await db.from("seo_queries").update({ category_slug: nextSlug }).eq("id", row.id);
-            updatedCount += 1;
+            const list = idsBySlug.get(nextSlug) || [];
+            list.push(row.id);
+            idsBySlug.set(nextSlug, list);
+          }
+        }
+        for (const [slug, ids] of idsBySlug.entries()) {
+          for (let i = 0; i < ids.length; i += 200) {
+            const batch = ids.slice(i, i + 200);
+            checked(
+              await db.from("seo_queries").update({ category_slug: slug }).eq("site_id", site.siteId).in("id", batch),
+              "Could not update reclassified keywords.",
+            );
+            updatedCount += batch.length;
           }
         }
         if (unlocked.length < pageSize) break;
@@ -590,9 +743,13 @@ export default async function handler(request, response) {
           retry_after_seconds: retrySec,
         });
       }
-      const result = await runSeoSync({ db, sites: [site], mode: "manual", deadlineMs: Date.now() + 48_000 });
+      const result = await runSeoSync({ db, sites: [site], mode: "manual", deadlineMs: Date.now() + 95_000 });
       const status = result.state === "failed" ? 500 : result.complete ? 200 : 207;
-      return response.status(status).json(result);
+      const topError = result.error || summarizeSyncOutcomeError(result.sites) || (!result.ok ? "Synchronisation did not complete cleanly." : "");
+      return response.status(status).json({
+        ...result,
+        ...(topError ? { error: topError, message: topError } : {}),
+      });
     }
 
     if (action === "setBackfillMode") {

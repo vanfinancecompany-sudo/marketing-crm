@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 
 import {
+  DEFAULT_STORAGE_BUDGET_MB,
   SEO_SITES,
   SEO_SITE_LIST,
   assertDatabaseWriteAllowed,
@@ -14,10 +15,12 @@ import {
 } from "../lib/seoRankingConfig.js";
 import {
   assertBackfillEligibility,
+  classifySyncErrorKind,
   derivePostImportOutcome,
   evaluateStorageCapacity,
   measureLiveStorage,
   parseStrictStorageNumber,
+  summarizeSyncOutcomeError,
 } from "../lib/seoRankingSync.js";
 import { classifyReceipt } from "../lib/cronHealthTelemetry.js";
 import {
@@ -37,11 +40,12 @@ import {
 } from "../lib/seoRankingMath.js";
 import {
   discoverLatestGscDates,
+  findMatchingGscPermission,
   querySearchAnalyticsAll,
 } from "../lib/seoRankingGsc.js";
 import { seoRankingHealthRows } from "../lib/seoRankingHealth.js";
 import { authorizeSeoSync } from "../api/seo-ranking-sync.js";
-import { authorizeSeoCentre } from "../api/seo-ranking-centre.js";
+import { authorizeSeoCentre, persistSampleVerificationResults } from "../api/seo-ranking-centre.js";
 
 test("verified properties are strictly separated and overlapping domain/URL-prefix properties are rejected", () => {
   assert.equal(SEO_SITES.vanfinance.gscProperty, "https://www.vanfinancecompany.co.uk/");
@@ -530,4 +534,135 @@ test("cron telemetry never reports incomplete or budget-paused SEO sync as fully
     backfill: { sites: [{ site_key: "vanfinance", status: "paused_budget", rows_written: 0 }] },
   });
   assert.equal(pausedBudget.outcome, "warning");
+});
+
+test("database timeout errors are classified accurately and surfaced to clients without generic save fallback", () => {
+  assert.equal(classifySyncErrorKind(new Error("canceling statement due to statement timeout")), "database");
+  assert.equal(classifySyncErrorKind({ code: "57014", message: "query canceled" }), "database");
+  assert.equal(classifySyncErrorKind({ kind: "rate_limit", message: "429" }), "rate_limit");
+
+  const summary = summarizeSyncOutcomeError([
+    { site_key: "rent2buy", status: "failed", error: "canceling statement due to statement timeout" },
+  ]);
+  assert.match(summary, /rent2buy: canceling statement due to statement timeout/);
+
+  const runningSummary = summarizeSyncOutcomeError([
+    { site_key: "rent2buy", status: "skipped", reason: "already_running" },
+  ]);
+  assert.match(runningSummary, /already running/i);
+
+  // Client service must not rely on a generic "Could not save SEO Ranking Centre change." error for sync failures
+  const clientSrc = fs.readFileSync(new URL("../services/seoRankingCentre.js", import.meta.url), "utf8");
+  assert.equal(clientSrc.includes("Could not save SEO Ranking Centre change."), false);
+  assert.ok(clientSrc.includes("manualRefresh:"));
+});
+
+test("GSC property matching handles trailing slash / casing without ever cross-matching domain and URL-prefix properties", () => {
+  const entries = [
+    { siteUrl: "https://www.vanfinancecompany.co.uk", permissionLevel: "siteOwner" },
+    { siteUrl: "sc-domain:Rent2BuyVans.co.uk", permissionLevel: "siteFullUser" },
+    { siteUrl: "https://www.rent2buyvans.co.uk/", permissionLevel: "siteOwner" },
+  ];
+  const vfcMatch = findMatchingGscPermission(entries, SEO_SITES.vanfinance);
+  assert.equal(vfcMatch?.permissionLevel, "siteOwner");
+
+  const r2bMatch = findMatchingGscPermission(entries, SEO_SITES.rent2buy);
+  assert.equal(r2bMatch?.permissionLevel, "siteFullUser");
+
+  // Strict separation: a URL-prefix entry MUST NEVER satisfy a domain property or vice versa
+  assert.equal(
+    findMatchingGscPermission([{ siteUrl: "https://www.rent2buyvans.co.uk/", permissionLevel: "siteOwner" }], SEO_SITES.rent2buy),
+    null,
+  );
+  assert.equal(
+    findMatchingGscPermission([{ siteUrl: "sc-domain:vanfinancecompany.co.uk", permissionLevel: "siteOwner" }], SEO_SITES.vanfinance),
+    null,
+  );
+});
+
+test("sample verification persists explicitly, keeps backfill disabled, preserves storage on measurement failure, and reports DB errors", async () => {
+  const savedPatches = [];
+  const mockDb = {
+    from() {
+      return {
+        select() {
+          return {
+            eq(_col, siteId) {
+              return {
+                maybeSingle: async () => ({
+                  data: { site_id: siteId, backfill_status: siteId === 1 ? "sample_pending" : "paused_budget" },
+                  error: null,
+                }),
+              };
+            },
+          };
+        },
+        update(patch) {
+          savedPatches.push(patch);
+          return {
+            eq(_col, siteId) {
+              return {
+                select() {
+                  return {
+                    single: async () => (siteId === 2
+                      ? { data: { site_id: 2, backfill_status: "paused_budget", sample_verified_ok: true }, error: null }
+                      : { data: { site_id: 1, backfill_status: "sample_measured", sample_verified_ok: true }, error: null }),
+                  };
+                },
+              };
+            },
+          };
+        },
+      };
+    },
+  };
+
+  const report = {
+    properties: [
+      { site_key: "vanfinance", accessible: true, sample_metrics: { avg_daily_all_queries: 100 } },
+      { site_key: "rent2buy", accessible: true, sample_metrics: { avg_daily_all_queries: 350 } },
+    ],
+  };
+
+  const res = await persistSampleVerificationResults({
+    db: mockDb,
+    report,
+    storage: { ok: false, error: "storage unavailable" },
+    nowIso: "2026-12-11T01:10:00Z",
+  });
+  assert.equal(res.persistenceErrors.length, 0);
+  assert.equal(res.persistedSites.length, 2);
+  // Site 1 promoted from sample_pending -> sample_measured (still NOT running backfill)
+  assert.equal(savedPatches[0].backfill_status, "sample_measured");
+  assert.equal(Object.hasOwn(savedPatches[0], "last_storage_bytes"), false, "Must not overwrite last_storage_bytes with null when storage check fails");
+  // Site 2 preserves existing paused_budget backfill_status while still persisting sample_verified_ok
+  assert.equal(Object.hasOwn(savedPatches[1], "backfill_status"), false);
+  assert.equal(savedPatches[1].sample_verified_ok, true);
+});
+
+test("hardening migration resolves snapshot timeout, preserves 150 MiB ceiling, and keeps layout changes scoped to SEO Ranking Centre", () => {
+  assert.equal(DEFAULT_STORAGE_BUDGET_MB, 150);
+
+  const sql = fs.readFileSync(
+    new URL("../supabase/migrations/20261211120000_seo_ranking_centre_timeout_and_coverage.sql", import.meta.url),
+    "utf8",
+  );
+  assert.equal(/\bdrop\s+table\b|\btruncate\b/i.test(sql), false, "Migration must be strictly non-destructive");
+  assert.ok(sql.includes("seo_upsert_dictionary_terms"));
+  assert.ok(sql.includes("set statement_timeout = '45s'"));
+  assert.ok(sql.includes("win56_raw"));
+  assert.ok(sql.includes("on conflict (site_id, device, query_id) do update"));
+  assert.ok(sql.includes("and device in (0, 1, 2, 3)"));
+  assert.ok(sql.includes("'imported_finalized_days'"));
+  assert.ok(sql.includes("'is_28d_complete'"));
+  assert.ok(sql.includes("'fresh_observed_keywords'"));
+
+  const appSrc = fs.readFileSync(new URL("../App.jsx", import.meta.url), "utf8");
+  assert.ok(appSrc.includes("app-main--seo-ranking-centre"));
+
+  const cssSrc = fs.readFileSync(new URL("../styles/seo-ranking-centre.css", import.meta.url), "utf8");
+  assert.ok(cssSrc.includes(".app-main--seo-ranking-centre"));
+  assert.ok(cssSrc.includes("align-content: start;"));
+  assert.ok(cssSrc.includes("@media (max-width: 960px)"));
+  assert.ok(cssSrc.includes("@media (max-width: 640px)"));
 });

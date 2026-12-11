@@ -129,7 +129,7 @@
       "maxDuration": 300
     },
     "api/seo-ranking-centre.js": {
-      "maxDuration": 60
+      "maxDuration": 120
     },
     "api/youtube-shorts.js": {
       "maxDuration": 180
