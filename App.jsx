@@ -3013,10 +3013,24 @@ async function handleClearTodayReels() {
     <div className="app-shell">
       <Sidebar currentView={currentView} onNavigate={handleNavigate} />
 
-      <main className={currentView === "Vansco Google Vehicle Ads" ? "app-main app-main--google-vehicle-ads" : "app-main"}>
+      <main
+        className={
+          currentView === "Vansco Google Vehicle Ads"
+            ? "app-main app-main--google-vehicle-ads"
+            : currentView === "SEO Ranking Centre"
+              ? "app-main app-main--seo-ranking-centre"
+              : "app-main"
+        }
+      >
         <header className="topbar">
   <div>
-    <div className="eyebrow">{currentView === "Vansco Google Vehicle Ads" ? "Vansco · Advertising" : "Standalone React App"}</div>
+    <div className="eyebrow">
+      {currentView === "Vansco Google Vehicle Ads"
+        ? "Vansco · Advertising"
+        : currentView === "SEO Ranking Centre"
+          ? "Google Search Console · UK Organic Search"
+          : "Standalone React App"}
+    </div>
     <h2>{currentView}</h2>
   </div>
 
@@ -3030,7 +3044,11 @@ async function handleClearTodayReels() {
   >
     
     <div className="topbar__meta">
-      {currentView === "Vansco Google Vehicle Ads" ? <span>Priority vehicle selection</span> : (
+      {currentView === "Vansco Google Vehicle Ads" ? (
+        <span>Priority vehicle selection</span>
+      ) : currentView === "SEO Ranking Centre" ? (
+        <span>UK (GBR) · Finalised GSC data</span>
+      ) : (
         <>
           <span>{vehicles.length} vehicles</span>
           <span>{creatives.length} creatives</span>
